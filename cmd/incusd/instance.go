@@ -601,6 +601,15 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			}
 		}()
 
+		// Snapshots may not be allowed in the target project.
+		if len(snapshots) > 0 {
+			p := inst.Project()
+			err = project.AllowSnapshotCreation(&p)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		// The snapshots refer to the dependent volumes copied for the new instance, matched by volume as device names can change.
 		copiedVolumes := &instance.DiskVolumeMap{}
 		instDevices := inst.ExpandedDevices()
