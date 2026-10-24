@@ -1054,16 +1054,17 @@ func storagePoolBucketBackupExportGet(d *Daemon, r *http.Request) response.Respo
 		return response.SmartError(err)
 	}
 
+	// Resolve the backup in the database so a traversal name can't build a path outside the backup directory. This also
+	// refuses an archive left behind by a delete.
+	_, _, err = storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	archivePath := internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, fullName))
 
 	// A pool-wide bucket's archive is on the member that created it: export it from there.
 	if bucket.Location == "" && !util.PathExists(archivePath) {
-		// Look for the archive of an existing backup only, never for one left behind by a delete.
-		_, _, err = storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
 		probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName).Project(request.ProjectParam(r)).String()
 		holderResp, missing, unchecked := backupHolderResponse(s, r, archivePath, probeURL)
 		if holderResp != nil {
