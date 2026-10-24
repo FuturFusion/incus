@@ -25,69 +25,24 @@ func storagePoolVolumeUpdateUsers(ctx context.Context, s *state.State, projectNa
 	reverter := revert.New()
 	defer reverter.Fail()
 
-	type volumeUser struct {
-		inst          db.InstanceArgs
-		project       api.Project
-		usedByDevices []string
+	// Collect the instances using the volume inside the listing transaction, then update each one
+	// outside it, so no database query runs in the callback and each write holds the instance lock.
+	type instRef struct {
+		project string
+		name    string
 	}
 
-	// Collect the instances using the volume, their updates can't run in the transaction of the callback.
-	users := map[int]volumeUser{}
+	var instRefs []instRef
 	err := storagePools.VolumeUsedByInstanceDevices(s, oldPoolName, projectName, oldVol, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
-		users[dbInst.ID] = volumeUser{inst: dbInst, project: project, usedByDevices: usedByDevices}
-
+		instRefs = append(instRefs, instRef{project: dbInst.Project, name: dbInst.Name})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	volumes := map[instance.DiskVolume]instance.DiskVolume{{Pool: oldPoolName, Name: oldVol.Name}: {Pool: newPoolName, Name: newVol.Name}}
-
-	for _, user := range users {
-		inst, err := instance.Load(s, user.inst, user.project)
-		if err != nil {
-			return err
-		}
-
-		// A restore applies the devices of a snapshot, so they follow the volume too.
-		err = storagePoolVolumeUpdateSnapshotUsers(ctx, s, inst, volumes, reverter)
-		if err != nil {
-			return err
-		}
-
-		// Update the instances using the volume with a local (non-expanded) device.
-		changed := false
-		localDevices := inst.LocalDevices()
-		for _, devName := range user.usedByDevices {
-			_, exists := localDevices[devName]
-			if exists {
-				localDevices[devName]["pool"] = newPoolName
-
-				volFields := strings.SplitN(localDevices[devName]["source"], "/", 2)
-				volFields[0] = newVol.Name
-				localDevices[devName]["source"] = strings.Join(volFields, "/")
-				changed = true
-			}
-		}
-
-		if !changed {
-			continue
-		}
-
-		args := db.InstanceArgs{
-			Architecture: inst.Architecture(),
-			Description:  inst.Description(),
-			Config:       inst.LocalConfig(),
-			Devices:      localDevices,
-			Ephemeral:    inst.IsEphemeral(),
-			Profiles:     inst.Profiles(),
-			Project:      inst.Project().Name,
-			Type:         inst.Type(),
-			Snapshot:     inst.IsSnapshot(),
-		}
-
-		err = inst.Update(args, false)
+	for _, ref := range instRefs {
+		err := storagePoolVolumeUpdateInstance(ctx, s, ref.project, ref.name, oldPoolName, oldVol, newPoolName, newVol, reverter)
 		if err != nil {
 			return err
 		}
@@ -166,6 +121,67 @@ func storagePoolVolumeWriteSnapshotDevices(ctx context.Context, s *state.State, 
 	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		return dbCluster.UpdateDevices(ctx, tx.Tx(), "instances_snapshots", "instance_snapshot", snapshotID, dbDevices)
 	})
+}
+
+// storagePoolVolumeUpdateInstance rewrites one instance's disk devices that point at a renamed or
+// moved custom volume, and those of its snapshots, holding the instance operation lock and reloading the current record so a
+// concurrent instance update can't be reverted by writing back a stale copy. The reverter writes back the devices of the snapshots.
+func storagePoolVolumeUpdateInstance(ctx context.Context, s *state.State, projectName string, instName string, oldPoolName string, oldVol *api.StorageVolume, newPoolName string, newVol *api.StorageVolume, reverter *revert.Reverter) error {
+	unlock, err := instanceOperationLock(s.ShutdownCtx, projectName, instName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	inst, err := instance.LoadByProjectAndName(s, projectName, instName)
+	if err != nil {
+		return err
+	}
+
+	// A restore applies the devices of a snapshot, so they follow the volume too.
+	volumes := map[instance.DiskVolume]instance.DiskVolume{{Pool: oldPoolName, Name: oldVol.Name}: {Pool: newPoolName, Name: newVol.Name}}
+	err = storagePoolVolumeUpdateSnapshotUsers(ctx, s, inst, volumes, reverter)
+	if err != nil {
+		return err
+	}
+
+	// Update the local (non-expanded) devices that use the volume.
+	changed := false
+	localDevices := inst.LocalDevices()
+	for _, dev := range localDevices {
+		if dev["type"] != "disk" || dev["pool"] != oldPoolName {
+			continue
+		}
+
+		volFields := strings.SplitN(dev["source"], "/", 2)
+		if volFields[0] != oldVol.Name {
+			continue
+		}
+
+		dev["pool"] = newPoolName
+		volFields[0] = newVol.Name
+		dev["source"] = strings.Join(volFields, "/")
+		changed = true
+	}
+
+	if !changed {
+		return nil
+	}
+
+	args := db.InstanceArgs{
+		Architecture: inst.Architecture(),
+		Description:  inst.Description(),
+		Config:       inst.LocalConfig(),
+		Devices:      localDevices,
+		Ephemeral:    inst.IsEphemeral(),
+		Profiles:     inst.Profiles(),
+		Project:      inst.Project().Name,
+		Type:         inst.Type(),
+		Snapshot:     inst.IsSnapshot(),
+	}
+
+	return inst.Update(args, false)
 }
 
 // storagePoolVolumeUsedByGet returns a list of URL resources that use the volume.
