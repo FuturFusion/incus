@@ -76,6 +76,11 @@ func storagePoolVolumeTypeFileHandler(d *Daemon, r *http.Request) response.Respo
 		return response.SmartError(err)
 	}
 
+	// Only filesystem volumes have a file tree; the mount path of other content types holds the disk image.
+	if volumeDB.ContentType != db.StoragePoolVolumeContentTypeNameFS {
+		return response.BadRequest(errors.New("Only filesystem volumes support file access"))
+	}
+
 	diskVolName := project.StorageVolume(volumeProjectName, volumeName)
 	vol := pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentTypeFS, diskVolName, volumeDB.Config)
 
