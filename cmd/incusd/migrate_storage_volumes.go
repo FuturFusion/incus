@@ -417,13 +417,20 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 
 	if c.refresh {
 		// A refresh of a missing volume creates it.
-		_, err = storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
+		dbVol, err := storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
 		if err != nil && !response.IsNotFoundError(err) {
 			c.sendControl(err)
 			return err
 		}
 
-		createsVolume = response.IsNotFoundError(err)
+		// Reject a refresh that would change the content type before deleting any target snapshots.
+		if dbVol != nil && dbVol.ContentType != req.ContentType {
+			err := fmt.Errorf("Volume of content type %q cannot be refreshed from a volume of content type %q", dbVol.ContentType, req.ContentType)
+			c.sendControl(err)
+			return err
+		}
+
+		createsVolume = dbVol == nil
 	}
 
 	// A volume-only refresh keeps the target's own snapshots, as it does on one member.
