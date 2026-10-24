@@ -4940,6 +4940,7 @@ func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation
 		DiskPath:    diskPath,
 		BackingPath: backingPaths,
 		VolumePaths: volumePaths,
+		Qcow2:       drivers.IsQcow2Block(vol),
 	}
 
 	reverter.Success() // From here on it is up to caller to call UnmountInstance() when done.
@@ -6284,6 +6285,7 @@ func (b *backend) MountInstanceSnapshot(inst instance.Instance, op *operations.O
 
 	mountInfo := &MountInfo{
 		DiskPath: diskPath,
+		Qcow2:    drivers.IsQcow2Block(vol),
 	}
 
 	return mountInfo, nil
@@ -9354,7 +9356,7 @@ func (b *backend) mountCustomVolume(projectName, volName string, user func() (in
 	}
 
 	// Perform the mount.
-	mountInfo := &MountInfo{}
+	mountInfo := &MountInfo{Qcow2: drivers.IsQcow2Block(vol)}
 	release, err := b.mountDisk(snapshotDisk{vol: vol, projectName: projectName, user: user}, registering, op)
 	if err != nil {
 		return nil, err
@@ -14522,8 +14524,14 @@ func (b *backend) GetInstanceNBD(inst instance.Instance, writable bool) (net.Con
 		return nil, nil, err
 	}
 
+	// Load the volume config so the disk format comes from it rather than from the disk's own bytes.
+	dbVol, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), drivers.VolumeTypeVM)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
-	vol := b.GetVolume(drivers.VolumeTypeVM, drivers.ContentTypeBlock, volStorageName, nil)
+	vol := b.GetVolume(drivers.VolumeTypeVM, drivers.ContentTypeBlock, volStorageName, dbVol.Config)
 
 	// The previous export of the instance may still be tearing down, so wait for it.
 	unlock, err := NBDOperationLock(inst.Project().Name, inst.Name(), nbdRootDiskLockTimeout)
@@ -14617,7 +14625,7 @@ func (b *backend) GetCustomVolumeNBD(projectName string, volName string, writabl
 	}
 
 	volStorageName := project.StorageVolume(projectName, volName)
-	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentTypeBlock, volStorageName, nil)
+	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentTypeBlock, volStorageName, dbVol.Config)
 
 	// Convert the volume type name to our internal integer representation.
 	volumeDbType, err := VolumeTypeNameToDBType(dbVol.Type)
@@ -14693,6 +14701,14 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 		cmd.Args = append(cmd.Args, "--read-only")
 	}
 
+	// Set the format from the volume config so qemu-nbd can't auto-detect a tenant-crafted header.
+	nbdFormat := "raw"
+	if drivers.IsQcow2Block(vol) {
+		nbdFormat = drivers.BlockVolumeTypeQcow2
+	}
+
+	cmd.Args = append(cmd.Args, fmt.Sprintf("--format=%s", nbdFormat))
+
 	// Share the qemu-nbd process safely between the worker and this goroutine.
 	var procMu sync.Mutex
 	var proc *os.Process
@@ -14714,12 +14730,13 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 				return err
 			}
 
-			imgInfo, err := drivers.Qcow2Info(volDiskPath)
-			if err != nil {
-				return err
-			}
+			// Only probe for bitmaps on a volume the config says is qcow2.
+			if drivers.IsQcow2Block(vol) {
+				imgInfo, err := drivers.Qcow2Info(volDiskPath)
+				if err != nil {
+					return err
+				}
 
-			if imgInfo.Format == "qcow2" && len(imgInfo.FormatSpecific.Data.Bitmaps) > 0 {
 				for _, b := range imgInfo.FormatSpecific.Data.Bitmaps {
 					cmd.Args = append(cmd.Args, fmt.Sprintf("--bitmap=%s", b.Name))
 				}

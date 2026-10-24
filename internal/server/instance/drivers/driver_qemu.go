@@ -10986,21 +10986,18 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 	fPath := fmt.Sprintf("%s/rootfs.img", tmpPath)
 
 	// On some storage drivers (lvmcluster), the volume holds a qcow2 container rather than raw data.
+	// Take the format from the volume config, never from the disk's own (tenant-controlled) content.
 	srcFormat := "raw"
-	isQcow2, err := d.isQCOW2(mountInfo.DiskPath)
-	if err != nil {
-		return nil, fmt.Errorf("Failed checking disk format: %w", err)
-	}
 
 	// qemu-img also reads the layers below a qcow2 image, which stay active until it ends.
 	var backingPaths []string
-	if isQcow2 {
+	if mountInfo.Qcow2 {
 		srcFormat = storageDrivers.BlockVolumeTypeQcow2
 		backingPaths = mountInfo.BackingPath
 	}
 
 	// A snapshot's layers are the snapshots recorded before it, they stay mounted until the export ends.
-	if isQcow2 && d.IsSnapshot() {
+	if mountInfo.Qcow2 && d.IsSnapshot() {
 		pool, err := d.getStoragePool()
 		if err != nil {
 			return nil, err

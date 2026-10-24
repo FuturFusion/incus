@@ -30,6 +30,7 @@ type MountInfo struct {
 	BackingPath []string                             // The location of the block disk (backing disk for qcow2).
 	VolumePaths []string                             // The paths naming the volumes of the block disk and of its backing disks (qcow2).
 	PostHooks   []func(inst instance.Instance) error // Hooks to be called following a mount.
+	Qcow2       bool                                 // Whether the disk is qcow2 formatted (from the volume config, not its content).
 }
 
 // Type represents an Incus storage pool type.
