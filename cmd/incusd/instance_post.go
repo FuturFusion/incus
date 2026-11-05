@@ -916,19 +916,6 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		targetInstInfo.Profiles = req.Profiles
 	}
 
-	// Check the overrides against the stored config, as the migration request can otherwise set restricted keys.
-	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
-	})
-	if err != nil {
-		return err
-	}
-
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != instanceSecureBootEnabled(targetInstInfo.Config, inst.Profiles()) {
-		targetInstInfo.Config["volatile.apply_nvram"] = "true"
-	}
-
 	// Handle storage pool override.
 	if req.Pool != "" {
 		err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
@@ -960,6 +947,20 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// Add the device to local config.
 		targetInstInfo.Devices[rootDevKey] = rootDev
+	}
+
+	// Enforce project restrictions against the overridden config, including the
+	// pool override, as the target member doesn't check cluster notifications.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
+	})
+	if err != nil {
+		return err
+	}
+
+	// If "security.secureboot" has changed, force an NVRAM reset (VMs only). Set after the check, which refuses the key.
+	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != instanceSecureBootEnabled(targetInstInfo.Config, inst.Profiles()) {
+		targetInstInfo.Config["volatile.apply_nvram"] = "true"
 	}
 
 	// Handle local changes (name, project, storage).
