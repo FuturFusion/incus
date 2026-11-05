@@ -244,7 +244,7 @@ func storagePoolVolumeSnapshotsTypePost(d *Daemon, r *http.Request) response.Res
 		var i int
 
 		_ = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, poolName, volumeName, volumeType, renderedPattern)
+			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, projectName, poolName, volumeName, volumeType, renderedPattern)
 
 			return nil
 		})
@@ -1993,7 +1993,7 @@ func volumeDetermineNextSnapshotName(ctx context.Context, s *state.State, volume
 		var i int
 
 		_ = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, volume.PoolName, volume.Name, db.StoragePoolVolumeTypeCustom, pattern)
+			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, volume.ProjectName, volume.PoolName, volume.Name, db.StoragePoolVolumeTypeCustom, pattern)
 
 			return nil
 		})
@@ -2003,9 +2003,8 @@ func volumeDetermineNextSnapshotName(ctx context.Context, s *state.State, volume
 
 	snapshotExists := false
 
+	// Only the volume's own snapshots matter, same-named volumes elsewhere are unrelated.
 	var snapshots []db.StorageVolumeArgs
-
-	// Only the snapshots of this volume (its project, pool and name) can clash with the new snapshot.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		poolID, err := tx.GetStoragePoolID(ctx, volume.PoolName)
 		if err != nil {
@@ -2033,7 +2032,7 @@ func volumeDetermineNextSnapshotName(ctx context.Context, s *state.State, volume
 		var i int
 
 		_ = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, volume.PoolName, volume.Name, db.StoragePoolVolumeTypeCustom, pattern)
+			i = tx.GetNextStorageVolumeSnapshotIndex(ctx, volume.ProjectName, volume.PoolName, volume.Name, db.StoragePoolVolumeTypeCustom, pattern)
 
 			return nil
 		})
