@@ -66,6 +66,26 @@ func (s *Server) SetLocalLocation(location string) {
 	s.location = location
 }
 
+// CloseListeners closes the listeners opened by a matching identity.
+func (s *Server) CloseListeners(match func(protocol string, username string) bool) {
+	matched := []*Listener{}
+
+	s.lock.Lock()
+	for _, listener := range s.listeners {
+		requestor := listener.requestor
+		if requestor != nil && requestor.Username != "" && match(requestor.Protocol, requestor.Username) {
+			matched = append(matched, listener)
+		}
+	}
+
+	s.lock.Unlock()
+
+	// Close outside of the lock, closing logs and log entries are broadcast as events.
+	for _, listener := range matched {
+		listener.Close()
+	}
+}
+
 // AddListener creates and returns a new event listener.
 func (s *Server) AddListener(projectName string, allProjects bool, serverEvents bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string, requestor *api.EventLifecycleRequestor) (*Listener, error) {
 	if allProjects && projectName != "" {
