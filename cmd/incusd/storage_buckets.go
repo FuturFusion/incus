@@ -732,6 +732,12 @@ func storagePoolBucketsPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Local buckets live on this member, so the project must be allowed to use it.
+	resp = storagePoolMemberAllowed(s, r, poolName, bucketProjectName)
+	if resp != nil {
+		return resp
+	}
+
 	// Enforce the project's storage pool restrictions, for a restore too.
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return project.AllowBucketCreation(tx, request.ProjectParam(r), poolName)
