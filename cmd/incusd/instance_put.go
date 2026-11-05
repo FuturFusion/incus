@@ -316,6 +316,12 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		snap = name + internalInstance.SnapshotDelimiter + snap
 	}
 
+	// Only the instance's own snapshots can be restored.
+	parentName, _, _ := api.GetParentAndSnapshotName(snap)
+	if parentName != name {
+		return fmt.Errorf("Snapshot %q doesn't belong to instance %q", snap, name)
+	}
+
 	// Lock the snapshot against its deletion, which holds the same lock.
 	snapOp, err := operationlock.Create(projectName, snap, op, operationlock.ActionRestoreSource, false, false)
 	if err != nil {
