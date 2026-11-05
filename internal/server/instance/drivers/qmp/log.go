@@ -1,12 +1,20 @@
 package qmp
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sync"
 
 	"github.com/lxc/incus/v7/shared/logger"
 )
+
+// qmpLogMaxEntry bounds a single entry, commands carry client-chosen names.
+const qmpLogMaxEntry = 64 * 1024
+
+// qmpLogMaxSize is the size at which the log is rotated.
+const qmpLogMaxSize = 16 * 1024 * 1024
 
 type qmpLog struct {
 	logFile string
@@ -62,14 +70,50 @@ func (ql *qmpLog) Write(p []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	n, err = ql.log.Write(p)
-	if err != nil && !ql.failed {
-		logger.Warn("Failed writing QMP log", logger.Ctx{"path": ql.logFile, "err": err})
+	entry := p
+	if len(entry) > qmpLogMaxEntry {
+		entry = append(entry[:qmpLogMaxEntry:qmpLogMaxEntry], []byte("... (truncated)\n")...)
 	}
 
-	ql.failed = err != nil
+	// Rotate once the file would exceed the limit, it's otherwise only rotated at VM start.
+	var rotateErr error
+	fi, err := ql.log.Stat()
+	if err == nil && fi.Size()+int64(len(entry)) > qmpLogMaxSize {
+		rotateErr = ql.rotate()
+	}
+
+	// Without a new file, the current one stays in use.
+	n, err = ql.log.Write(entry)
+	if err == nil {
+		n = len(p)
+	}
+
+	logErr := errors.Join(rotateErr, err)
+	if logErr != nil && !ql.failed {
+		logger.Warn("Failed writing QMP log", logger.Ctx{"path": ql.logFile, "err": logErr})
+	}
+
+	ql.failed = logErr != nil
 
 	return n, err
+}
+
+// rotate moves the log aside and starts a new one, the lock must be held. The current file stays open if that fails.
+func (ql *qmpLog) rotate() error {
+	err := os.Rename(ql.logFile, ql.logFile+".old")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	log, err := os.OpenFile(ql.logFile, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+
+	_ = ql.log.Close()
+	ql.log = log
+
+	return nil
 }
 
 // Close closes the log and wait the channel clean.
