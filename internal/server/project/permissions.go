@@ -1985,10 +1985,11 @@ func projectHasLimitsOrRestrictions(project api.Project) bool {
 // Hold information associated with the project, such as profiles and
 // instances.
 type projectInfo struct {
-	Project   api.Project
-	Profiles  []api.Profile
-	Instances []api.Instance
-	Volumes   []db.StorageVolumeArgs
+	Project    api.Project
+	Profiles   []api.Profile
+	Instances  []api.Instance
+	Volumes    []db.StorageVolumeArgs
+	ImagesSize int64
 
 	// The project before a change of its instances or profiles, not set for one that adds something.
 	Before *projectInfo
@@ -2113,6 +2114,22 @@ func fetchProject(tx *db.ClusterTx, projectName string, skipIfNoLimits bool) (*p
 		Volumes:   volumes,
 	}
 
+	// The project's own images count against its disk limit.
+	if projectName == api.ProjectDefaultName || util.IsTrue(project.Config["features.images"]) {
+		images, err := cluster.GetImages(ctx, tx.Tx(), cluster.ImageFilter{Project: &projectName})
+		if err != nil {
+			return nil, fmt.Errorf("Fetch project images from database: %w", err)
+		}
+
+		for _, image := range images {
+			if image.Size < 0 {
+				return nil, fmt.Errorf("Invalid size for image %q in project %q: Negative value %d", image.Fingerprint, projectName, image.Size)
+			}
+
+			info.ImagesSize = addLimit(info.ImagesSize, image.Size)
+		}
+	}
+
 	return info, nil
 }
 
@@ -2150,6 +2167,10 @@ func getTotalsAcrossProjectEntities(info *projectInfo, keys []string, skipUnset 
 
 	for _, key := range keys {
 		totals[key] = 0
+		if key == "limits.disk" {
+			totals[key] = info.ImagesSize
+		}
+
 		if key == "limits.disk" || strings.HasPrefix(key, projectLimitDiskPool) {
 			poolName := ""
 			fields := strings.SplitN(key, projectLimitDiskPool, 2)
