@@ -641,8 +641,8 @@ func ImageVirtualSize(sysOS *sys.OS, imgPath string) (int64, error) {
 	return imgInfo.VirtualSize, nil
 }
 
-// tarballContentSize returns the total size of the entries in a possibly compressed tarball.
-func tarballContentSize(path string, outputPath string) (int64, error) {
+// tarballContentSize returns the total size of the entries in a possibly compressed tarball, giving up past maxSize.
+func tarballContentSize(path string, outputPath string, maxSize int64) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return -1, err
@@ -655,7 +655,7 @@ func tarballContentSize(path string, outputPath string) (int64, error) {
 		return -1, err
 	}
 
-	tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), f, unpacker, outputPath)
+	tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), f, unpacker, outputPath, maxSize)
 	if err != nil {
 		return -1, err
 	}
@@ -972,13 +972,16 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			}
 
 			if sizeBytes > 0 {
-				contentSize, err := tarballContentSize(imageFile, tempDir)
+				// The qcow2 file of a full disk is larger than the disk, by the tables that describe its clusters.
+				maxContentSize := sizeBytes + sizeBytes/1024 + (4 * 1024 * 1024)
+
+				// Leave room for the tarball's own headers.
+				contentSize, err := tarballContentSize(imageFile, tempDir, maxContentSize+(4*1024*1024))
 				if err != nil {
 					return -1, err
 				}
 
-				// The qcow2 file of a full disk is larger than the disk, by the tables that describe its clusters.
-				if contentSize > sizeBytes+sizeBytes/1024+(4*1024*1024) {
+				if contentSize > maxContentSize {
 					return -1, fmt.Errorf("Image content size (%d) exceeds the volume size (%d)", contentSize, sizeBytes)
 				}
 			}
