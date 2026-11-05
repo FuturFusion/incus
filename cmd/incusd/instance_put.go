@@ -140,6 +140,16 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	var do func(*operations.Operation) error
 	var opType operationtype.Type
 	if configRaw.Restore == "" {
+		curProfiles := make([]string, 0, len(inst.Profiles()))
+		for _, profile := range inst.Profiles() {
+			curProfiles = append(curProfiles, profile.Name)
+		}
+
+		err = checkAttachedAccess(s, r, projectName, configRaw.Profiles, curProfiles, configRaw.Devices, inst.LocalDevices().CloneNative())
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		if configRaw.Config == nil {
 			configRaw.Config = map[string]string{}
 		}
