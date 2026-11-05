@@ -774,6 +774,12 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 			return response.BadRequest(err)
 		}
 
+		// Migrating a snapshot exposes the instance content.
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectInstance(snapInst.Project().Name, parentName), auth.EntitlementCanEdit)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		if reqNew.Live {
 			if parentName != reqNew.Name {
 				return response.BadRequest(fmt.Errorf("Instance name cannot be changed during stateful copy (%q to %q)", parentName, reqNew.Name))
