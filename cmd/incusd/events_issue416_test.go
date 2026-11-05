@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -189,7 +188,7 @@ func (l *issue416Listener) until(key string, timeout time.Duration) ([]api.Event
 	}
 }
 
-// TestIssue416ProjectlessOperationEvents checks that project-less operation events reach only listeners with event rights on the default project, and the requestor of the operation.
+// TestIssue416ProjectlessOperationEvents checks that project-less operation events reach only listeners with the right to view privileged events, and the requestor of the operation.
 func TestIssue416ProjectlessOperationEvents(t *testing.T) {
 	cluster, cleanup := db.NewTestCluster(t)
 	t.Cleanup(cleanup)
@@ -212,9 +211,6 @@ func TestIssue416ProjectlessOperationEvents(t *testing.T) {
 		"dave":  {"project:default|can_view_operations"},
 		"erin":  {"project:p1|can_view_events", "project:default|can_view_events"},
 		"frank": {"server:incus|can_view_privileged_events"},
-		"gina":  {"project:p1|can_view_events"},
-	}, failures: map[string][]string{
-		"gina": {"project:default|can_view_events"},
 	}}, []string{"p1"})
 
 	eventServer := events.NewServer(false, false, nil)
@@ -244,11 +240,11 @@ func TestIssue416ProjectlessOperationEvents(t *testing.T) {
 		{name: "bob-all", id: bob, query: "type=operation&all-projects=1", want: []string{"rename", "p1"}},
 		{name: "cert-p1", id: cert, query: "type=operation&project=p1", want: []string{"p1"}},
 		{name: "cert-all", id: cert, query: "type=operation&all-projects=1", want: []string{"p1"}},
-		{name: "carol-all", id: carol, query: "type=operation&all-projects=1", want: projectless},
-		{name: "carol-default", id: carol, query: "type=operation&project=default", want: projectless},
+		{name: "carol-all", id: carol, query: "type=operation&all-projects=1"},
+		{name: "carol-default", id: carol, query: "type=operation&project=default"},
 		{name: "dave-all", id: dave, query: "type=operation&all-projects=1"},
-		{name: "erin-p1", id: erin, query: "type=operation&project=p1", want: append(slices.Clone(projectless), "p1")},
-		{name: "frank-all", id: frank, query: "type=operation,logging&all-projects=1", want: []string{"logging"}},
+		{name: "erin-p1", id: erin, query: "type=operation&project=p1", want: []string{"p1"}},
+		{name: "frank-all", id: frank, query: "type=operation,logging&all-projects=1", want: append(slices.Clone(projectless), "logging")},
 		{name: "internal-all", id: internal, query: "type=operation,logging&all-projects=1", want: append(slices.Clone(projectless), "p1", "logging")},
 	}
 
@@ -334,24 +330,5 @@ func TestIssue416ProjectlessOperationEvents(t *testing.T) {
 		}
 
 		assert.ElementsMatch(t, l.want, got, "Listener %s", l.name)
-	}
-
-	// A failing check of the default project refuses a single-project subscription instead of silently withholding events.
-	header := http.Header{}
-	header.Set("X-Issue416-User", "gina")
-	header.Set("X-Issue416-Protocol", api.AuthenticationMethodOIDC)
-	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/1.0/events?type=operation&project=p1", header)
-	if conn != nil {
-		_ = conn.Close()
-	}
-
-	if assert.ErrorIs(t, err, websocket.ErrBadHandshake) && assert.NotNil(t, resp) {
-		body, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		assert.Contains(t, string(body), "Failed project:default|can_view_events")
-	}
-
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
 	}
 }

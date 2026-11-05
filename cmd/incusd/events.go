@@ -125,24 +125,6 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		}
 	}
 
-	// A single-project listener gets project-less operation events with event rights on the default project.
-	if projectName != "" {
-		canViewDefault := projectName == api.ProjectDefaultName
-		if !canViewDefault && slices.Contains(types, api.EventTypeOperation) {
-			err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(api.ProjectDefaultName), auth.EntitlementCanViewEvents)
-			if err != nil && !api.StatusErrorCheck(err, http.StatusForbidden) {
-				return err
-			}
-
-			canViewDefault = err == nil
-		}
-
-		projectObject := auth.ObjectProject(projectName)
-		projectPermissionFunc = func(object auth.Object) bool {
-			return object == projectObject || (canViewDefault && object == auth.ObjectProject(api.ProjectDefaultName))
-		}
-	}
-
 	l := logger.AddContext(logger.Ctx{"remote": r.RemoteAddr})
 
 	var excludeLocations []string
@@ -196,7 +178,7 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 	defer logger.WarnOnErrorExcept(conn.Close, []error{net.ErrClosed}, "Failed to close connection") // Ensure listener below ends when this function ends.
 
 	listenerConnection := events.NewWebsocketListenerConnection(conn)
-	listener, err := s.Events.AddListener(projectName, allProjects, projectPermissionFunc, listenerConnection, types, excludeSources, recvFunc, excludeLocations, request.CreateRequestor(r))
+	listener, err := s.Events.AddListener(projectName, allProjects, canViewPrivilegedEvents, projectPermissionFunc, listenerConnection, types, excludeSources, recvFunc, excludeLocations, request.CreateRequestor(r))
 	if err != nil {
 		l.Warn("Failed to add event listener", logger.Ctx{"err": err})
 		return nil

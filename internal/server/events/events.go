@@ -67,7 +67,7 @@ func (s *Server) SetLocalLocation(location string) {
 }
 
 // AddListener creates and returns a new event listener.
-func (s *Server) AddListener(projectName string, allProjects bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string, requestor *api.EventLifecycleRequestor) (*Listener, error) {
+func (s *Server) AddListener(projectName string, allProjects bool, serverEvents bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string, requestor *api.EventLifecycleRequestor) (*Listener, error) {
 	if allProjects && projectName != "" {
 		return nil, errors.New("Cannot specify project name when listening for events on all projects")
 	}
@@ -89,11 +89,11 @@ func (s *Server) AddListener(projectName string, allProjects bool, projectPermis
 		},
 
 		allProjects:           allProjects,
+		serverEvents:          serverEvents,
 		projectName:           projectName,
 		projectPermissionFunc: projectPermissionFunc,
 		excludeSources:        excludeSources,
 		excludeLocations:      excludeLocations,
-		canViewDefault:        projectPermissionFunc(auth.ObjectProject(api.ProjectDefaultName)),
 		requestor:             requestor,
 	}
 
@@ -210,8 +210,9 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource, requestor *
 			continue
 		}
 
-		// A project-less operation event needs event rights on the default project, unless the listener requested the operation.
-		if event.Project == "" && event.Type == api.EventTypeOperation && !listener.canViewDefault && !listener.isRequestor(requestor) {
+		// Events without a project are server-wide and describe other projects' resources. The requestor of an operation
+		// still gets its events, as a client waits for them.
+		if event.Project == "" && !listener.serverEvents && !listener.isRequestor(requestor) {
 			continue
 		}
 
@@ -244,11 +245,11 @@ type Listener struct {
 	listenerCommon
 
 	allProjects           bool
+	serverEvents          bool
 	projectName           string
 	projectPermissionFunc auth.PermissionChecker
 	excludeSources        []EventSource
 	excludeLocations      []string
-	canViewDefault        bool
 	requestor             *api.EventLifecycleRequestor
 }
 
