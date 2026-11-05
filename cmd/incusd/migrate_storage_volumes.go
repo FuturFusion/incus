@@ -538,11 +538,8 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 			} else if !msg.GetSuccess() {
 				sourceErr = errors.New(msg.GetMessage())
 			} else {
-				// The source can only tell us it failed (e.g. if
-				// checkpointing failed). We have to tell the source
-				// whether or not the restore was successful.
-				logger.Warn("Unknown message from migration source", logger.Ctx{"message": msg.GetMessage()})
-				control = c.controlChannel()
+				// The source can only tell us it failed, anything else ends the migration.
+				sourceErr = errors.New("Unexpected message from migration source")
 			}
 		}
 	}
