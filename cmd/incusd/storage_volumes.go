@@ -958,8 +958,13 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(errors.New("Volume by that name already exists"))
 	}
 
-	// A refresh must not write into a volume that a running instance uses.
+	// On every route, a refresh may not write into a volume holding the daemon's data, nor into one that a running instance uses.
 	if dbVolume != nil && req.Source.Refresh {
+		err = storagePoolVolumeUsedByDaemon(s, projectName, poolName, req.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		err = storagePools.CheckCustomVolumeRefresh(s, poolName, projectName, &dbVolume.StorageVolume)
 		if err != nil {
 			return response.SmartError(err)
@@ -1050,6 +1055,12 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		// Check that the caller is allowed to view the source volume.
 		var srcProjectName, srcPoolName string
 		srcProjectName, srcPoolName, err = storageVolumeCopySourceCheck(s, r, projectName, poolName, req.Source)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// The source of the copy may not be a volume holding the daemon's data.
+		err = storagePoolVolumeUsedByDaemon(s, srcProjectName, srcPoolName, req.Source.Name)
 		if err != nil {
 			return response.SmartError(err)
 		}
@@ -1637,6 +1648,11 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	err = storagePoolVolumeUsedByDaemon(s, projectName, srcPoolName, volumeName)
 	if err != nil {
 		return response.SmartError(err)
 	}

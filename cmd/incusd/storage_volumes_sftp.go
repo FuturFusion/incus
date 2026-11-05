@@ -95,6 +95,11 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 		return response.SmartError(err)
 	}
 
+	err = storagePoolVolumeUsedByDaemon(s, volumeProjectName, poolName, volumeName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Redirect to correct server if needed.
 	var conn net.Conn
 
