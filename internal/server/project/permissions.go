@@ -1860,7 +1860,7 @@ func AllowProfileCreation(tx *db.ClusterTx, projectName string, req api.Profiles
 }
 
 // AllowProfileUpdate checks that project limits and restrictions are not
-// violated when changing a profile. A profile of the default project is also checked against the limits of the projects that use it.
+// violated when changing a profile. A profile of the default project is also checked against the limits and restrictions of the projects that use it.
 func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut) error {
 	err := allowProfileUpdate(tx, projectName, profileName, req, false)
 	if err != nil || projectName != api.ProjectDefaultName {
@@ -1886,7 +1886,6 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 }
 
 // allowProfileUpdate checks the change of a profile against one project whose instances use it.
-// A shared profile is only checked against the limits, as a restricted project has its own profiles.
 func allowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut, shared bool) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
@@ -1917,6 +1916,9 @@ func allowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 
 	if shared {
 		err = checkSharedProfileLimits(info)
+		if err == nil {
+			err = checkSharedProfileRestrictions(tx, info, profileName)
+		}
 	} else {
 		err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	}
@@ -1964,6 +1966,42 @@ func checkSharedProfileLimits(info *projectInfo) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// checkSharedProfileRestrictions checks a changed profile of the default project, with the instances that use it, against the restrictions of another project.
+// Like for the limits, its error doesn't tell what the project holds.
+func checkSharedProfileRestrictions(tx *db.ClusterTx, info *projectInfo, profileName string) error {
+	restricted := &projectInfo{Project: info.Project}
+
+	// The limits are checked separately.
+	aggregateKeys := aggregateLimitKeys(info.Project)
+	restricted.Project.Config = maps.Clone(info.Project.Config)
+	maps.DeleteFunc(restricted.Project.Config, func(key string, _ string) bool { return slices.Contains(aggregateKeys, key) })
+
+	// Other profiles and instances aren't affected, so they can't block the change.
+	for _, profile := range info.Profiles {
+		if profile.Name == profileName {
+			restricted.Profiles = append(restricted.Profiles, profile)
+		}
+	}
+
+	instances, err := expandInstancesConfigAndDevices(info.Instances, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	for _, inst := range instances {
+		if slices.Contains(inst.Profiles, profileName) {
+			restricted.Instances = append(restricted.Instances, inst)
+		}
+	}
+
+	err = checkRestrictionsAndAggregateLimits(tx, restricted, -1)
+	if err != nil {
+		return api.StatusErrorf(http.StatusForbidden, "Profile isn't allowed by the restrictions of project %q", info.Project.Name)
 	}
 
 	return nil

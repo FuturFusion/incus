@@ -181,6 +181,60 @@ func TestAllowProfileUpdate_SharedProfile(t *testing.T) {
 	})
 }
 
+// A profile of the default project is checked against the restrictions of the projects whose instances use it.
+func TestAllowProfileUpdate_SharedProfileRestrictions(t *testing.T) {
+	size := func(value string) map[string]map[string]string { return issue628Root(map[string]string{"size": value}) }
+	profile := api.ProfilePut{Devices: size("5GiB")}
+	privileged := api.ProfilePut{Config: map[string]string{"security.privileged": "true"}, Devices: size("5GiB")}
+	refused := `Profile isn't allowed by the restrictions of project "p1"`
+
+	rows := []struct {
+		name     string
+		config   map[string]string
+		profiles []string
+		root     map[string]string
+		update   api.ProfilePut
+		refused  string
+	}{
+		{name: "forbidden", config: map[string]string{"restricted": "true"}, profiles: []string{"shared"}, update: privileged, refused: refused},
+		{name: "allowed-by-restriction", config: map[string]string{"restricted": "true", "restricted.containers.privilege": "allow"}, profiles: []string{"shared"}, update: privileged},
+		{name: "harmless", config: map[string]string{"restricted": "true"}, profiles: []string{"shared"}, update: api.ProfilePut{Description: "changed", Devices: size("6GiB")}},
+		{name: "over-limit-harmless", config: map[string]string{"restricted": "true", "limits.disk": "1GiB"}, profiles: []string{"shared"}, update: api.ProfilePut{Description: "changed", Devices: size("5GiB")}},
+		{name: "unused", config: map[string]string{"restricted": "true"}, profiles: []string{}, root: map[string]string{"size": "1GiB"}, update: privileged},
+		{name: "own-profiles", config: map[string]string{"restricted": "true", "features.profiles": "true"}, profiles: []string{"shared"}, update: privileged},
+		{name: "not-restricted", config: map[string]string{}, profiles: []string{"shared"}, update: privileged},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			tx := issue676Tx(t, profile)
+			issue676Project(t, tx, "p1", row.config, row.profiles, row.root)
+
+			err := project.AllowProfileUpdate(tx, api.ProjectDefaultName, "shared", row.update)
+			issue628Check(t, err, row.refused)
+			if err != nil {
+				require.NotContains(t, err.Error(), "c1")
+			}
+		})
+	}
+
+	// A forbidden profile that the project doesn't use can't block a harmless change of another one.
+	t.Run("other-profile", func(t *testing.T) {
+		tx := issue676Tx(t, profile)
+		issue676Project(t, tx, "p1", map[string]string{"restricted": "true"}, []string{"shared"}, nil)
+
+		ctx := context.Background()
+		id, err := cluster.CreateProfile(ctx, tx.Tx(), cluster.Profile{Project: api.ProjectDefaultName, Name: "other"})
+		require.NoError(t, err)
+
+		err = cluster.UpdateProfileConfig(ctx, tx.Tx(), id, privileged.Config)
+		require.NoError(t, err)
+
+		err = project.AllowProfileUpdate(tx, api.ProjectDefaultName, "shared", api.ProfilePut{Description: "changed", Devices: profile.Devices})
+		require.NoError(t, err)
+	})
+}
+
 // A change that doesn't raise a total is accepted while the project is over that limit.
 func TestAllowInstanceUpdate_OverLimit(t *testing.T) {
 	size := func(value string) map[string]string { return map[string]string{"size": value} }
