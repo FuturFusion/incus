@@ -3656,6 +3656,10 @@ Adds the server-managed `volatile.block.format_check` key to the block volumes o
 This adds the {config:option}`server-miscellaneous:instances.memory.reserve` server configuration key.
 When it's set, `POST /1.0/instances/<name>` refuses the live migration of a virtual machine to a cluster member that has too little memory for it.
 
+## `network_ovn_parent_shared`
+
+The `parent` of an OVN network can now be a network of the default project shared into the network's project through `restricted.networks.access`.
+
 ## `authorization_view_sensitive`
 
 Adds the `can_view_sensitive` entitlement to instances and profiles.
