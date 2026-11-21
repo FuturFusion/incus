@@ -604,6 +604,7 @@ var APIExtensions = []string{
 	"network_allocations_project",
 	"nic_bridged_vlan_ingress",
 	"events_target",
+	"network_ovn_parent_shared",
 	"authorization_view_sensitive",
 }
 

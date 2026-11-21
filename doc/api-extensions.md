@@ -3636,6 +3636,10 @@ This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and 
 
 Adds the `target` query parameter to `GET /1.0/events` to get the event stream of a specific cluster member.
 
+## `network_ovn_parent_shared`
+
+The `parent` of an OVN network can now be a network of the default project shared into the network's project through `restricted.networks.access`.
+
 ## `authorization_view_sensitive`
 
 Adds the `can_view_sensitive` entitlement to instances and profiles.
