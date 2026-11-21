@@ -3292,125 +3292,16 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 		return response.InternalError(err)
 	}
 
-	// Detect squashfs compression and convert to tarball.
-	_, err = backupFile.Seek(0, io.SeekStart)
+	tarFile, err := convertSquashfsBackup(backupFile)
 	if err != nil {
 		return response.InternalError(err)
 	}
 
-	_, algo, decomArgs, err := archive.DetectCompressionFile(backupFile)
+	backupFile = tarFile
+
+	bInfo, err := parseVolumeBackupInfo(r.Context(), s, backupFile, projectName, pool, volName)
 	if err != nil {
-		return response.InternalError(err)
-	}
-
-	if algo == ".squashfs" {
-		// Pass the temporary file as program argument to the decompression command.
-		decomArgs := append(decomArgs, backupFile.Name())
-
-		// Create temporary file to store the decompressed tarball in.
-		tarFile, err := os.CreateTemp(internalUtil.VarPath("backups"), fmt.Sprintf("%s_decompress_", backup.WorkingDirPrefix))
-		if err != nil {
-			return response.InternalError(err)
-		}
-
-		defer logger.WarnOnError(func() error { return os.Remove(tarFile.Name()) }, "Failed to remove tarball file")
-
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, tarFile)
-		if err != nil {
-			return response.InternalError(err)
-		}
-
-		// We don't need the original squashfs file anymore.
-		_ = backupFile.Close()
-		_ = os.Remove(backupFile.Name())
-
-		// Replace the backup file handle with the handle to the tar file.
-		backupFile = tarFile
-	}
-
-	// Parse the backup information.
-	_, err = backupFile.Seek(0, io.SeekStart)
-	if err != nil {
-		return response.InternalError(err)
-	}
-
-	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(backupFile, s.OS, backupFile.Name())
-	if err != nil {
-		return response.BadRequest(err)
-	}
-
-	bInfo.Project = projectName
-
-	// Override pool.
-	if pool != "" {
-		bInfo.Pool = pool
-	}
-
-	// Override volume name.
-	if volName != "" {
-		bInfo.Name = volName
-	}
-
-	// Validate the volume and snapshot names to avoid path traversal when used as path segments.
-	err = validate.IsAPIName(bInfo.Name, false)
-	if err != nil {
-		return response.BadRequest(fmt.Errorf("Invalid volume name: %w", err))
-	}
-
-	for _, snapName := range bInfo.Snapshots {
-		err = validate.IsAPIName(snapName, false)
-		if err != nil {
-			return response.BadRequest(fmt.Errorf("Invalid snapshot name: %w", err))
-		}
-	}
-
-	logger.Debug("Backup file info loaded", logger.Ctx{
-		"type":      bInfo.Type,
-		"name":      bInfo.Name,
-		"project":   bInfo.Project,
-		"backend":   bInfo.Backend,
-		"pool":      bInfo.Pool,
-		"optimized": *bInfo.OptimizedStorage,
-		"snapshots": bInfo.Snapshots,
-	})
-
-	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		// Check storage pool exists.
-		_, _, _, err = tx.GetStoragePoolInAnyState(ctx, bInfo.Pool)
-
-		return err
-	})
-	if response.IsNotFoundError(err) {
-		// The storage pool doesn't exist. If backup is in binary format (so we cannot alter
-		// the backup.yaml) or the pool has been specified directly from the user restoring
-		// the backup then we cannot proceed so return an error.
-		if *bInfo.OptimizedStorage || pool != "" {
-			return response.InternalError(fmt.Errorf("Storage pool not found: %w", err))
-		}
-
-		var profile *api.Profile
-
-		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// Otherwise try and restore to the project's default profile pool.
-			_, profile, err = tx.GetProfile(ctx, bInfo.Project, "default")
-
-			return err
-		})
-		if err != nil {
-			return response.InternalError(fmt.Errorf("Failed to get default profile: %w", err))
-		}
-
-		_, v, err := internalInstance.GetRootDiskDevice(profile.Devices)
-		if err != nil {
-			return response.InternalError(fmt.Errorf("Failed to get root disk device: %w", err))
-		}
-
-		// Use the default-profile's root pool.
-		bInfo.Pool = v["pool"]
-	} else if err != nil {
-		return response.InternalError(err)
+		return response.SmartError(err)
 	}
 
 	targetPool, err := storagePools.LoadByName(s, bInfo.Pool)
@@ -3425,15 +3316,9 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 		defer logger.WarnOnError(backupFile.Close, "Failed to close backup file")
 		defer runReverter.Fail()
 
-		// Check if the backup is optimized that the source pool driver matches the target pool driver.
-		if *bInfo.OptimizedStorage && targetPool.Driver().Info().Name != bInfo.Backend {
-			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, targetPool.Driver().Info().Name)
-		}
-
-		// Dump tarball to storage.
-		err := targetPool.CreateCustomVolumeFromBackup(*bInfo, backupFile, backup.DefaultBackupPrefix, nil)
+		err := restoreVolumeFromBackup(s, bInfo, backupFile)
 		if err != nil {
-			return fmt.Errorf("Create custom volume from backup: %w", err)
+			return err
 		}
 
 		runReverter.Success()
@@ -3453,4 +3338,152 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 	reverter.Success()
 	return operations.OperationResponse(op)
+}
+
+// convertSquashfsBackup converts a squashfs backup to a tarball, removing the original.
+func convertSquashfsBackup(backupFile *os.File) (*os.File, error) {
+	_, err := backupFile.Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, err
+	}
+
+	_, algo, decomArgs, err := archive.DetectCompressionFile(backupFile)
+	if err != nil {
+		return nil, err
+	}
+
+	if algo != ".squashfs" {
+		return backupFile, nil
+	}
+
+	// Pass the temporary file as program argument to the decompression command.
+	decomArgs = append(decomArgs, backupFile.Name())
+
+	// Create temporary file to store the decompressed tarball in.
+	tarFile, err := os.CreateTemp(internalUtil.VarPath("backups"), fmt.Sprintf("%s_decompress_", backup.WorkingDirPrefix))
+	if err != nil {
+		return nil, err
+	}
+
+	// Decompress to tarFile temporary file.
+	err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, tarFile)
+	if err != nil {
+		_ = tarFile.Close()
+		_ = os.Remove(tarFile.Name())
+		return nil, err
+	}
+
+	// We don't need the original squashfs file anymore.
+	_ = backupFile.Close()
+	_ = os.Remove(backupFile.Name())
+
+	return tarFile, nil
+}
+
+func parseVolumeBackupInfo(ctx context.Context, s *state.State, backupFile *os.File, projectName string, pool string, volName string) (*backup.Info, error) {
+	// Parse the backup information.
+	_, err := backupFile.Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, err
+	}
+
+	logger.Debug("Reading backup file info")
+	bInfo, err := backup.GetInfo(backupFile, s.OS, backupFile.Name())
+	if err != nil {
+		return nil, api.StatusErrorf(http.StatusBadRequest, "%s", err.Error())
+	}
+
+	bInfo.Project = projectName
+
+	// Override pool.
+	if pool != "" {
+		bInfo.Pool = pool
+	}
+
+	// Override volume name.
+	if volName != "" {
+		bInfo.Name = volName
+	}
+
+	// Validate the volume and snapshot names to avoid path traversal when used as path segments.
+	err = validate.IsAPIName(bInfo.Name, false)
+	if err != nil {
+		return nil, api.StatusErrorf(http.StatusBadRequest, "Invalid volume name: %s", err.Error())
+	}
+
+	for _, snapName := range bInfo.Snapshots {
+		err = validate.IsAPIName(snapName, false)
+		if err != nil {
+			return nil, api.StatusErrorf(http.StatusBadRequest, "Invalid snapshot name: %s", err.Error())
+		}
+	}
+
+	logger.Debug("Backup file info loaded", logger.Ctx{
+		"type":      bInfo.Type,
+		"name":      bInfo.Name,
+		"project":   bInfo.Project,
+		"backend":   bInfo.Backend,
+		"pool":      bInfo.Pool,
+		"optimized": *bInfo.OptimizedStorage,
+		"snapshots": bInfo.Snapshots,
+	})
+
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check storage pool exists.
+		_, _, _, err = tx.GetStoragePoolInAnyState(ctx, bInfo.Pool)
+
+		return err
+	})
+	if response.IsNotFoundError(err) {
+		// The storage pool doesn't exist. If backup is in binary format (so we cannot alter
+		// the backup.yaml) or the pool has been specified directly from the user restoring
+		// the backup then we cannot proceed so return an error.
+		if *bInfo.OptimizedStorage || pool != "" {
+			return nil, fmt.Errorf("Storage pool not found: %w", err)
+		}
+
+		var profile *api.Profile
+
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			// Otherwise try and restore to the project's default profile pool.
+			_, profile, err = tx.GetProfile(ctx, bInfo.Project, "default")
+
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("Failed to get default profile: %w", err)
+		}
+
+		_, v, err := internalInstance.GetRootDiskDevice(profile.Devices)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to get root disk device: %w", err)
+		}
+
+		// Use the default-profile's root pool.
+		bInfo.Pool = v["pool"]
+	} else if err != nil {
+		return nil, err
+	}
+
+	return bInfo, nil
+}
+
+func restoreVolumeFromBackup(s *state.State, bInfo *backup.Info, backupFile *os.File) error {
+	pool, err := storagePools.LoadByName(s, bInfo.Pool)
+	if err != nil {
+		return err
+	}
+
+	// Check if the backup is optimized that the source pool driver matches the target pool driver.
+	if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
+		return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+	}
+
+	// Dump tarball to storage.
+	err = pool.CreateCustomVolumeFromBackup(*bInfo, backupFile, backup.DefaultBackupPrefix, nil)
+	if err != nil {
+		return fmt.Errorf("Create custom volume from backup: %w", err)
+	}
+
+	return nil
 }
