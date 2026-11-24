@@ -3631,3 +3631,7 @@ Adds the `project` field to the network allocations API response, holding the pr
 ## `nic_bridged_vlan_ingress`
 
 This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and to `physical` networks whose parent is a bridge, used for private VLANs where the return traffic for the untagged VLAN comes in on a separate ingress VLAN.
+
+## `events_target`
+
+Adds the `target` query parameter to `GET /1.0/events` to get the event stream of a specific cluster member.
