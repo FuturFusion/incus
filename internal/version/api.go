@@ -603,6 +603,7 @@ var APIExtensions = []string{
 	"image_volume_size_hint",
 	"network_allocations_project",
 	"nic_bridged_vlan_ingress",
+	"events_target",
 	"fincus_instance_migration_move",
 	"fincus_storage_block_format_check",
 }
