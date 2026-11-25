@@ -11366,6 +11366,8 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 	createdVolumes := []localMigration.DependentVolumeArgs{}
 	refreshedVolumes := []localMigration.DependentVolumeArgs{}
 	cleanup := func() {
+		DeleteDependentVolumes(b.state, storageProjectName, createdVolumes)
+
 		// Refreshed volumes existed before the migration, only remove the snapshots they just received.
 		for _, vol := range refreshedVolumes {
 			diskPool, err := LoadByName(b.state, vol.Pool)
