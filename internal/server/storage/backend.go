@@ -14631,14 +14631,7 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 	createdVolumes := []localMigration.DependentVolumeArgs{}
 	createdSnapshots := []localMigration.DependentVolumeArgs{}
 	cleanup := func() {
-		for _, vol := range createdVolumes {
-			diskPool, err := LoadByName(b.state, vol.Pool)
-			if err != nil {
-				continue
-			}
-
-			_ = diskPool.DeleteCustomVolume(storageProjectName, vol.Name, nil)
-		}
+		DeleteDependentVolumes(b.state, storageProjectName, createdVolumes)
 
 		for _, snap := range createdSnapshots {
 			diskPool, err := LoadByName(b.state, snap.Pool)
