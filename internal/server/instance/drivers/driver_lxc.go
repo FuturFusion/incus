@@ -6323,7 +6323,7 @@ func (d *lxc) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties ma
 			return nil, err
 		}
 
-		err = yaml.Load(content, &meta)
+		err = yaml.Load(content, &meta, localUtil.YAMLNoAliases)
 		if err != nil {
 			_ = metaTarWriter.Close()
 			if rootfsTarWriter != nil {
