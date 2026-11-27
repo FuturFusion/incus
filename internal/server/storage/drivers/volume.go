@@ -959,6 +959,9 @@ func (v Volume) FileSFTPConn(s *state.State) (net.Conn, error) {
 
 		defer runUnlock()
 
+		// Set once chReady has been closed.
+		spawned := false
+
 		err = v.MountTask(func(mountPath string, _ *operations.Operation) error {
 			// Start building the command.
 			args := []string{
@@ -1053,6 +1056,7 @@ func (v Volume) FileSFTPConn(s *state.State) (net.Conn, error) {
 			}()
 
 			// Indicate the process was spawned without error.
+			spawned = true
 			close(chReady)
 
 			// Wait for completion.
@@ -1066,6 +1070,12 @@ func (v Volume) FileSFTPConn(s *state.State) (net.Conn, error) {
 			return nil
 		}, nil)
 		if err != nil {
+			// An unmount failure can only be logged as the channel is closed.
+			if spawned {
+				logger.Warn("Failed to unmount volume", logger.Ctx{"pool": v.pool, "volume": v.name, "err": err})
+				return
+			}
+
 			chReady <- err
 		}
 	}()
