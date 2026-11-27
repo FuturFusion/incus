@@ -6003,6 +6003,7 @@ func (n *ovn) InstanceDevicePortValidateExternalAddress(instanceProject api.Proj
 }
 
 // InstanceDevicePortValidateExternalRoutes validates the external routes for an OVN instance port.
+// An empty device name leaves all of the instance's own NICs out of the overlap checks.
 func (n *ovn) InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, portExternalRoutes []*net.IPNet) error {
 	if n.UplinkName() == "none" {
 		return nil
@@ -6122,7 +6123,7 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(instanceProject api.Proje
 				}
 			} else {
 				// Skip our own NIC device.
-				if externalSubnetUser.instanceProject == deviceInstance.Project().Name && externalSubnetUser.instanceName == deviceInstance.Name() && externalSubnetUser.instanceDevice == deviceName {
+				if externalSubnetUser.instanceProject == deviceInstance.Project().Name && externalSubnetUser.instanceName == deviceInstance.Name() && (deviceName == "" || externalSubnetUser.instanceDevice == deviceName) {
 					continue
 				}
 			}
