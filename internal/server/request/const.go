@@ -37,6 +37,9 @@ const (
 
 	// CtxForwardedClaims is the forwarded OIDC claims field in request context.
 	CtxForwardedClaims CtxKey = "forwarded_claims"
+
+	// CtxQuery is the parsed query string field in request context.
+	CtxQuery CtxKey = "query"
 )
 
 // Headers.
