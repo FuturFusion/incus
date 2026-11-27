@@ -9948,6 +9948,7 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 
 	var peerID int64
 	var mutualExists bool
+	var mutualPeer dbCluster.NetworkPeer
 
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error { // Create peer DB record.
 		record := dbCluster.NetworkPeer{
@@ -9994,6 +9995,9 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 			}
 
 			if len(peers) == 1 {
+				// Keep the pending target peer so it can be restored on failure.
+				mutualPeer = peers[0]
+
 				// Update the target peer.
 				peer := peers[0]
 
@@ -10057,6 +10061,14 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 
 	reverter.Add(func() {
 		_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			// Put the target peer back to pending.
+			if mutualExists {
+				err := dbCluster.UpdateNetworkPeer(ctx, tx.Tx(), mutualPeer.NetworkID, mutualPeer.Name, mutualPeer)
+				if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) && !errors.Is(err, dbCluster.ErrNotFound) {
+					return err
+				}
+			}
+
 			err := dbCluster.DeleteNetworkPeer(ctx, tx.Tx(), n.ID(), peerID)
 			if errors.Is(err, dbCluster.ErrNotFound) {
 				return nil
