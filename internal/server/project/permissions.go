@@ -1213,6 +1213,10 @@ func checkRestrictions(project api.Project, instances []api.Instance, profiles [
 					return errors.New("Failover network not allowed in project")
 				}
 
+				if device["vrf"] != "" && !NetworkAllowed(project.Config, device["vrf"], false) {
+					return errors.New("VRF not allowed in project")
+				}
+
 				return nil
 			}
 
