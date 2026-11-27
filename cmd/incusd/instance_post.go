@@ -1368,6 +1368,21 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Failed getting source instance snapshots: %w", err)
 		}
 
+		// Keep the instance stopped until its record and storage are gone from this member.
+		var migrateOp *operationlock.InstanceOperation
+		if !req.Live {
+			migrateOp, err = operationlock.Create(inst.Project().Name, inst.Name(), op, operationlock.ActionMigrate, false, false)
+			if err != nil {
+				return fmt.Errorf("Failed getting exclusive access to instance: %w", err)
+			}
+
+			defer migrateOp.Done(nil)
+
+			if inst.IsRunning() {
+				return errors.New("Instance must be stopped for a stateless move to another cluster member")
+			}
+		}
+
 		// Setup a new migration source.
 		sourceMigration, err := newMigrationSource(inst, req.Live, false, req.AllowInconsistent, clusterMoveSourceName, req.Pool, req.Devices, localDiskTransfer.diskNames(), nil)
 		if err != nil {
@@ -1376,6 +1391,8 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// A move never resumes the guest on the source after the hand-over, also when a project change creates a new target record.
 		sourceMigration.move = true
+
+		sourceMigration.instOp = migrateOp
 
 		run := func(_ *operations.Operation) error {
 			return sourceMigration.do(op)
@@ -1557,6 +1574,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 					return fmt.Errorf("Failed stopping instance on source member: %w", err)
 				}
 			}
+
+			// Hand the source over to its delete, which takes its own lock.
+			migrateOp.Done(nil)
 
 			err = inst.Delete(true, false)
 			if err != nil {

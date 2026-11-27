@@ -11261,15 +11261,20 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 		return errors.New("Live migration requires migration.stateful to be set to true")
 	}
 
-	// Setup a new operation.
-	op := operationlock.Get(d.Project().Name, d.Name())
-	if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
-		return errors.New("The instance is already being migrated")
-	}
+	// Setup a new operation, unless the caller already holds the lock.
+	var op *operationlock.InstanceOperation
+	if args.InstanceOperation == nil {
+		op = operationlock.Get(d.Project().Name, d.Name())
+		if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
+			return errors.New("The instance is already being migrated")
+		}
 
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
-	if err != nil {
-		return err
+		var err error
+
+		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Only a live move hands the guest over for good, a live copy keeps it running here.
@@ -11284,7 +11289,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 	// A cluster move would hand over storage missing the guest writes a VM process whose stop was refused still holds.
 	if !args.Live && args.ClusterMoveSourceName != "" {
-		err = d.refuseRetainedEphemeralSnapshots()
+		err := d.refuseRetainedEphemeralSnapshots()
 		if err != nil {
 			op.Done(err)
 			return err

@@ -291,7 +291,8 @@ type MigrateSendArgs struct {
 	AllowInconsistent    bool
 	Devices              api.DevicesMap
 	SkipDependentVolumes []string
-	Move                 bool // A live move never runs the instance on the source again once its state was handed over.
+	Move                 bool                             // A live move never runs the instance on the source again once its state was handed over.
+	InstanceOperation    *operationlock.InstanceOperation // Lock already held (and released) by the caller, if any.
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.
