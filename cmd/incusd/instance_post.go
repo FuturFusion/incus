@@ -212,10 +212,17 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		var id int
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			// Check that the name isn't already in use.
-			var err error
-			id, err = tx.GetInstanceID(ctx, instProject, req.Name)
-			if err != nil && !response.IsNotFoundError(err) {
-				return fmt.Errorf("Failed checking whether name %q is in use: %w", req.Name, err)
+			for _, checkProject := range slices.Compact([]string{projectName, instProject}) {
+				// The rename happens in the current project ahead of the move, so its names count too.
+				var err error
+				id, err = tx.GetInstanceID(ctx, checkProject, req.Name)
+				if err != nil && !response.IsNotFoundError(err) {
+					return fmt.Errorf("Failed checking whether name %q is in use: %w", req.Name, err)
+				}
+
+				if id > 0 {
+					return nil
+				}
 			}
 
 			return nil
