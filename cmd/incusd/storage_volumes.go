@@ -2906,6 +2906,14 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 	case db.StoragePoolVolumeTypeContainer, db.StoragePoolVolumeTypeVM:
+		// Check if project restrictions are honored.
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.AllowVolumeConfig(tx, projectName, poolName, req.Config, dbVolume.Config)
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		inst, err := instance.LoadByProjectAndName(s, projectName, dbVolume.Name)
 		if err != nil {
 			return response.SmartError(err)
