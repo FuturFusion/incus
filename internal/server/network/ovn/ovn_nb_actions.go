@@ -2487,6 +2487,28 @@ func (o *NB) GetLogicalSwitchPortDNS(ctx context.Context, portName OVNSwitchPort
 	return OVNDNSUUID(dnsRecords[0].UUID), dnsName, ips, nil
 }
 
+// LogicalSwitchPortHasDNSName returns whether the port has a DNS record for the host name, in any domain.
+func (o *NB) LogicalSwitchPortHasDNSName(ctx context.Context, portName OVNSwitchPort, hostName string) (bool, error) {
+	dnsRecords := []ovnNB.DNS{}
+
+	err := o.client.WhereCache(func(dnsRecord *ovnNB.DNS) bool {
+		return dnsRecord.ExternalIDs != nil && dnsRecord.ExternalIDs[ovnExtIDIncusSwitchPort] == string(portName)
+	}).List(ctx, &dnsRecords)
+	if err != nil {
+		return false, err
+	}
+
+	for _, dnsRecord := range dnsRecords {
+		for name := range dnsRecord.Records {
+			if strings.HasPrefix(name, strings.ToLower(hostName)+".") {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
+}
+
 // logicalSwitchPortDeleteDNSOperations returns a list of ovsdb operations to remove DNS records from a switch port.
 // If destroyEntry the DNS entry record itself is also removed, otherwise it is just cleared but left in place.
 func (o *NB) logicalSwitchPortDeleteDNSOperations(ctx context.Context, switchName OVNSwitch, dnsUUID OVNDNSUUID, destroyEntry bool) ([]ovsdb.Operation, error) {

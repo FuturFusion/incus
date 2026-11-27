@@ -57,6 +57,7 @@ type ovnNet interface {
 	InstanceDevicePortStop(ovsExternalOVNPort ovn.OVNSwitchPort, opts *network.OVNInstanceNICStopOpts) error
 	InstanceDevicePortRemove(instanceUUID string, devName string, devConfig deviceConfig.Device, hasDuplicate bool) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
+	InstanceDevicePortHasDNSName(instanceUUID string, deviceName string, instanceName string) (bool, error)
 }
 
 type nicOVN struct {
@@ -552,7 +553,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 		// Check there isn't another NIC with any of the same addresses specified on the same network.
 		// Can only validate this when the instance is supplied (and not doing profile validation).
-		err := d.checkAddressConflict(d.inst.ExpandedDevices())
+		err := d.checkAddressConflict(d.inst.ExpandedDevices(), !partialValidation)
 		if err != nil {
 			return err
 		}
@@ -751,14 +752,25 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 // checkAddressConflict checks for conflicting IP/MAC addresses on another NIC connected to same network.
 // Can only validate this when the instance is supplied (and not doing profile validation).
 // Takes our own instance's NICs from ourDevices, as an update validates its devices before storing them.
+// The other instances of a NIC without static IPs are only looked at with checkDynamic, as that loads all of them.
 // Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
-func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices) error {
+func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices, checkDynamic bool) error {
 	ourNICIPs := make(map[string]net.IP, 2)
 	ourNICIPs["ipv4.address"] = net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
 	ourNICIPs["ipv6.address"] = net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
 
+	// Shortcut when no IP needs to be assigned (unset addresses get allocated dynamically).
+	if d.config["ipv4.address"] == "none" && d.config["ipv6.address"] == "none" {
+		return nil
+	}
+
+	hasStaticIP := ourNICIPs["ipv4.address"] != nil || ourNICIPs["ipv6.address"] != nil
+
 	ourNICMAC, _ := net.ParseMAC(d.configOrVolatile("hwaddr"))
-	ourNICStatic := ourNICIPs["ipv4.address"] != nil || ourNICIPs["ipv6.address"] != nil
+
+	// A network without addresses or DNS has no names to conflict.
+	netConfig := d.network.Config()
+	hasDNS := netConfig["dns.mode"] != "none" && (hasStaticIP || !util.IsNoneOrEmpty(netConfig["ipv4.address"]) || !util.IsNoneOrEmpty(netConfig["ipv6.address"]))
 
 	checkNIC := func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 		// Skip our own device. This avoids triggering duplicate device errors during
@@ -768,19 +780,35 @@ func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices) error {
 			return nil
 		}
 
-		// NICs can only conflict when an IP needs to be assigned to one of them.
-		if !ourNICStatic && net.ParseIP(nicAddressIP(nicConfig["ipv4.address"])) == nil && net.ParseIP(nicAddressIP(nicConfig["ipv6.address"])) == nil {
+		// Skip NICs without IP allocation, their port has no address or DNS record to conflict with.
+		if nicConfig["ipv4.address"] == "none" && nicConfig["ipv6.address"] == "none" {
 			return nil
 		}
 
 		// Check there isn't another instance with the same DNS name connected to managed network.
-		sameLogicalInstanceNestedNIC := sameLogicalInstance && (d.config["nested"] != "" || nicConfig["nested"] != "")
-		if d.network != nil && !sameLogicalInstanceNestedNIC && nicCheckDNSNameConflict(d.inst.Name(), inst.Name) {
+		// NICs of the same instance can share its name when nested or when using dynamic addresses.
+		sameLogicalInstanceSharedName := sameLogicalInstance && (d.config["nested"] != "" || nicConfig["nested"] != "" || !hasStaticIP)
+		if hasDNS && !sameLogicalInstanceSharedName && nicCheckDNSNameConflict(d.inst.Name(), inst.Name) {
 			if sameLogicalInstance {
 				return api.StatusErrorf(http.StatusConflict, "Instance DNS name %q conflict between %q and %q because both are connected to same network", strings.ToLower(inst.Name), d.name, nicName)
 			}
 
-			return api.StatusErrorf(http.StatusConflict, "Instance DNS name %q already used on network", strings.ToLower(inst.Name))
+			// An instance that already holds the name keeps starting, dynamic NICs weren't checked before.
+			nameHeld := false
+			if !hasStaticIP {
+				var err error
+
+				nameHeld, err = d.network.InstanceDevicePortHasDNSName(d.inst.LocalConfig()["volatile.uuid"], d.name, d.inst.Name())
+				if err != nil {
+					return err
+				}
+			}
+
+			if !nameHeld {
+				return api.StatusErrorf(http.StatusConflict, "Instance DNS name %q already used on network", strings.ToLower(inst.Name))
+			}
+
+			d.logger.Warn("Instance DNS name is also used by another instance on the network", logger.Ctx{"network": d.network.Name(), "otherProject": inst.Project, "otherInstance": inst.Name})
 		}
 
 		// Check NIC's MAC address doesn't match this NIC's MAC address.
@@ -810,8 +838,8 @@ func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices) error {
 		return nil
 	}
 
-	// Check if any other instance's devices use this network, unless no IP needs to be assigned.
-	if ourNICStatic {
+	// Check if any other instance's devices use this network.
+	if hasStaticIP || checkDynamic {
 		err := network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 			if inst.ID == d.inst.ID() {
 				return nil
@@ -1652,7 +1680,7 @@ func (d *nicOVN) Remove(cleanupDependencies bool) error {
 		return ourIPv4 == nil || !ourIPv4.Equal(net.ParseIP(nicAddressIP(dev["ipv4.address"])))
 	})
 
-	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict(ourDevices) != nil)
+	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict(ourDevices, false) != nil)
 }
 
 // State gets the state of an OVN NIC by querying the OVN Northbound logical switch port record.

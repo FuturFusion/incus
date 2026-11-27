@@ -16346,7 +16346,8 @@ func (d *qemu) getNetworkState() (map[string]api.InstanceStateNetwork, error) {
 			continue
 		}
 
-		dev, err := d.deviceLoad(d, k, m, false)
+		// Partial validation keeps the check against all other instances out of a state request.
+		dev, err := d.deviceLoad(d, k, m, true)
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).

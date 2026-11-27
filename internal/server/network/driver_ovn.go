@@ -7442,6 +7442,11 @@ func (n *ovn) InstanceDevicePortStop(ovsExternalOVNPort networkOVN.OVNSwitchPort
 	return nil
 }
 
+// InstanceDevicePortHasDNSName returns whether the port holds a DNS record for the instance name, which it keeps when stopped.
+func (n *ovn) InstanceDevicePortHasDNSName(instanceUUID string, deviceName string, instanceName string) (bool, error) {
+	return n.ovnnb.LogicalSwitchPortHasDNSName(context.TODO(), n.getInstanceDevicePortName(instanceUUID, deviceName), instanceName)
+}
+
 // InstanceDevicePortRemove deletes an instance device port and all its associated OVN config.
 func (n *ovn) InstanceDevicePortRemove(instanceUUID string, devName string, devConfig deviceConfig.Device, hasDuplicate bool) error {
 	instancePortName := n.getInstanceDevicePortName(instanceUUID, devName)
