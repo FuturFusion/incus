@@ -1680,6 +1680,22 @@ func (d *common) lockAttachedDevice(inst instance.Instance, dev deviceConfig.Dev
 	return unlock, err
 }
 
+// validateRestore checks the root disk of the snapshot to restore, as devicesUpdate can't skip it like other devices.
+func (d *common) validateRestore(source instance.Instance) error {
+	for _, entry := range source.ExpandedDevices().Sorted() {
+		if !internalInstance.IsRootDiskDevice(entry.Config) {
+			continue
+		}
+
+		err := device.Validate(source, d.state, entry.Name, entry.Config.Clone(), false)
+		if err != nil {
+			return fmt.Errorf("Device validation failed for %q: %w", entry.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // devicesUpdate applies device changes to an instance. It leaves the locks on the snapshots of volumes attached to a running instance in volumeLocks, if given, for the caller to release once the update is recorded.
 func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool, volumeLocks *revert.Reverter) (cleanup revert.Hook, kept []string, retErr error) {
 	reverter := revert.New()
@@ -1844,6 +1860,11 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				return nil, kept, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
+			// The root disk can't be skipped as its config would be recorded without being applied.
+			if internalInstance.IsRootDiskDevice(entry.Config) {
+				return nil, kept, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
+			}
+
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
 			// do to fix the config and we don't want to prevent the snapshot restore so log and allow.
 			l.Error("Failed add validation for device, skipping as non-user requested", logger.Ctx{"err": err})
@@ -1923,7 +1944,8 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				continue // Skip unsupported device (allows for mixed instance type profiles).
 			}
 
-			if userRequested {
+			// The root disk can't be skipped as its config would be recorded without being applied.
+			if userRequested || internalInstance.IsRootDiskDevice(entry.Config) {
 				return nil, kept, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
