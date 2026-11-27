@@ -3913,7 +3913,11 @@ func (n *ovn) setup(update bool) error {
 		// Clear default routes (if existing) and re-apply based on current config.
 		defaultIPv4Route := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 		defaultIPv6Route := net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
-		deleteRoutes := []net.IPNet{defaultIPv4Route, defaultIPv6Route}
+		deleteRoutes := []networkOVN.OVNRouterRoute{
+			{Prefix: defaultIPv4Route, Port: n.getRouterExtPortName()},
+			{Prefix: defaultIPv6Route, Port: n.getRouterExtPortName()},
+		}
+
 		defaultRoutes := make([]networkOVN.OVNRouterRoute, 0, 2)
 
 		if uplinkNet.routerExtGwIPv4 != nil {
@@ -4581,7 +4585,7 @@ func (n *ovn) setupRouterSubnetRoutes(update bool, intPortIPv4Net *net.IPNet, in
 		return fmt.Errorf("Failed to retrieve currently set routes on network %s", n.name)
 	}
 
-	deleteRoutes := []net.IPNet{}
+	deleteRoutes := []networkOVN.OVNRouterRoute{}
 	addRoutes := make([]networkOVN.OVNRouterRoute, 0, 2)
 
 	if intPortIPv4Net != nil {
@@ -4599,7 +4603,7 @@ func (n *ovn) setupRouterSubnetRoutes(update bool, intPortIPv4Net *net.IPNet, in
 				addRoutes = append(addRoutes, route)
 			}
 		} else {
-			deleteRoutes = append(deleteRoutes, *intPortIPv4Net)
+			deleteRoutes = append(deleteRoutes, networkOVN.OVNRouterRoute{Prefix: *intPortIPv4Net, Discard: true})
 		}
 	}
 
@@ -4618,7 +4622,7 @@ func (n *ovn) setupRouterSubnetRoutes(update bool, intPortIPv4Net *net.IPNet, in
 				addRoutes = append(addRoutes, route)
 			}
 		} else {
-			deleteRoutes = append(deleteRoutes, *intPortIPv6Net)
+			deleteRoutes = append(deleteRoutes, networkOVN.OVNRouterRoute{Prefix: *intPortIPv6Net, Discard: true})
 		}
 	}
 
@@ -5203,7 +5207,7 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 		// A child's listeners also have default target NAT rules and routes on the logical router it shares with its parent.
 		if n.parentID != 0 {
 			forwardIPs := make([]net.IP, 0, len(forwardListenAddresses))
-			listenPrefixes := make([]net.IPNet, 0, len(forwardListenAddresses)+len(loadBalancerListenAddresses))
+			listenRoutes := make([]networkOVN.OVNRouterRoute, 0, len(forwardListenAddresses)+len(loadBalancerListenAddresses))
 			for _, listenAddress := range forwardListenAddresses {
 				forwardIPs = append(forwardIPs, net.ParseIP(listenAddress))
 			}
@@ -5214,7 +5218,7 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 					return err
 				}
 
-				listenPrefixes = append(listenPrefixes, *listenAddressNet)
+				listenRoutes = append(listenRoutes, networkOVN.OVNRouterRoute{Prefix: *listenAddressNet})
 			}
 
 			if len(forwardIPs) > 0 {
@@ -5224,8 +5228,8 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 				}
 			}
 
-			if len(listenPrefixes) > 0 {
-				err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), listenPrefixes...)
+			if len(listenRoutes) > 0 {
+				err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), listenRoutes...)
 				if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 					return fmt.Errorf("Failed deleting listen address routes: %w", err)
 				}
@@ -5346,7 +5350,13 @@ func (n *ovn) deleteRouterNetworkConfig() error {
 	}
 
 	if len(routePrefixes) > 0 {
-		err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), routePrefixes...)
+		// Our subnets only have discard routes on our router (l3only mode).
+		discardRoutes := make([]networkOVN.OVNRouterRoute, 0, len(routePrefixes))
+		for _, routePrefix := range routePrefixes {
+			discardRoutes = append(discardRoutes, networkOVN.OVNRouterRoute{Prefix: routePrefix, Discard: true})
+		}
+
+		err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), discardRoutes...)
 		if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 			return err
 		}
@@ -5360,7 +5370,14 @@ func (n *ovn) deleteRouterNetworkConfig() error {
 		}
 
 		err = owner.forPeers(func(targetOVNNet *ovn) error {
-			err := n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetOVNNet.getRouterName(), routePrefixes...)
+			// Only delete the routes going through the peer port to our router.
+			targetRouterPort := targetOVNNet.getLogicalRouterPeerPortName(owner.ID())
+			targetRouterRoutes := make([]networkOVN.OVNRouterRoute, 0, len(routePrefixes))
+			for _, routePrefix := range routePrefixes {
+				targetRouterRoutes = append(targetRouterRoutes, networkOVN.OVNRouterRoute{Prefix: routePrefix, Port: targetRouterPort})
+			}
+
+			err := n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetOVNNet.getRouterName(), targetRouterRoutes...)
 			if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 				return fmt.Errorf("Failed deleting static routes from peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
@@ -5386,7 +5403,7 @@ func (n *ovn) deleteRouterUplinkConfig() error {
 	defaultIPv4Route := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 	defaultIPv6Route := net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 
-	err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), defaultIPv4Route, defaultIPv6Route)
+	err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: defaultIPv4Route, Port: n.getRouterExtPortName()}, networkOVN.OVNRouterRoute{Prefix: defaultIPv6Route, Port: n.getRouterExtPortName()})
 	if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 		return fmt.Errorf("Failed removing default routes: %w", err)
 	}
@@ -7130,7 +7147,7 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 		}
 
 		reverter.Add(func() {
-			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), routePrefixes...)
+			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), routes...)
 		})
 
 		// Add routes to internal switch's address set for ACL usage.
@@ -7186,7 +7203,7 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 				return fmt.Errorf("Failed adding static routes to peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
 
-			reverter.Add(func() { _ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetRouterName, routePrefixes...) })
+			reverter.Add(func() { _ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetRouterName, targetRouterRoutes...) })
 
 			return nil
 		})
@@ -7566,7 +7583,7 @@ func (n *ovn) InstanceDevicePortStop(ovsExternalOVNPort networkOVN.OVNSwitchPort
 		return err
 	}
 
-	// Get the port's addresses (needed to identify its own NAT rules).
+	// Get the port's addresses (needed to identify its own NAT rules and routes).
 	portIPs, err := n.ovnnb.GetLogicalSwitchPortIPs(context.TODO(), instancePortName)
 	if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 		return fmt.Errorf("Failed getting instance switch port IPs: %w", err)
@@ -7618,8 +7635,31 @@ func (n *ovn) InstanceDevicePortStop(ovsExternalOVNPort networkOVN.OVNSwitchPort
 	}
 
 	if len(removeRoutes) > 0 {
-		// Delete routes from local router.
-		err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), removeRoutes...)
+		// The routes use one of the port's addresses as next hop.
+		nextHops := slices.Clone(portIPs)
+		for _, dnsIP := range dnsIPs {
+			if !slices.ContainsFunc(nextHops, dnsIP.Equal) {
+				nextHops = append(nextHops, dnsIP)
+			}
+		}
+
+		// Delete routes from local router (only those going to the port).
+		routes := make([]networkOVN.OVNRouterRoute, 0, len(removeRoutes))
+		for _, removeRoute := range removeRoutes {
+			for _, portIP := range nextHops {
+				if (portIP.To4() == nil) != (removeRoute.IP.To4() == nil) {
+					continue
+				}
+
+				routes = append(routes, networkOVN.OVNRouterRoute{
+					Prefix:  removeRoute,
+					NextHop: portIP,
+					Port:    n.getRouterIntPortName(),
+				})
+			}
+		}
+
+		err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), routes...)
 		if err != nil {
 			return err
 		}
@@ -7638,7 +7678,16 @@ func (n *ovn) InstanceDevicePortStop(ovsExternalOVNPort networkOVN.OVNSwitchPort
 
 		err = owner.forPeers(func(targetOVNNet *ovn) error {
 			targetRouterName := targetOVNNet.getRouterName()
-			err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetRouterName, removeRoutes...)
+			targetRouterPort := targetOVNNet.getLogicalRouterPeerPortName(owner.ID())
+			targetRouterRoutes := make([]networkOVN.OVNRouterRoute, 0, len(removeRoutes))
+			for _, removeRoute := range removeRoutes {
+				targetRouterRoutes = append(targetRouterRoutes, networkOVN.OVNRouterRoute{
+					Prefix: removeRoute,
+					Port:   targetRouterPort,
+				})
+			}
+
+			err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), targetRouterName, targetRouterRoutes...)
 			if err != nil {
 				return fmt.Errorf("Failed deleting static routes from peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
 			}
@@ -8664,7 +8713,7 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 		}
 
 		reverter.Add(func() {
-			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), *listenAddressNet)
+			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: *listenAddressNet})
 		})
 
 		// Notify all other members to refresh their BGP prefixes.
@@ -8890,7 +8939,7 @@ func (n *ovn) ForwardDelete(listenAddress string, clientType request.ClientType)
 			return err
 		}
 
-		_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), *vip)
+		_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: *vip})
 
 		// Delete the database records.
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -9208,7 +9257,7 @@ func (n *ovn) removeListenerOVN(listenAddress string) error {
 		return err
 	}
 
-	err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), *listenAddressNet)
+	err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: *listenAddressNet})
 	if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 		return fmt.Errorf("Failed deleting OVN static route: %w", err)
 	}
@@ -9525,7 +9574,7 @@ func (n *ovn) LoadBalancerCreate(loadBalancer api.NetworkLoadBalancersPost, clie
 		}
 
 		reverter.Add(func() {
-			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), *listenAddressNet)
+			_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: *listenAddressNet})
 		})
 
 		// Notify all other members to refresh their BGP prefixes.
@@ -9875,7 +9924,7 @@ func (n *ovn) LoadBalancerDelete(listenAddress string, clientType request.Client
 			return err
 		}
 
-		_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), *vip)
+		_ = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), networkOVN.OVNRouterRoute{Prefix: *vip})
 
 		// Delete the database records.
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
