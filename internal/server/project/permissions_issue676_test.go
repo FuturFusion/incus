@@ -247,11 +247,11 @@ func TestAllowInstanceUpdate_OverLimit(t *testing.T) {
 
 			// The check of a move doesn't know the target pool yet, so the project has to be within its limits.
 			if row.refused == "" {
-				err := project.AllowInstanceMove(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)}, memory)
+				err := project.AllowInstanceMove(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)})
 				require.ErrorContains(t, err, "Reached maximum aggregate value")
 			}
 
-			err := allow(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)}, memory)
+			err := allow(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)})
 			issue628Check(t, err, row.refused)
 		})
 	}
@@ -285,8 +285,8 @@ func TestAllowInstanceUpdate_OverLimitUnknownOther(t *testing.T) {
 	require.NoError(t, err)
 
 	update := api.InstancePut{Config: map[string]string{"limits.memory": "1GiB"}, Profiles: []string{"prof"}}
-	require.NoError(t, project.AllowInstanceUpdateInPlace(tx, "p1", "c1", update, nil))
+	require.NoError(t, project.AllowInstanceUpdateInPlace(tx, "p1", "c1", update))
 
 	update.Config["limits.memory"] = "4GiB"
-	require.ErrorContains(t, project.AllowInstanceUpdateInPlace(tx, "p1", "c1", update, nil), `for "limits.memory" in project "p1"`)
+	require.ErrorContains(t, project.AllowInstanceUpdateInPlace(tx, "p1", "c1", update), `for "limits.memory" in project "p1"`)
 }

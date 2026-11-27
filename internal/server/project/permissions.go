@@ -1463,24 +1463,24 @@ func isVMLowLevelOptionForbidden(key string) bool {
 // AllowInstanceMove returns an error if any project-specific limit or restriction is violated when moving an instance within its project.
 // The restrictions only cover the moved instance, and only when the move changes its configuration, so that
 // neither it nor another instance that predates a restriction blocks the evacuation of a cluster member.
-func AllowInstanceMove(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, instanceUpdateMove)
+func AllowInstanceMove(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut) error {
+	return allowInstanceUpdate(tx, projectName, instanceName, req, instanceUpdateMove)
 }
 
 // AllowInstanceUpdateInPlace returns an error if any project-specific limit or restriction is violated when updating an existing instance.
 // As the change is complete, a limit that the project exceeds already is only violated if the change raises the project's total.
-func AllowInstanceUpdateInPlace(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, instanceUpdateInPlace)
+func AllowInstanceUpdateInPlace(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut) error {
+	return allowInstanceUpdate(tx, projectName, instanceName, req, instanceUpdateInPlace)
 }
 
 // CheckInstanceUpdateLimits checks the project limits alone for an update that was allowed before, to be used in the transaction that records it.
 func CheckInstanceUpdateLimits(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, req.Config, instanceUpdateLimits)
+	return allowInstanceUpdate(tx, projectName, instanceName, req, instanceUpdateLimits)
 }
 
 // AllowSnapshotRestore checks project limits and restrictions for a snapshot restore, replacing unsafe volatile.* keys in req.Config.
-func AllowSnapshotRestore(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, instanceUpdateRestore)
+func AllowSnapshotRestore(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut) error {
+	return allowInstanceUpdate(tx, projectName, instanceName, req, instanceUpdateRestore)
 }
 
 // instanceUpdateMode is the kind of change that allowInstanceUpdate checks.
@@ -1493,9 +1493,10 @@ const (
 	instanceUpdateLimits
 )
 
-func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string, mode instanceUpdateMode) error {
+func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, mode instanceUpdateMode) error {
 	restore := mode == instanceUpdateRestore
 	var updatedInstance *api.Instance
+	var currentConfig map[string]string
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -1510,6 +1511,14 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 	for i, inst := range info.Instances {
 		if inst.Name != instanceName {
 			continue
+		}
+
+		// Keep the recorded config to compare the volatile.* keys against.
+		currentConfig = inst.Config
+
+		// The volatile.* keys of an update that only has its limits checked again were allowed before.
+		if mode == instanceUpdateLimits {
+			currentConfig = req.Config
 		}
 
 		info.Instances[i].Profiles = req.Profiles

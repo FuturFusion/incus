@@ -221,7 +221,7 @@ func TestAllowInstanceUpdate_RootDiskSizeZero(t *testing.T) {
 	}
 
 	for _, row := range rows {
-		for name, allow := range map[string]func(*db.ClusterTx, string, string, api.InstancePut, map[string]string) error{"move": project.AllowInstanceMove, "restore": project.AllowSnapshotRestore} {
+		for name, allow := range map[string]func(*db.ClusterTx, string, string, api.InstancePut) error{"move": project.AllowInstanceMove, "restore": project.AllowSnapshotRestore} {
 			t.Run(row.name+"-"+name, func(t *testing.T) {
 				instanceType := instancetype.Container
 				if row.vm {
@@ -231,12 +231,12 @@ func TestAllowInstanceUpdate_RootDiskSizeZero(t *testing.T) {
 				tx := issue628Project(t, row.limits, instanceType, row.profile, row.root)
 
 				req := api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(row.newRoot)}
-				issue628Check(t, allow(tx, "p1", "c1", req, nil), row.refused)
+				issue628Check(t, allow(tx, "p1", "c1", req), row.refused)
 
 				// The other instance of the project isn't affected.
 				req = api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(size("2GiB"))}
 				if row.name != "zero-for-missing" {
-					require.NoError(t, allow(tx, "p1", "c2", req, nil))
+					require.NoError(t, allow(tx, "p1", "c2", req))
 				}
 			})
 		}

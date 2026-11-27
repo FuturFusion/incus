@@ -24,7 +24,7 @@ func TestDiskLimit_Images(t *testing.T) {
 		require.NoError(t, err)
 
 		allowUpdate = func(value string) error {
-			return project.AllowInstanceUpdateInPlace(tx, "p1", "c1", api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(size(value))}, nil)
+			return project.AllowInstanceUpdateInPlace(tx, "p1", "c1", api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(size(value))})
 		}
 
 		allowProfile = func(value string) error {

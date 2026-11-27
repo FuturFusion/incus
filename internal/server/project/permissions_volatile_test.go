@@ -157,14 +157,13 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 			err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instID, test.current)
 			require.NoError(t, err)
 
-			current := maps.Clone(test.current)
 			config := maps.Clone(test.config)
 			req := api.InstancePut{Config: config, Profiles: []string{}}
 
 			if test.restore {
-				err = project.AllowSnapshotRestore(tx, "p1", "i1", req, current)
+				err = project.AllowSnapshotRestore(tx, "p1", "i1", req)
 			} else {
-				err = project.AllowInstanceMove(tx, "p1", "i1", req, current)
+				err = project.AllowInstanceMove(tx, "p1", "i1", req)
 			}
 
 			if test.wantErr == "" {
@@ -179,7 +178,6 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 			}
 
 			assert.Equal(t, wantConfig, config)
-			assert.Equal(t, test.current, current)
 		})
 	}
 }
