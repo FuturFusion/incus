@@ -1044,6 +1044,19 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		return err
 	}
 
+	// Check project restrictions and limits (before validating the values).
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceCreation(tx, projectName, api.InstancesPost{
+			InstancePut: backupConf.Container.InstancePut,
+			Name:        backupConf.Container.Name,
+			Source:      api.InstanceSource{Type: "backup"},
+			Type:        instDBArgs.Type.ToAPI(),
+		})
+	})
+	if err != nil {
+		return err
+	}
+
 	_, instOp, cleanup, err := instance.CreateInternal(s, *instDBArgs, nil, true, true, false)
 	if err != nil {
 		return fmt.Errorf("Failed creating instance record: %w", err)
@@ -1130,7 +1143,7 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 
 		internalImportRootDevicePopulate(instancePoolName, snap.Devices, snap.ExpandedDevices, profiles)
 
-		_, snapInstOp, cleanup, err := instance.CreateInternal(s, db.InstanceArgs{
+		snapArgs := db.InstanceArgs{
 			Project:      projectName,
 			Architecture: arch,
 			BaseImage:    baseImage,
@@ -1145,7 +1158,17 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 			Name:         snapInstName,
 			Profiles:     profiles,
 			Stateful:     snap.Stateful,
-		}, nil, true, true, false)
+		}
+
+		// Check project restrictions (before validating the values).
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.AllowSnapshotImport(tx, projectName, snapArgs)
+		})
+		if err != nil {
+			return err
+		}
+
+		_, snapInstOp, cleanup, err := instance.CreateInternal(s, snapArgs, nil, true, true, false)
 		if err != nil {
 			return fmt.Errorf("Failed creating instance snapshot record %q: %w", snap.Name, err)
 		}
