@@ -41,7 +41,7 @@ func (v *issue737VM) deviceStop(dev device.Device, instanceRunning bool, stopHoo
 // attach adds the qcow2 volume "a" as disk2, "b" as disk7 and the raw volume as disk3 to the VM.
 func (v *issue737VM) attach(running bool, locks *revert.Reverter) (revert.Hook, error) {
 	devices := deviceConfig.Devices{"disk2": v.expandedDevices["disk2"], "disk3": v.expandedDevices["disk3"], "disk7": v.expandedDevices["disk1"]}
-	cleanup, _, err := v.devicesUpdate(v, nil, devices, nil, nil, running, true, locks)
+	cleanup, _, _, err := v.devicesUpdate(v, nil, devices, nil, nil, running, true, locks)
 
 	return cleanup, err
 }
@@ -147,7 +147,7 @@ func TestIssue737VolumeTwice(t *testing.T) {
 	devices := deviceConfig.Devices{"disk2": vm.expandedDevices["disk2"], "disk8": vm.expandedDevices["disk2"].Clone()}
 	devices["disk8"]["dependent"] = "true"
 	update := issue585Go(t, func() error {
-		_, _, err := vm.devicesUpdate(vm, nil, devices, nil, nil, true, true, revert.New())
+		_, _, _, err := vm.devicesUpdate(vm, nil, devices, nil, nil, true, true, revert.New())
 		return err
 	})
 
