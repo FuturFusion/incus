@@ -1318,6 +1318,11 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 
 // Stop is run when the device is removed from the instance.
 func (d *nicBridged) Stop() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return &deviceConfig.RunConfig{}, nil
+	}
+
 	// Remove BGP announcements.
 	err := bgpRemovePrefix(&d.deviceCommon, d.config)
 	if err != nil {
@@ -2633,8 +2638,8 @@ func (d *nicBridged) Register() error {
 		}
 	}
 
-	// Skip the rest when not using a managed network.
-	if d.config["network"] == "" {
+	// Skip the rest when detached or not using a managed network.
+	if d.config["network"] == "" || !util.IsTrueOrEmpty(d.config["attached"]) {
 		return nil
 	}
 
