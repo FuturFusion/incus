@@ -1994,6 +1994,18 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Devices only refer to volumes of their own storage project, so a volume in use can't leave its project.
+	if projectName != targetProjectName {
+		volumeUsedBy, err := storagePoolVolumeUsedByGet(s, projectName, srcPoolName, dbVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if len(volumeUsedBy) > 0 {
+			return response.BadRequest(errors.New("The storage volume is still in use"))
+		}
+	}
+
 	// Detect a rename request.
 	if (req.Pool == "" || req.Pool == srcPoolName) && (projectName == targetProjectName) {
 		return storagePoolVolumeTypePostRename(s, r, srcPoolName, projectName, &dbVolume.StorageVolume, req)
@@ -2340,14 +2352,16 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			return api.StatusErrorf(http.StatusConflict, "Custom volume %q on pool %q isn't moved as another cluster member created a snapshot of it meanwhile", vol.Name, pool.Name())
 		}
 
-		reverter.Add(func() {
-			_ = storagePoolVolumeUpdateUsers(context.TODO(), s, projectName, newPool.Name(), &newVol, pool.Name(), vol)
-		})
+		// Update devices using the volume in instances and profiles, they can't follow it to another project.
+		if requestProjectName == projectName {
+			reverter.Add(func() {
+				_ = storagePoolVolumeUpdateUsers(context.TODO(), s, projectName, newPool.Name(), &newVol, pool.Name(), vol)
+			})
 
-		// Update devices using the volume in instances and profiles.
-		err = storagePoolVolumeUpdateUsers(context.TODO(), s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol)
-		if err != nil {
-			return err
+			err = storagePoolVolumeUpdateUsers(context.TODO(), s, requestProjectName, pool.Name(), vol, newPool.Name(), &newVol)
+			if err != nil {
+				return err
+			}
 		}
 
 		// The source loses its snapshots one by one from here on, so the new volume stays even if the deletion fails.

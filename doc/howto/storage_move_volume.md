@@ -55,6 +55,7 @@ A copy or refresh of an attached custom volume on shared storage may be served b
 ## Copy or move between projects
 
 Add the `--target-project` to copy or move a custom storage volume to a different project.
+Before you can move a custom storage volume to a different project, it must be detached from all instances and profiles that use it.
 
 ## Copy or move between Incus servers
 
