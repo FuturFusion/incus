@@ -14300,6 +14300,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			ClusterMoveSourceName: args.ClusterMoveSourceName,
 			StoragePool:           args.StoragePool,
 			DependentVolumes:      dependentVolumes,
+			AllowDependentVolumes: args.AllowDependentVolumes,
 		}
 
 		// At this point we have already figured out the parent instances's root

@@ -227,6 +227,22 @@ func migrationClusterMoveSource(r *http.Request, req *api.InstancesPost) string 
 	return req.Source.Source
 }
 
+// checkDependentVolumesAccess checks that the requestor may create custom volumes for an instance in the project.
+func checkDependentVolumesAccess(s *state.State, r *http.Request, projectName string) error {
+	volProjectName, err := project.StorageVolumeProject(s.DB.Cluster, projectName, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	// Access to the instance's own project was checked already.
+	if volProjectName == projectName {
+		return nil
+	}
+
+	// Authorize against the project the volumes are actually created in.
+	return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(volProjectName), auth.EntitlementCanCreateStorageVolumes)
+}
+
 func createFromMigration(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
 	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, nil)
 }
@@ -524,6 +540,18 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 		return response.InternalError(fmt.Errorf("Failed to update instance %q: %w", inst.Name(), err))
 	}
 
+	// The source picks the dependent volumes, so record whether the requestor may create any.
+	// Without a request this is a cluster copy, which createFromCopy has checked already.
+	allowDependentVolumes := true
+	if r != nil {
+		err = checkDependentVolumesAccess(s, r, projectName)
+		if err != nil && !auth.IsDenied(err) {
+			return response.SmartError(err)
+		}
+
+		allowDependentVolumes = err == nil
+	}
+
 	migrationArgs := migrationSinkArgs{
 		URL:                   req.Source.Operation,
 		Dialer:                dialer,
@@ -535,6 +563,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 		ClusterMoveSourceName: clusterMoveSourceName,
 		Refresh:               req.Source.Refresh,
 		RefreshExcludeOlder:   req.Source.RefreshExcludeOlder,
+		AllowDependentVolumes: allowDependentVolumes,
 		StoragePool:           storagePool,
 	}
 
@@ -1128,6 +1157,14 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	err = validateDependentVolumes(s, source, targetProject, req)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// The source's dependent volumes get copied along with the instance.
+	if source.HasDependentDisk() {
+		err = checkDependentVolumesAccess(s, r, targetProject)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	// Merge the source's config and devices before the cluster redirects below, so that a copy

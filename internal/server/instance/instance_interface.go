@@ -298,7 +298,8 @@ type MigrateSendArgs struct {
 type MigrateReceiveArgs struct {
 	MigrateArgs
 
-	InstanceOperation   *operationlock.InstanceOperation
-	Refresh             bool
-	RefreshExcludeOlder bool
+	InstanceOperation     *operationlock.InstanceOperation
+	Refresh               bool
+	RefreshExcludeOlder   bool
+	AllowDependentVolumes bool // Whether the dependent volumes sent by the source may be created.
 }

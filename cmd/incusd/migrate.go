@@ -220,6 +220,7 @@ type migrationSink struct {
 	clusterMoveSourceName string
 	refresh               bool
 	refreshExcludeOlder   bool
+	allowDependentVolumes bool
 }
 
 // MigrationSinkArgs arguments to configure migration sink.
@@ -237,6 +238,7 @@ type migrationSinkArgs struct {
 	Live                  bool
 	Refresh               bool
 	RefreshExcludeOlder   bool
+	AllowDependentVolumes bool
 	ClusterMoveSourceName string
 	Snapshots             []*migration.Snapshot
 
