@@ -672,7 +672,7 @@ func (d *nicSRIOV) setupFailover() (string, error) {
 	nic.config = bridge
 
 	if network.IsNativeBridge(parent) {
-		err = nic.setupNativeBridgePortVLANs(hostName)
+		err = nic.setupNativeBridgePortVLANs(parent, hostName)
 	} else {
 		err = nic.setupOVSBridgePortVLANs(hostName)
 	}
