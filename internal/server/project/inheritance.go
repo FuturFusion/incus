@@ -32,7 +32,7 @@ func InheritsFromDefault(p *api.Project, object auth.Object) bool {
 		}
 
 		// The project's network restrictions also decide which networks it can see.
-		if !NetworkAllowed(p.Config, elements[0], true) {
+		if !NetworkAllowed(p, elements[0], true) {
 			return false
 		}
 

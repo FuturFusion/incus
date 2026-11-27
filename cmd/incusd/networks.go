@@ -446,7 +446,7 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, req.Name, true) {
+	if !project.NetworkAllowed(reqProject, req.Name, true) {
 		return response.SmartError(api.StatusErrorf(http.StatusForbidden, "Network not allowed in project"))
 	}
 
@@ -1199,7 +1199,7 @@ func canAccessNetwork(s *state.State, r *http.Request, projectName string, reqPr
 		}
 
 		used = true
-		if project.NetworkAllowed(reqProject.Config, networkName, managed) {
+		if project.NetworkAllowed(reqProject, networkName, managed) {
 			return true, nil
 		}
 	}
@@ -1224,7 +1224,7 @@ func canAccessNetwork(s *state.State, r *http.Request, projectName string, reqPr
 		return false, err
 	}
 
-	return project.NetworkAllowed(netProject.Config, networkName, managed), nil
+	return project.NetworkAllowed(netProject, networkName, managed), nil
 }
 
 // doNetworkGet returns information about the specified network.
@@ -1447,7 +1447,7 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Check if project allows access to network.
-		if !project.NetworkAllowed(reqProject.Config, networkName, netInfo.Managed) {
+		if !project.NetworkAllowed(reqProject, networkName, netInfo.Managed) {
 			return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
 		}
 
@@ -1457,7 +1457,7 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, networkName, n.IsManaged()) {
+	if !project.NetworkAllowed(reqProject, networkName, n.IsManaged()) {
 		return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
 	}
 
@@ -1616,7 +1616,7 @@ func networkPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, networkName, n.IsManaged()) {
+	if !project.NetworkAllowed(reqProject, networkName, n.IsManaged()) {
 		return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
 	}
 
@@ -1769,7 +1769,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, networkName, n.IsManaged()) {
+	if !project.NetworkAllowed(reqProject, networkName, n.IsManaged()) {
 		return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
 	}
 
@@ -2030,7 +2030,7 @@ func networkLeasesGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Check if project allows access to network.
-	if !project.NetworkAllowed(reqProject.Config, networkName, n.IsManaged()) {
+	if !project.NetworkAllowed(reqProject, networkName, n.IsManaged()) {
 		return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
 	}
 
