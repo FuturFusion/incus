@@ -4669,6 +4669,19 @@ func (n *ovn) logicalRouterPolicySetupWithPeerNetwork(ovnnb *networkOVN.NB, peer
 				Match:    fmt.Sprintf(`(inport == "%s")`, intRouterPort),
 				Action:   "drop",
 			},
+			networkOVN.OVNRouterPolicy{
+				// Drop IPv6 packets arriving on external uplink port with an internal source address.
+				// This prevents spoofing of the internal address set that ACL rules (@internal/@external) rely on.
+				Priority: ovnRouterPolicyPeerDropPriority,
+				Match:    fmt.Sprintf(`(inport == "%s" && ip6 && ip6.src == $%s_ip6)`, extRouterPort, addrSetPrefix),
+				Action:   "drop",
+			},
+			networkOVN.OVNRouterPolicy{
+				// Drop IPv4 packets arriving on external uplink port with an internal source address.
+				Priority: ovnRouterPolicyPeerDropPriority,
+				Match:    fmt.Sprintf(`(inport == "%s" && ip4 && ip4.src == $%s_ip4)`, extRouterPort, addrSetPrefix),
+				Action:   "drop",
+			},
 		)
 	}
 
@@ -4719,6 +4732,11 @@ func (n *ovn) logicalRouterPolicySetupWithPeerNetwork(ovnnb *networkOVN.NB, peer
 	}
 
 	return n.ovnnb.UpdateLogicalRouterPolicy(context.TODO(), n.getRouterName(), policies...)
+}
+
+// RouterPolicySetup re-applies the security policy of the network's logical router.
+func (n *ovn) RouterPolicySetup() error {
+	return n.logicalRouterPolicySetup(n.ovnnb)
 }
 
 // ensureNetworkPortGroup ensures that the network level port group (used for classifying NICs connected to this
