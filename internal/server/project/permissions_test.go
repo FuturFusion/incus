@@ -216,6 +216,53 @@ func TestCheckLimits_AboveInstances(t *testing.T) {
 	assert.EqualError(t, err, `Reached maximum number of instances in project "p1"`)
 }
 
+// If an instance got recorded with something the project's restrictions forbid, the post-insert check fails.
+func TestCheckRecordedInstance_Restricted(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+	require.NoError(t, err)
+
+	instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c1",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{"limits.cpu": "1"})
+	require.NoError(t, err)
+
+	err = project.CheckRecordedInstance(tx, "p1", "c1")
+	assert.NoError(t, err)
+
+	err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{"security.privileged": "true"})
+	require.NoError(t, err)
+
+	err = project.CheckRecordedInstance(tx, "p1", "c1")
+	assert.ErrorContains(t, err, `Privileged containers are forbidden`)
+
+	// Another instance that predates a restriction isn't in the way.
+	_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+		Project:      "p1",
+		Name:         "c2",
+		Type:         instancetype.Container,
+		Architecture: 1,
+		Node:         "none",
+	})
+	require.NoError(t, err)
+
+	err = project.CheckRecordedInstance(tx, "p1", "c2")
+	assert.NoError(t, err)
+}
+
 // A profile with a forbidden low-level key can't be created in a restricted project.
 func TestAllowProfileCreation_Restricted(t *testing.T) {
 	tx, cleanup := db.NewTestClusterTx(t)

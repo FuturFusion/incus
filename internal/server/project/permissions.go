@@ -224,24 +224,9 @@ func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64, volu
 		}
 	}
 
-	count, limit, err := getTotalInstanceCountLimit(info)
+	err = checkCurrentInstanceCounts(info)
 	if err != nil {
 		return err
-	}
-
-	if limit >= 0 && count > limit {
-		return fmt.Errorf("Reached maximum number of instances in project %q", projectName)
-	}
-
-	for _, instanceType := range []instancetype.Type{instancetype.Container, instancetype.VM} {
-		count, limit, err := getInstanceCountLimit(info, instanceType)
-		if err != nil {
-			return err
-		}
-
-		if limit >= 0 && count > limit {
-			return fmt.Errorf("Reached maximum number of instances of type %q in project %q", instanceType, projectName)
-		}
 	}
 
 	aggregateKeys := aggregateLimitKeys(info.Project)
@@ -257,6 +242,54 @@ func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64, volu
 	info.Instances = instances
 
 	return checkAggregateLimits(info, aggregateKeys, false)
+}
+
+// CheckRecordedInstance returns an error if the project's current instances and volumes exceed its limits, or if the named
+// instance violates its restrictions. It is meant to run inside the transaction recording a new instance, as the project or
+// its profiles may have changed since the check before the creation. Other instances may predate a restriction.
+func CheckRecordedInstance(tx *db.ClusterTx, projectName string, instanceName string) error {
+	info, err := fetchProject(tx, projectName, true)
+	if err != nil {
+		return err
+	}
+
+	if info == nil {
+		return nil
+	}
+
+	err = checkCurrentInstanceCounts(info)
+	if err != nil {
+		return err
+	}
+
+	info.Moved = instanceName
+
+	return checkRestrictionsAndAggregateLimits(tx, info, -1)
+}
+
+// checkCurrentInstanceCounts returns an error if the project has more instances than its limits allow.
+func checkCurrentInstanceCounts(info *projectInfo) error {
+	count, limit, err := getTotalInstanceCountLimit(info)
+	if err != nil {
+		return err
+	}
+
+	if limit >= 0 && count > limit {
+		return fmt.Errorf("Reached maximum number of instances in project %q", info.Project.Name)
+	}
+
+	for _, instanceType := range []instancetype.Type{instancetype.Container, instancetype.VM} {
+		count, limit, err := getInstanceCountLimit(info, instanceType)
+		if err != nil {
+			return err
+		}
+
+		if limit >= 0 && count > limit {
+			return fmt.Errorf("Reached maximum number of instances of type %q in project %q", instanceType, info.Project.Name)
+		}
+	}
+
+	return nil
 }
 
 // aggregateLimitKeys returns the limits of the project that apply to the sum of its instances and volumes.
@@ -2044,7 +2077,7 @@ type projectInfo struct {
 	// The project before a change of its instances or profiles, not set for one that adds something.
 	Before *projectInfo
 
-	// The name of an instance that moves within the project, the only one that the restrictions are checked for.
+	// The name of an instance that moves within the project or was just recorded, the only one that the restrictions are checked for.
 	Moved string
 
 	// Set for a change that no restriction is checked for, such as a move that leaves the instance's configuration as it is.
