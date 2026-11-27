@@ -212,6 +212,21 @@ func createFromNone(s *state.State, r *http.Request, projectName string, profile
 	return operations.OperationResponse(op)
 }
 
+// migrationClusterMoveSource returns the source instance name if the request is an internal cluster move.
+func migrationClusterMoveSource(r *http.Request, req *api.InstancesPost) string {
+	if r == nil || !isClusterNotification(r) {
+		return ""
+	}
+
+	// Requests forwarded for a client also come as notifications, but carry the client's protocol.
+	forwardedProtocol, ok := r.Context().Value(request.CtxForwardedProtocol).(string)
+	if !ok || forwardedProtocol != "" {
+		return ""
+	}
+
+	return req.Source.Source
+}
+
 func createFromMigration(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
 	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, nil)
 }
@@ -262,10 +277,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	var cleanup revert.Hook
 
 	// Decide if this is an internal cluster move request.
-	var clusterMoveSourceName string
-	if r != nil && isClusterNotification(r) && req.Source.Source != "" {
-		clusterMoveSourceName = req.Source.Source
-	}
+	clusterMoveSourceName := migrationClusterMoveSource(r, req)
 
 	// Later transfers of the same move are refreshes.
 	if clusterMoveSourceName != "" && !req.Source.Refresh {
