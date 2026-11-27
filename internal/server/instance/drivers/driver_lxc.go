@@ -5539,6 +5539,10 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 		return err
 	}
 
+	// Restore the live limits if a later step fails.
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	// Apply the live changes
 	if isRunning {
 		cc, err := d.initLXC(false)
@@ -5624,6 +5628,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					priority = 10
 				}
 
+				oldPriorityInt := 5
+				if oldExpandedConfig[key] != "" {
+					oldPriorityInt, err = strconv.Atoi(oldExpandedConfig[key])
+					if err != nil {
+						return err
+					}
+				}
+
+				reverter.Add(func() { _ = cg.SetBlkioWeight(max(int64(oldPriorityInt*100), 10)) })
+
 				err = cg.SetBlkioWeight(priority)
 				if err != nil {
 					return err
@@ -5678,38 +5692,30 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					oldSoftLimit = -1
 				}
 
+				// A value of -1 was unlimited and is restored as such.
 				revertMemory := func() {
-					if oldSoftLimit != -1 {
-						_ = cg.SetMemorySoftLimit(oldSoftLimit)
-					}
-
-					if oldLimit != -1 {
-						_ = cg.SetMemoryLimit(oldLimit)
-					}
-
-					if oldMemswLimit != -1 {
-						_ = cg.SetMemorySwapLimit(oldMemswLimit)
-					}
+					_ = cg.SetMemorySoftLimit(oldSoftLimit)
+					_ = cg.SetMemoryLimit(oldLimit)
+					_ = cg.SetMemorySwapLimit(oldMemswLimit)
 				}
+
+				reverter.Add(revertMemory)
 
 				// Reset everything
 				if cgroup.Supports(cgroup.MemorySwap) {
 					err = cg.SetMemorySwapLimit(-1)
 					if err != nil {
-						revertMemory()
 						return err
 					}
 				}
 
 				err = cg.SetMemoryLimit(-1)
 				if err != nil {
-					revertMemory()
 					return err
 				}
 
 				err = cg.SetMemorySoftLimit(-1)
 				if err != nil {
-					revertMemory()
 					return err
 				}
 
@@ -5718,13 +5724,11 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					// Set new limit.
 					err = cg.SetMemorySoftLimit(memoryInt)
 					if err != nil {
-						revertMemory()
 						return err
 					}
 				} else {
 					err = cg.SetMemoryLimit(memoryInt)
 					if err != nil {
-						revertMemory()
 						return err
 					}
 
@@ -5733,7 +5737,6 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 						if err != nil {
 							// Ignore missing swap accounting unless explicitly configured.
 							if memorySwap != "" || !errors.Is(err, cgroup.ErrControllerMissing) {
-								revertMemory()
 								return err
 							}
 						}
@@ -5741,13 +5744,11 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 						// Additional memory as swap.
 						swapInt, err := units.ParseByteSizeString(memorySwap)
 						if err != nil {
-							revertMemory()
 							return err
 						}
 
 						err = cg.SetMemorySwapLimit(swapInt)
 						if err != nil {
-							revertMemory()
 							return err
 						}
 					}
@@ -5798,6 +5799,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 					return err
 				}
 
+				oldCPUShares, oldCPUCfsQuota, oldCPUCfsPeriod, err := cgroup.ParseCPU(oldExpandedConfig["limits.cpu.allowance"], oldExpandedConfig["limits.cpu.priority"])
+				if err != nil {
+					return err
+				}
+
+				reverter.Add(func() {
+					_ = cg.SetCPUShare(oldCPUShares)
+					_ = cg.SetCPUCfsLimit(oldCPUCfsPeriod, oldCPUCfsQuota)
+				})
+
 				err = cg.SetCPUShare(cpuShares)
 				if err != nil {
 					return err
@@ -5811,6 +5822,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 				if !cgroup.Supports(cgroup.Pids) {
 					continue
 				}
+
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = strconv.ParseInt(oldExpandedConfig[key], 10, 64)
+					if err != nil {
+						return err
+					}
+				}
+
+				reverter.Add(func() { _ = cg.SetMaxProcesses(oldValueInt) })
 
 				if value == "" {
 					err = cg.SetMaxProcesses(-1)
@@ -5853,6 +5874,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 						return err
 					}
 				}
+
+				oldValueInt := int64(-1)
+				if oldExpandedConfig[key] != "" {
+					oldValueInt, err = units.ParseByteSizeString(oldExpandedConfig[key])
+					if err != nil {
+						return err
+					}
+				}
+
+				reverter.Add(func() { _ = cg.SetHugepagesLimit(pageType, oldValueInt) })
 
 				err = cg.SetHugepagesLimit(pageType, valueInt)
 				if err != nil {
@@ -5934,6 +5965,9 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
 	}
+
+	// The new limits are on record from here.
+	reverter.Success()
 
 	err = d.UpdateBackupFile()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
