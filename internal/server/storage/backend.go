@@ -643,7 +643,7 @@ func (b *backend) applyInstanceRootDiskInitialValues(inst instance.Instance, vol
 
 	// Check project restrictions against the resulting volume config.
 	return b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeConfig(tx, inst.Project().Name, b.name, volConfig)
+		return project.AllowVolumeConfig(tx, inst.Project().Name, b.name, volConfig, nil)
 	})
 }
 
@@ -887,7 +887,7 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 
 	// Check project restrictions against the volume config from the backup.
 	err = b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeConfig(tx, srcBackup.Project, b.name, volumeConfig)
+		return project.AllowVolumeConfig(tx, srcBackup.Project, b.name, volumeConfig, nil)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1524,7 +1524,7 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 
 	// Check project restrictions against the effective config.
 	err = b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeConfig(tx, projectName, b.name, config)
+		return project.AllowVolumeConfig(tx, projectName, b.name, config, nil)
 	})
 	if err != nil {
 		return err
@@ -2415,7 +2415,7 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 
 		// Check project restrictions against the volume config from the source.
 		err = b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-			return project.AllowVolumeConfig(tx, inst.Project().Name, b.name, volumeConfig)
+			return project.AllowVolumeConfig(tx, inst.Project().Name, b.name, volumeConfig, nil)
 		})
 		if err != nil {
 			return err
@@ -6076,7 +6076,7 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 
 	// Check project restrictions against the effective config.
 	err = b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeConfig(tx, projectName, b.name, config)
+		return project.AllowVolumeConfig(tx, projectName, b.name, config, nil)
 	})
 	if err != nil {
 		return err
