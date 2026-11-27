@@ -62,7 +62,7 @@ func (s *backupScopeTestSuite) TestInstanceBackupCreateRollback() {
 	// The backup file can't be opened, which rolls the creation back.
 	s.Req.NoError(os.MkdirAll(internalUtil.VarPath("backups", "instances", project.Instance(api.ProjectDefaultName, "c1/backup0")), 0o700))
 
-	err = backupCreate(st, db.InstanceBackup{InstanceID: inst.ID(), Name: "c1/backup0", CreationDate: time.Now(), InstanceOnly: true, CompressionAlgorithm: "none"}, inst, nil, nil)
+	err = backupCreate(context.Background(), st, db.InstanceBackup{InstanceID: inst.ID(), Name: "c1/backup0", CreationDate: time.Now(), InstanceOnly: true, CompressionAlgorithm: "none"}, inst, nil, nil)
 	s.Req.ErrorIs(err, syscall.EISDIR)
 
 	content, err := os.ReadFile(otherFile)
@@ -125,7 +125,7 @@ func (s *backupScopeTestSuite) TestVolumeBackupCreateRollback() {
 
 	// The dir pool is only a real pool when MockMode is off.
 	s.d.os.MockMode = false
-	err = volumeBackupCreate(st, db.StoragePoolVolumeBackup{VolumeID: volIDs["dirpool"], Name: "v/backup0", CreationDate: time.Now(), VolumeOnly: true, CompressionAlgorithm: "none"}, api.ProjectDefaultName, "dirpool", "v", nil)
+	err = volumeBackupCreate(context.Background(), st, db.StoragePoolVolumeBackup{VolumeID: volIDs["dirpool"], Name: "v/backup0", CreationDate: time.Now(), VolumeOnly: true, CompressionAlgorithm: "none"}, api.ProjectDefaultName, "dirpool", "v", nil)
 	s.d.os.MockMode = true
 	s.Req.ErrorIs(err, syscall.EISDIR)
 

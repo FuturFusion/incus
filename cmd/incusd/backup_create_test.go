@@ -153,7 +153,7 @@ func (s *backupCreateTestSuite) TestVolumeBackupReplacesLeftoverFile() {
 		defer func() { s.d.os.MockMode = mockMode }()
 
 		args := db.StoragePoolVolumeBackup{Name: "vol1/" + name, VolumeID: volID, CreationDate: time.Now(), VolumeOnly: true, CompressionAlgorithm: "none"}
-		s.Req.NoError(volumeBackupCreate(st, args, api.ProjectDefaultName, "dirpool", "vol1", nil))
+		s.Req.NoError(volumeBackupCreate(context.Background(), st, args, api.ProjectDefaultName, "dirpool", "vol1", nil))
 	}
 
 	path := func(name string) string {

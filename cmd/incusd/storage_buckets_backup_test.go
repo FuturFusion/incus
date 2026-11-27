@@ -442,7 +442,7 @@ func (s *storageBucketBackupTestSuite) TestCreateRollback() {
 		s.d.os.MockMode = false
 		defer func() { s.d.os.MockMode = mockMode }()
 
-		return bucketBackupCreate(s.d.State(), db.StoragePoolBucketBackup{BucketID: bucketID, Name: "logs/backup0", CreationDate: time.Now(), CompressionAlgorithm: "none"}, api.ProjectDefaultName, "bpool", "logs", nil)
+		return bucketBackupCreate(context.Background(), s.d.State(), db.StoragePoolBucketBackup{BucketID: bucketID, Name: "logs/backup0", CreationDate: time.Now(), CompressionAlgorithm: "none"}, api.ProjectDefaultName, "bpool", "logs", nil)
 	}()
 	s.ErrorIs(err, syscall.EISDIR)
 	s.Equal(rows, s.backupRows())

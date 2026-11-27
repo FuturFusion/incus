@@ -553,7 +553,11 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 	releaseDirect := func() {}
 	volumeKey := customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: volumeName}
 
+	backupCtx, backupCancel := context.WithCancel(context.Background())
+
 	backup := func(op *operations.Operation) error {
+		defer backupCancel()
+
 		// Keep restores and snapshot deletions out from before the index is written until the backup or its upload ends.
 		release := releaseDirect
 		if !direct {
@@ -589,7 +593,7 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 		}
 
 		// Create the backup.
-		err := volumeBackupCreate(s, args, projectName, poolName, volumeName, writer)
+		err := volumeBackupCreate(backupCtx, s, args, projectName, poolName, volumeName, writer)
 		if err != nil {
 			// If we receive a pipe closed error, we first check for an explicit error returned by the
 			// reader.
@@ -630,6 +634,18 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 		resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "volumes", volumeTypeName, volumeName, "backups", req.Name)}
 	}
 
+	// Creating a backup can take arbitrarily long, so allow cancelling it.
+	cancel := func(op *operations.Operation) error {
+		// Make the consumer of a piped backup fail rather than see a clean end.
+		if reader != nil {
+			_ = reader.Close()
+		}
+
+		backupCancel()
+
+		return nil
+	}
+
 	// The operation is authorized on the volume's own identity: its project and, on a member-local pool, its member.
 	var location string
 	if s.ServerClustered {
@@ -646,7 +662,7 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 		releaseDirect = release
 	}
 
-	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.CustomVolumeBackupCreate, resources, nil, backup, nil, nil, r, auth.ObjectStorageVolume(projectName, poolName, volumeTypeName, volumeName, location))
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.CustomVolumeBackupCreate, resources, nil, backup, cancel, nil, r, auth.ObjectStorageVolume(projectName, poolName, volumeTypeName, volumeName, location))
 	if err != nil {
 		releaseDirect()
 		return response.InternalError(err)
