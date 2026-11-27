@@ -325,14 +325,17 @@ func operationsRecheckAccessTask(d *Daemon) (task.Func, task.Schedule) {
 
 			objectType, _ := op.Permission()
 			r := op.Request()
-			if r == nil || objectType == "" {
+			if r == nil {
 				continue
 			}
 
 			l := logger.AddContext(logger.Ctx{"operation": op.ID(), "project": op.Project(), "requestor": op.Requestor().Username})
 
+			// The requestor must remain trusted, even for operations without a specific permission.
 			var err error
-			if operationRequestorTrusted(d, op) {
+			if !operationRequestorTrusted(d, op) {
+				err = api.StatusErrorf(http.StatusForbidden, "Requestor is no longer trusted")
+			} else if objectType != "" {
 				err = operationCheckPermission(s, r, op)
 
 				// An operation admitted on a lower entitlement keeps running while its requestor keeps that one.
@@ -343,8 +346,6 @@ func operationsRecheckAccessTask(d *Daemon) (task.Func, task.Schedule) {
 						err = fallbackErr
 					}
 				}
-			} else {
-				err = api.StatusErrorf(http.StatusForbidden, "Requestor is no longer trusted")
 			}
 
 			if err == nil {
