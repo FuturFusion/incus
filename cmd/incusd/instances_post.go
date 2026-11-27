@@ -517,6 +517,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 
 		// A refresh receives the dependent disks the target doesn't have yet where the request puts them.
 		if refreshExisting {
+			added := false
 			targetDevices := inst.ExpandedDevices()
 			for devName, reqDevice := range req.Devices {
 				if reqDevice["type"] != "disk" || util.IsFalseOrEmpty(reqDevice["dependent"]) || reqDevice["path"] == "/" || reqDevice["pool"] == "" {
@@ -529,6 +530,31 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 				}
 
 				devs[devName] = maps.Clone(reqDevice)
+				added = true
+			}
+
+			// Check the project restrictions and limits for the added disks, before any data is received.
+			if added {
+				newDevices := maps.Clone(devs)
+				for _, devName := range receiveOnly {
+					delete(newDevices, devName)
+				}
+
+				profileNames := make([]string, 0, len(inst.Profiles()))
+				for _, profile := range inst.Profiles() {
+					profileNames = append(profileNames, profile.Name)
+				}
+
+				err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					return project.AllowInstanceUpdateInPlace(tx, inst.Project().Name, inst.Name(), inst.ID(), api.InstancePut{
+						Config:   inst.LocalConfig(),
+						Devices:  newDevices,
+						Profiles: profileNames,
+					})
+				})
+				if err != nil {
+					return response.SmartError(err)
+				}
 			}
 		}
 	}
