@@ -51,6 +51,10 @@ Each ACL contains two lists of rules:
 - *Ingress* rules apply to inbound traffic going towards the NIC.
 - *Egress* rules apply to outbound traffic leaving the NIC.
 
+On OVN networks, the two lists are enforced separately.
+Traffic between two instances must be allowed by both the egress rules (or default egress action) of the sending NIC and the ingress rules (or default ingress action) of the receiving NIC.
+Replies to traffic allowed by an `allow` rule are always let through, while `allow-stateless` rules need a matching rule for the replies.
+
 To add a rule to an ACL, use the following command, where `<direction>` can be either `ingress` or `egress`:
 
 ```bash
