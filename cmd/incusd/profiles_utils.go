@@ -15,6 +15,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/device"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/device/nictype"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/project"
@@ -76,9 +77,8 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 	// Validate the changed devices against the local instances before saving, as a change an
 	// instance refuses would otherwise stay recorded without being applied.
 	for _, inst := range insts {
-		if inst.Node != "" && inst.Node != s.ServerName {
-			continue
-		}
+		// Only OVN NICs can be validated for instances on other members.
+		remote := inst.Node != "" && inst.Node != s.ServerName
 
 		newProfiles := make([]api.Profile, 0, len(inst.Profiles))
 		for _, profile := range inst.Profiles {
@@ -99,6 +99,13 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 				continue
 			}
 
+			if remote {
+				nicType, err := nictype.NICType(s, inst.Project, conf)
+				if err != nil || nicType != "ovn" {
+					continue
+				}
+			}
+
 			if loaded == nil {
 				// Load it with the new profiles, as a changed device can refer to another one.
 				args := inst
@@ -110,7 +117,9 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 				}
 			}
 
-			_, err = device.New(loaded, s, name, conf, false, func() map[string]string { return map[string]string{} }, func(map[string]string) error { return nil })
+			// Partial validation keeps a NIC with dynamic addresses from being checked against all other instances, once
+			// for each instance of the profile. A name in use elsewhere on the network mustn't block the profile either.
+			_, err = device.New(loaded, s, name, conf, conf["type"] == "nic", func() map[string]string { return map[string]string{} }, func(map[string]string) error { return nil })
 			if err != nil {
 				// Only name instances of the profile's own project, the caller may not be allowed to see the others.
 				if inst.Project != p.Name {
