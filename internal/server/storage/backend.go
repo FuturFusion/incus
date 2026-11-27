@@ -14559,6 +14559,8 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			return nil, errors.New("Bad dependent volume definition found in index header")
 		}
 
+		volumeConfig := info.Config.DependentVolumes[idx].Volume.Config
+
 		// During a refresh only the new snapshots should be received. The root volume's
 		// args.Snapshots list has already been reduced to the snapshots the target is
 		// missing, and dependent volume snapshots share the same names, so use it as the
@@ -14586,7 +14588,7 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			ContentType:        dependentVol.ContentType,
 			VolumeOnly:         args.VolumeOnly,
 			Refresh:            args.Refresh,
-			Config:             info.Config.DependentVolumes[idx].Volume.Config,
+			Config:             volumeConfig,
 			Snapshots:          snapshots,
 			VolumeSize:         dependentVol.VolumeSize,
 		}
@@ -14598,6 +14600,16 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 		}
 
 		volumeExists := err == nil
+
+		// Check project restrictions against the volume config from the source, an existing volume keeps its own.
+		if !volumeExists {
+			err = b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+				return project.AllowVolumeConfig(tx, inst.Project().Name, dependentVol.Pool, volumeConfig, nil)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 
 		// A refresh must never write into a dependent volume that another instance uses, such as its source's.
 		if args.Refresh && volumeExists {
