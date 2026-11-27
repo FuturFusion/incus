@@ -243,6 +243,48 @@ func checkDependentVolumesAccess(s *state.State, r *http.Request, projectName st
 	return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(volProjectName), auth.EntitlementCanCreateStorageVolumes)
 }
 
+// migrationBaseImageAllowed returns whether the requestor may view the base image of a migrated instance.
+func migrationBaseImageAllowed(ctx context.Context, s *state.State, r *http.Request, inst instance.Instance) (bool, error) {
+	fingerprint := inst.ExpandedConfig()["volatile.base_image"]
+	if fingerprint == "" {
+		return false, nil
+	}
+
+	projectName := inst.Project().Name
+
+	var img *api.Image
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		_, img, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &projectName})
+
+		return err
+	})
+	if err != nil {
+		if response.IsNotFoundError(err) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	if img.Public {
+		return true, nil
+	}
+
+	err = s.Authorizer.CheckPermission(ctx, r, auth.ObjectImage(projectName, img.Fingerprint), auth.EntitlementCanView)
+	if err != nil {
+		if auth.IsDenied(err) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	return true, nil
+}
+
 func createFromMigration(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
 	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, nil)
 }
@@ -578,6 +620,15 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 		allowDependentVolumes = err == nil
 	}
 
+	// The base image is unpacked ahead of an rsync transfer, so record whether the requestor may view it.
+	allowBaseImage := true
+	if r != nil {
+		allowBaseImage, err = migrationBaseImageAllowed(ctx, s, r, inst)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	migrationArgs := migrationSinkArgs{
 		URL:                   req.Source.Operation,
 		Dialer:                dialer,
@@ -590,6 +641,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 		Refresh:               req.Source.Refresh,
 		RefreshExcludeOlder:   req.Source.RefreshExcludeOlder,
 		AllowDependentVolumes: allowDependentVolumes,
+		AllowBaseImage:        allowBaseImage,
 		StoragePool:           storagePool,
 	}
 

@@ -223,6 +223,7 @@ type migrationSink struct {
 	refresh               bool
 	refreshExcludeOlder   bool
 	allowDependentVolumes bool
+	allowBaseImage        bool
 }
 
 // MigrationSinkArgs arguments to configure migration sink.
@@ -241,6 +242,7 @@ type migrationSinkArgs struct {
 	Refresh               bool
 	RefreshExcludeOlder   bool
 	AllowDependentVolumes bool
+	AllowBaseImage        bool
 	ClusterMoveSourceName string
 	Snapshots             []*migration.Snapshot
 

@@ -14381,6 +14381,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			StoragePool:           args.StoragePool,
 			DependentVolumes:      dependentVolumes,
 			AllowDependentVolumes: args.AllowDependentVolumes,
+			AllowBaseImage:        args.AllowBaseImage,
 		}
 
 		// At this point we have already figured out the parent instances's root

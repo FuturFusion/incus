@@ -98,6 +98,7 @@ type VolumeTargetArgs struct {
 	StoragePool           string
 	DependentVolumes      []DependentVolumeArgs
 	AllowDependentVolumes bool     // Whether the dependent volumes of an instance may be created.
+	AllowBaseImage        bool     // Whether an instance volume may be pre-filled from its base image.
 	DeleteSnapshots       []string // The target's snapshots a refresh removes, once the volume's size is accepted.
 	MovedVolumeID         int64    // The record of the volume that a move within the server copies here and deletes afterwards.
 }

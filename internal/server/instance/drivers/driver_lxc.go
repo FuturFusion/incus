@@ -7571,6 +7571,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			StoragePool:           args.StoragePool,
 			DependentVolumes:      dependentVolumes,
 			AllowDependentVolumes: args.AllowDependentVolumes,
+			AllowBaseImage:        args.AllowBaseImage,
 		}
 
 		// At this point we have already figured out the parent container's root
