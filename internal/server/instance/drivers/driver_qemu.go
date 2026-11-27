@@ -9985,6 +9985,9 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		}
 	}
 
+	// Hotplug that can't be taken back, applied once nothing else can fail.
+	var memoryHotplug func() error
+
 	if isRunning {
 		// Mark the VM as needing a full reset on next reboot.
 		err = d.VolatileSet(map[string]string{
@@ -10037,7 +10040,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 				}
 
 			case "limits.memory":
-				err = d.updateMemoryLimit(oldExpandedConfig[key], value, devicesReverter)
+				memoryHotplug, err = d.updateMemoryLimit(oldExpandedConfig[key], value, devicesReverter)
 				if err != nil {
 					return fmt.Errorf("Failed updating memory limit: %w", err)
 				}
@@ -10112,6 +10115,14 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	kept, err = rootDiskUpdate(kept)
 	if err != nil {
 		return err
+	}
+
+	// Same for hotplugged memory, the limit was checked earlier so this only fails if QEMU does.
+	if memoryHotplug != nil {
+		err = memoryHotplug()
+		if err != nil {
+			return fmt.Errorf("Failed updating memory limit: %w", err)
+		}
 	}
 
 	// Finally, apply the changes to the database.
@@ -10269,17 +10280,18 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	return nil
 }
 
-// updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
+// updateMemoryLimit live updates the VM's memory limit by resizing the balloon device.
+// A memory hotplug can't be taken back, so it is returned as a function for the caller to run last.
 // If the change doesn't last, the reverter gives the guest back the memory of its old limit.
-func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *revert.Reverter) error {
+func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *revert.Reverter) (func() error, error) {
 	if util.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
-		return errors.New("Cannot live update memory limit when using huge pages")
+		return nil, errors.New("Cannot live update memory limit when using huge pages")
 	}
 
 	// Check new size string is valid and convert to bytes.
 	newSizeBytes, err := ParseMemoryStr(newLimit)
 	if err != nil {
-		return fmt.Errorf("Invalid memory size: %w", err)
+		return nil, fmt.Errorf("Invalid memory size: %w", err)
 	}
 
 	newSizeMB := newSizeBytes / 1024 / 1024
@@ -10287,19 +10299,19 @@ func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *rev
 	// Connect to the monitor.
 	monitor, err := d.qmpConnect()
 	if err != nil {
-		return err // The VM isn't running as no monitor socket available.
+		return nil, err // The VM isn't running as no monitor socket available.
 	}
 
 	installedSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	installedSizeMB := installedSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	initialSizeBytes := curSizeBytes
@@ -10325,64 +10337,72 @@ func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *rev
 		}
 	})
 
+	setBalloon := func() error {
+		err := monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
+
+		// QEMU may still act on a command that it didn't answer in time.
+		targetSet = err == nil || (errors.Is(err, qmp.ErrMonitorTimeout) && !errors.Is(err, qmp.ErrMonitorBusy))
+
+		return err
+	}
+
 	if installedSizeMB < newSizeMB {
 		if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
-			return fmt.Errorf("Memory hotplug feature is disabled")
+			return nil, fmt.Errorf("Memory hotplug feature is disabled")
 		}
 
 		// Grab the current memory configuration.
 		baseMem, maxMem, _, err := monitor.MemoryConfiguration()
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		// Make sure that we're not exceeding the VM's configured maximum.
 		if newSizeBytes > maxMem {
-			return fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
+			return nil, fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
 		}
 
 		cpuInfo, err := d.cpuTopology()
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		// Add the memory.
-		hotplugErr := d.hotplugMemory(monitor, cpuInfo, newSizeBytes-installedSizeBytes)
+		return func() error {
+			// Add the memory.
+			hotplugErr := d.hotplugMemory(monitor, cpuInfo, newSizeBytes-installedSizeBytes)
 
-		// If migratable, update state information following hotplug, also after one that only added a part.
-		if d.CanLiveMigrate() {
-			bs, err := d.getBootState()
-			if err != nil {
-				return errors.Join(hotplugErr, err)
+			// If migratable, update state information following hotplug, also after one that only added a part.
+			if d.CanLiveMigrate() {
+				bs, err := d.getBootState()
+				if err != nil {
+					return errors.Join(hotplugErr, err)
+				}
+
+				if bs.MemoryTopology == nil {
+					bs.MemoryTopology = &qemuMemoryTopology{}
+				}
+
+				bs.MemoryTopology.Base = baseMem
+				bs.MemoryTopology.Max = maxMem
+
+				err = bs.recordDIMMs(monitor)
+				if err != nil {
+					return errors.Join(hotplugErr, err)
+				}
+
+				err = d.saveBootState(*bs)
+				if err != nil {
+					return errors.Join(hotplugErr, err)
+				}
 			}
 
-			if bs.MemoryTopology == nil {
-				bs.MemoryTopology = &qemuMemoryTopology{}
+			if hotplugErr != nil {
+				return hotplugErr
 			}
 
-			bs.MemoryTopology.Base = baseMem
-			bs.MemoryTopology.Max = maxMem
-
-			err = bs.recordDIMMs(monitor)
-			if err != nil {
-				return errors.Join(hotplugErr, err)
-			}
-
-			err = d.saveBootState(*bs)
-			if err != nil {
-				return errors.Join(hotplugErr, err)
-			}
-		}
-
-		if hotplugErr != nil {
-			return hotplugErr
-		}
-
-		// Added memory counts as the guest's at once.
-		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
-		if err != nil {
-			return err
-		}
+			// The added memory is the guest's to use whatever its balloon reports, so don't wait on it.
+			return setBalloon()
+		}, nil
 	}
 
 	distance := func(sizeBytes int64) int64 {
@@ -10392,12 +10412,9 @@ func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *rev
 	startDistance := distance(curSizeBytes)
 
 	// Set effective memory size, also when the guest has it already as an earlier change may still be underway.
-	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
-
-	// QEMU may still act on a command that it didn't answer in time.
-	targetSet = err == nil || (errors.Is(err, qmp.ErrMonitorTimeout) && !errors.Is(err, qmp.ErrMonitorBusy))
+	err = setBalloon()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Changing the memory balloon can take time, so poll the effective size to check it has shrunk within 1%
@@ -10409,21 +10426,21 @@ func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *rev
 
 		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		if distance(curSizeBytes) <= newSizeBytes/100 {
-			return nil // We reached to within 1% of our target size.
+			return nil, nil // We reached to within 1% of our target size.
 		}
 	}
 
 	// A guest that is still adjusting goes on without another request, a few pages don't count.
 	if startDistance-distance(curSizeBytes) >= 1024*1024 {
 		d.logger.Info("The guest is still adjusting to its new memory limit", logger.Ctx{"target": newSizeBytes, "current": curSizeBytes})
-		return nil
+		return nil, nil
 	}
 
-	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeBytes/1024/1024)
+	return nil, fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeBytes/1024/1024)
 }
 
 // memoryObjects returns the memory objects that add the given size to a running VM, one for each of its NUMA nodes,

@@ -8,8 +8,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/lxc/incus/v7/shared/revert"
 )
 
 const (
@@ -235,7 +233,7 @@ func TestIssue629MemoryLimitUpAndDown(t *testing.T) {
 				limit, err := ParseMemoryStr(s.limit)
 				require.NoError(t, err)
 
-				err = d.updateMemoryLimit("", s.limit, revert.New())
+				err = issue622SetMemory(d, s.limit)
 				require.Empty(t, memory.aborted, "QEMU ended at limit %s", s.limit)
 				require.NoError(t, err, "limit %s", s.limit)
 				require.Equal(t, s.dimms, memory.sizes(), "limit %s", s.limit)
@@ -250,10 +248,10 @@ func TestIssue629StuckBalloon(t *testing.T) {
 	newIssue581Env(t)
 
 	d, memory := newIssue629VM(t, "stuck", issue629GiB)
-	require.NoError(t, d.updateMemoryLimit("", "2GiB", revert.New()))
+	require.NoError(t, issue622SetMemory(d, "2GiB"))
 
 	memory.stuck = true
-	require.ErrorContains(t, d.updateMemoryLimit("", "1536MiB", revert.New()), "Failed setting memory to 1536MiB (currently 2048MiB) as it was taking too long")
+	require.ErrorContains(t, issue622SetMemory(d, "1536MiB"), "Failed setting memory to 1536MiB (currently 2048MiB) as it was taking too long")
 	require.Empty(t, memory.aborted)
 	require.Equal(t, []int64{1024}, memory.sizes())
 }
