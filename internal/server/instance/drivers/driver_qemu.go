@@ -9252,8 +9252,10 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 		return err
 	}
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up (a snapshot's paths are nested in those of its instance).
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -10602,7 +10604,7 @@ func (d *qemu) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side.
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry.
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
