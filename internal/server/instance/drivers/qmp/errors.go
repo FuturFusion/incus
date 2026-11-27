@@ -18,6 +18,9 @@ var ErrMonitorBusy = fmt.Errorf("%w while monitor busy", ErrMonitorTimeout)
 // ErrCommandNotFound indicates that QEMU does not support the requested command.
 var ErrCommandNotFound = errors.New("QMP command is not supported")
 
+// ErrMonitorMessageTooLong is returned when the reply to a command is too large to be read.
+var ErrMonitorMessageTooLong = errors.New("Monitor message is too long")
+
 // ErrMonitorBadConsole is returned when the requested console doesn't exist.
 var ErrMonitorBadConsole = errors.New("Requested console couldn't be found")
 
