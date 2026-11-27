@@ -222,6 +222,7 @@ type migrationSink struct {
 	refresh               bool
 	refreshExcludeOlder   bool
 	allowDependentVolumes bool
+	allowBaseImage        bool
 
 	dependentVolumeCreated func(deviceName string)
 }
@@ -242,6 +243,7 @@ type migrationSinkArgs struct {
 	Refresh               bool
 	RefreshExcludeOlder   bool
 	AllowDependentVolumes bool
+	AllowBaseImage        bool
 	ClusterMoveSourceName string
 	Snapshots             []*migration.Snapshot
 

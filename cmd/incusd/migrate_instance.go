@@ -204,6 +204,7 @@ func newMigrationSink(args *migrationSinkArgs) (*migrationSink, error) {
 		refresh:               args.Refresh,
 		refreshExcludeOlder:   args.RefreshExcludeOlder,
 		allowDependentVolumes: args.AllowDependentVolumes,
+		allowBaseImage:        args.AllowBaseImage,
 
 		dependentVolumeCreated: args.DependentVolumeCreated,
 	}
@@ -350,6 +351,7 @@ func (c *migrationSink) do(instOp *operationlock.InstanceOperation) error {
 		Refresh:               c.refresh,
 		RefreshExcludeOlder:   c.refreshExcludeOlder,
 		AllowDependentVolumes: c.allowDependentVolumes,
+		AllowBaseImage:        c.allowBaseImage,
 
 		DependentVolumeCreated: c.dependentVolumeCreated,
 	})
