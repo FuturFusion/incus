@@ -271,9 +271,9 @@ func TestBridgedParentNICACLUsers(t *testing.T) {
 				put.Ingress = append(slices.Clone(put.Ingress), rule)
 				err := entry.Update(&put, request.ClientTypeNormal)
 				require.Error(t, err)
-				message := "ACL is used by device \"eth0\" of instance"
+				message := "ACL is used by a bridged NIC:"
 				if name == "acl-pp" {
-					message = "ACL is used by device \"eth0\" of profile \"pp\""
+					message = "ACL is used by a bridged NIC of a profile:"
 				}
 
 				require.Contains(t, err.Error(), message)

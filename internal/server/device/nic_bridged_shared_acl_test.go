@@ -235,13 +235,13 @@ func TestBridgedSharedNetworkACLUsage(t *testing.T) {
 		t.Run("unsupported-action-refused/"+usage, func(t *testing.T) {
 			f, _ := bridgedSharedACLSetup(t)
 			aclName := "acl-t"
-			message := "ACL is used by device \"eth1\" of instance \"t1\""
+			message := "ACL is used by a bridged NIC:"
 			if usage == "profile" {
 				aclName = "acl-bp"
 				bridgedSharedACLAddACL(t, f, "tenant", aclName, bridgedSharedACLRule("22"))
 				bridgedSharedACLAddProfile(t, f, "pb", aclName)
 				f.requireUsers(t, "tenant", aclName, "profile:tenant/pb/eth0")
-				message = "ACL is used by network \"br0\""
+				message = "ACL is used by a bridge network:"
 			}
 
 			entry, err := acl.LoadByName(f.s, "tenant", aclName)
