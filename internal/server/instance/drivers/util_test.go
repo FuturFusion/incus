@@ -105,3 +105,18 @@ func TestQcow2L2CacheSize(t *testing.T) {
 	// Unknown geometry gives no size.
 	require.Equal(t, int64(0), qcow2L2CacheSize(gib, 0, false, gib))
 }
+
+// Test qemuMetadataImageMaxSize.
+func TestQemuMetadataImageMaxSize(t *testing.T) {
+	const mib int64 = 1024 * 1024
+	const gib int64 = 1024 * mib
+
+	// Small disks get the minimum (72 clusters with the margin would be 5.6MiB).
+	require.Equal(t, int64(qemuMetadataImageMinMaxSize), qemuMetadataImageMaxSize(64*mib))
+
+	// 10GiB: 20 L2 tables, 32 bitmap copies of 5+1 clusters, 219 clusters in total plus the margin (17.1MiB).
+	require.Equal(t, int64(17940480), qemuMetadataImageMaxSize(10*gib))
+
+	// 1TiB: 2048 L2 tables, 32 bitmap copies of 512+1 clusters, 18471 clusters in total plus the margin (1.41GiB).
+	require.Equal(t, int64(1513144320), qemuMetadataImageMaxSize(1024*gib))
+}
