@@ -34,6 +34,16 @@ func issue628Root(config map[string]string) map[string]map[string]string {
 	return map[string]map[string]string{"root": root}
 }
 
+// issue628ID returns the ID of an instance of the project "p1".
+func issue628ID(t *testing.T, tx *db.ClusterTx, name string) int {
+	t.Helper()
+
+	id, err := tx.GetInstanceID(context.Background(), "p1", name)
+	require.NoError(t, err)
+
+	return id
+}
+
 // issue628Project creates the pools "pa" and "pb", and the project "p1" with the profile "prof" and the instances "c1" and "c2", which both use the profile.
 func issue628Project(t *testing.T, limits map[string]string, instanceType instancetype.Type, profileRoot map[string]string, instanceRoot map[string]string) *db.ClusterTx {
 	t.Helper()
@@ -221,7 +231,7 @@ func TestAllowInstanceUpdate_RootDiskSizeZero(t *testing.T) {
 	}
 
 	for _, row := range rows {
-		for name, allow := range map[string]func(*db.ClusterTx, string, string, api.InstancePut) error{"move": project.AllowInstanceMove, "restore": project.AllowSnapshotRestore} {
+		for name, allow := range map[string]func(*db.ClusterTx, string, string, int, api.InstancePut) error{"move": project.AllowInstanceMove, "restore": project.AllowSnapshotRestore} {
 			t.Run(row.name+"-"+name, func(t *testing.T) {
 				instanceType := instancetype.Container
 				if row.vm {
@@ -231,12 +241,12 @@ func TestAllowInstanceUpdate_RootDiskSizeZero(t *testing.T) {
 				tx := issue628Project(t, row.limits, instanceType, row.profile, row.root)
 
 				req := api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(row.newRoot)}
-				issue628Check(t, allow(tx, "p1", "c1", req), row.refused)
+				issue628Check(t, allow(tx, "p1", "c1", issue628ID(t, tx, "c1"), req), row.refused)
 
 				// The other instance of the project isn't affected.
 				req = api.InstancePut{Profiles: []string{"prof"}, Devices: issue628Root(size("2GiB"))}
 				if row.name != "zero-for-missing" {
-					require.NoError(t, allow(tx, "p1", "c2", req))
+					require.NoError(t, allow(tx, "p1", "c2", issue628ID(t, tx, "c2"), req))
 				}
 			})
 		}

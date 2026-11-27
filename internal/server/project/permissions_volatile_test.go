@@ -161,9 +161,9 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 			req := api.InstancePut{Config: config, Profiles: []string{}}
 
 			if test.restore {
-				err = project.AllowSnapshotRestore(tx, "p1", "i1", req)
+				err = project.AllowSnapshotRestore(tx, "p1", "i1", int(instID), req)
 			} else {
-				err = project.AllowInstanceMove(tx, "p1", "i1", req)
+				err = project.AllowInstanceMove(tx, "p1", "i1", int(instID), req)
 			}
 
 			if test.wantErr == "" {

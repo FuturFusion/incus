@@ -83,11 +83,11 @@ func TestAllowInstanceMove_Restrictions(t *testing.T) {
 			}
 
 			req := api.InstancePut{Config: row.config, Profiles: profiles, Devices: row.devices}
-			issue628Check(t, project.AllowInstanceMove(tx, "p1", row.instance, req), row.refused)
+			issue628Check(t, project.AllowInstanceMove(tx, "p1", row.instance, issue628ID(t, tx, row.instance), req), row.refused)
 
 			// An update in place still covers the whole project.
 			if row.name == "plain" {
-				issue628Check(t, project.AllowInstanceUpdateInPlace(tx, "p1", row.instance, req), forbidden)
+				issue628Check(t, project.AllowInstanceUpdateInPlace(tx, "p1", row.instance, issue628ID(t, tx, row.instance), req), forbidden)
 			}
 		})
 	}

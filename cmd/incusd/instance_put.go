@@ -196,7 +196,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 				apiProfiles = append(apiProfiles, *apiProfile)
 			}
 
-			return projecthelpers.AllowInstanceUpdateInPlace(tx, projectName, name, configRaw)
+			return projecthelpers.AllowInstanceUpdateInPlace(tx, projectName, name, inst.ID(), configRaw)
 		})
 		if err != nil {
 			return response.SmartError(err)
@@ -365,7 +365,7 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 	restored := snapshotRestoreConfig(inst, source, diskOnly)
 
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return projecthelpers.AllowSnapshotRestore(tx, projectName, name, restored)
+		return projecthelpers.AllowSnapshotRestore(tx, projectName, name, inst.ID(), restored)
 	})
 	if err != nil {
 		return err

@@ -5973,6 +5973,11 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			return err
 		}
 
+		// Don't write to another instance which took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q was replaced by another instance", d.name)
+		}
+
 		profileNames := make([]string, 0, len(d.profiles))
 		for _, profile := range d.profiles {
 			profileNames = append(profileNames, profile.Name)
@@ -5982,7 +5987,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		// Updates made by the daemon itself, such as a restore or the return from an evacuation, have to go on.
 		if userRequested {
 			req := api.InstancePut{Config: d.localConfig, Devices: d.localDevices.CloneNative(), Profiles: profileNames}
-			err = project.CheckInstanceUpdateLimits(tx, d.project.Name, d.name, req)
+			err = project.CheckInstanceUpdateLimits(tx, d.project.Name, d.name, d.id, req)
 			if err != nil {
 				return err
 			}
