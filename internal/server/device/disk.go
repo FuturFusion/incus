@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -2702,6 +2703,20 @@ func (d *disk) localSourceOpen(srcPath string) (*os.File, error) {
 	return f, nil
 }
 
+// storagePoolVolumeConfigSet sets the given config keys on a volume, reloading it so concurrent changes are kept.
+func (d *disk) storagePoolVolumeConfigSet(projectName string, volumeName string, volumeType int, changes map[string]string) error {
+	return d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVolume, err := tx.GetStoragePoolVolume(ctx, d.pool.ID(), projectName, volumeType, volumeName, true)
+		if err != nil {
+			return err
+		}
+
+		maps.Copy(dbVolume.Config, changes)
+
+		return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, d.pool.ID(), dbVolume.Description, dbVolume.Config)
+	})
+}
+
 func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName string, volumeType int, remapPath string) error {
 	var err error
 	var dbVolume *db.StorageVolume
@@ -2757,8 +2772,6 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 			}
 		}
 	}
-
-	poolVolumePut.Config["volatile.idmap.next"] = nextJSONMap
 
 	if !nextIdmap.Equals(lastIdmap) {
 		d.logger.Debug("Shifting storage volume")
@@ -2861,11 +2874,10 @@ func (d *disk) storagePoolVolumeAttachShift(projectName, poolName, volumeName st
 		return err
 	}
 
-	// Update last idmap.
-	poolVolumePut.Config["volatile.idmap.last"] = jsonIdmap
-
-	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.UpdateStoragePoolVolume(ctx, projectName, volumeName, volumeType, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
+	// Only update the idmap keys, the rest of the config may have changed during the shift.
+	err = d.storagePoolVolumeConfigSet(projectName, volumeName, volumeType, map[string]string{
+		"volatile.idmap.next": nextJSONMap,
+		"volatile.idmap.last": jsonIdmap,
 	})
 	if err != nil {
 		return err
@@ -3815,12 +3827,7 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 			}
 		}
 
-		poolVolumePut := dbVolume.Writable()
-		poolVolumePut.Config["dependent"] = d.config["dependent"]
-
-		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
-		})
+		err = d.storagePoolVolumeConfigSet(storageProjectName, volName, db.StoragePoolVolumeTypeCustom, map[string]string{"dependent": d.config["dependent"]})
 		if err != nil {
 			return nil, err
 		}
