@@ -1762,6 +1762,12 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		}
 	}
 
+	// Strip unsafe symlinks, including any hidden in a copied-from snapshot, before the instance path exists.
+	err = b.stripInstanceMetadata(inst, op)
+	if err != nil {
+		return err
+	}
+
 	// Setup the symlinks.
 	err = b.ensureInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name(), vol.MountPath())
 	if err != nil {
@@ -1773,12 +1779,6 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		if err != nil {
 			return err
 		}
-	}
-
-	// Strip unsafe symlinks, including any hidden in a copied-from snapshot.
-	err = b.stripInstanceMetadata(inst, op)
-	if err != nil {
-		return err
 	}
 
 	reverter.Success()
@@ -2967,13 +2967,6 @@ func (b *backend) CreateInstanceFromImage(inst instance.Instance, fingerprint st
 
 	reverter.Add(func() { _ = b.driver.DeleteVolume(vol, op) })
 
-	err = b.ensureInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name(), vol.MountPath())
-	if err != nil {
-		return err
-	}
-
-	reverter.Add(func() { _ = b.removeInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name()) })
-
 	// Keep the volume mounted for the rest of the setup so remote pools only attach it once.
 	_, err = b.MountInstance(inst, op)
 	if err != nil {
@@ -2982,11 +2975,18 @@ func (b *backend) CreateInstanceFromImage(inst instance.Instance, fingerprint st
 
 	defer func() { _ = b.UnmountInstance(inst, op) }()
 
-	// Strip unsafe symlinks introduced by the image.
+	// Strip unsafe symlinks introduced by the image before the instance path exists.
 	err = b.stripInstanceMetadata(inst, op)
 	if err != nil {
 		return err
 	}
+
+	err = b.ensureInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name(), vol.MountPath())
+	if err != nil {
+		return err
+	}
+
+	reverter.Add(func() { _ = b.removeInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name()) })
 
 	err = inst.DeferTemplateApply(instance.TemplateTriggerCreate)
 	if err != nil {
@@ -3446,6 +3446,14 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		reverter.Add(func() { _ = b.DeleteInstance(inst, op) })
 	}
 
+	// Strip unsafe symlinks from migrated data, skipping intra-cluster moves (no new data, may not be locally mountable).
+	if !isRemoteClusterMove {
+		err = b.stripInstanceMetadata(inst, op)
+		if err != nil {
+			return err
+		}
+	}
+
 	err = b.ensureInstanceSymlink(inst.Type(), inst.Project().Name, inst.Name(), vol.MountPath())
 	if err != nil {
 		return err
@@ -3458,14 +3466,8 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		}
 	}
 
-	// Strip unsafe symlinks from migrated data, skipping intra-cluster moves (no new data, may not be locally mountable).
+	// The source's backup file isn't transferred, write our own.
 	if !isRemoteClusterMove {
-		err = b.stripInstanceMetadata(inst, op)
-		if err != nil {
-			return err
-		}
-
-		// The source's backup file isn't transferred, write our own.
 		err = b.UpdateInstanceBackupFile(inst, true, op)
 		if err != nil {
 			return err
