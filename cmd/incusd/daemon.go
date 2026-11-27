@@ -934,7 +934,7 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 			}
 		}
 
-		logCtx := logger.Ctx{"method": r.Method, "url": r.URL.RequestURI(), "ip": r.RemoteAddr, "protocol": protocol}
+		logCtx := logger.Ctx{"method": r.Method, "url": util.RedactURL(r.URL.RequestURI()), "ip": r.RemoteAddr, "protocol": protocol}
 		if protocol == "cluster" {
 			logCtx["fingerprint"] = username
 		} else {
@@ -982,7 +982,7 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 
 			r = r.WithContext(ctx)
 		} else if untrustedOk && r.Header.Get("X-Incus-authenticated") == "" {
-			logger.Debug(fmt.Sprintf("Allowing untrusted %s", r.Method), logger.Ctx{"url": r.URL.RequestURI(), "ip": r.RemoteAddr})
+			logger.Debug(fmt.Sprintf("Allowing untrusted %s", r.Method), logger.Ctx{"url": util.RedactURL(r.URL.RequestURI()), "ip": r.RemoteAddr})
 		} else {
 			if d.oidcVerifier != nil {
 				_ = d.oidcVerifier.WriteHeaders(w)
