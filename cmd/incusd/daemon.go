@@ -401,6 +401,11 @@ func allowPermissionWithFallbackAt(objectType auth.ObjectType, entitlement auth.
 				return nil
 			})
 			if err != nil {
+				// Fail closed unless the project doesn't exist, as nothing is inherited through it.
+				if !response.IsNotFoundError(err) {
+					expandProjectErr = err
+				}
+
 				return projectName
 			}
 
