@@ -230,6 +230,8 @@ When using network ACLs with a bridge network, be aware of the following limitat
 - Unlike OVN ACLs, bridge ACLs are applied only on the boundary between the bridge and the Incus host.
   This means they can only be used to apply network policies for traffic going to or from external networks.
   They cannot be used for to create {spellexception}`intra-bridge` firewalls, thus firewalls that control traffic between instances connected to the same bridge, except when ACLs are applied directly to the NIC device. In that case the `reject` ACL rules applied to the ingress traffic are converted to `drop` to address `nftables` limitation.
+- ACLs applied directly to the NIC device require a native Linux bridge.
+  A NIC using them can't be started on an Open vSwitch bridge.
 - {ref}`ACL groups and network selectors <network-acls-selectors>` are not supported.
 - Baseline network service rules are added before ACL rules (in their respective INPUT/OUTPUT chains), because we cannot differentiate between INPUT/OUTPUT and FORWARD traffic once we have jumped into the ACL chain.
   Because of this, ACL rules cannot be used to block baseline service rules.
