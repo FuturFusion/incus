@@ -219,6 +219,8 @@ type migrationSink struct {
 	clusterMoveSourceName string
 	refresh               bool
 	refreshExcludeOlder   bool
+
+	dependentVolumeCreated func(deviceName string)
 }
 
 // MigrationSinkArgs arguments to configure migration sink.
@@ -238,6 +240,9 @@ type migrationSinkArgs struct {
 	RefreshExcludeOlder   bool
 	ClusterMoveSourceName string
 	Snapshots             []*migration.Snapshot
+
+	// Called with the device name of each dependent volume the migration creates.
+	DependentVolumeCreated func(deviceName string)
 
 	// Storage specific fields
 	StoragePool string
