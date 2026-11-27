@@ -46,15 +46,15 @@ func (i *ownerTestInstance) Project() api.Project {
 	return i.project
 }
 
-// ownerTestAttach records the instance in the default project, using the custom volume as its dependent disk.
-func ownerTestAttach(t *testing.T, s *state.State, instName string, poolName string, volName string) {
+// ownerTestAttach records the instance in the default project, using the custom volumes as its dependent disks.
+func ownerTestAttach(t *testing.T, s *state.State, instName string, poolName string, volNames ...string) {
 	t.Helper()
 
-	ownerTestAttachInProject(t, s, api.ProjectDefaultName, instName, poolName, volName)
+	ownerTestAttachInProject(t, s, api.ProjectDefaultName, instName, poolName, volNames...)
 }
 
-// ownerTestAttachInProject records the instance in the project, using the custom volume as its dependent disk.
-func ownerTestAttachInProject(t *testing.T, s *state.State, projectName string, instName string, poolName string, volName string) {
+// ownerTestAttachInProject records the instance in the project, using the custom volumes as its dependent disks.
+func ownerTestAttachInProject(t *testing.T, s *state.State, projectName string, instName string, poolName string, volNames ...string) {
 	t.Helper()
 
 	err := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -63,7 +63,12 @@ func ownerTestAttachInProject(t *testing.T, s *state.State, projectName string, 
 			return err
 		}
 
-		devices, err := cluster.APIToDevices(map[string]map[string]string{"data": {"type": "disk", "pool": poolName, "source": volName, "dependent": "true"}})
+		disks := map[string]map[string]string{}
+		for i, volName := range volNames {
+			disks[fmt.Sprintf("data%d", i)] = map[string]string{"type": "disk", "pool": poolName, "source": volName, "dependent": "true"}
+		}
+
+		devices, err := cluster.APIToDevices(disks)
 		if err != nil {
 			return err
 		}
@@ -178,6 +183,7 @@ func TestIssue786MigrationGrowth(t *testing.T) {
 		f := newImportTestFixture(t)
 		issue644Setup(t, f, "datapool", map[string]string{"first": "1MiB", "second": "1MiB"})
 		issue733PoolLimit(t, f, "datapool", "3MiB")
+		ownerTestAttach(t, f.s, inst.Name(), "datapool", "first", "second")
 
 		offer := &migration.MigrationHeader{}
 		overrides := api.DevicesMap{}
@@ -219,6 +225,9 @@ func TestDependentMigrationRefreshSize(t *testing.T) {
 			dst := ownerTestVolume("dst", "otherpool")
 			src.VolumeSize = int64(len(data))
 			dst.VolumeSize = src.VolumeSize
+			ownerTestStoppedInstances(t)
+			ownerTestAttach(t, f.s, f.inst.Name(), "otherpool", "dst")
+
 			_, err := ownerTestRefresh(t, f, f.inst, src, dst, "src")
 			if limit == "1MiB" {
 				require.ErrorContains(t, err, `Reached maximum aggregate value "1MiB" for "limits.disk.pool.otherpool"`)
@@ -310,6 +319,21 @@ func TestDependentMigrationRefreshOwnership(t *testing.T) {
 		ownerTestRequireRefusal(t, cleanup, err, "theirs", "otherpool", f.inst.Name(), "p2")
 	})
 
+	t.Run("detached", func(t *testing.T) {
+		f := newMigrationCleanupFixture(t, true)
+		ownerTestStoppedInstances(t)
+
+		f.createVolume(t, "datapool", "srcvol", importTestData('L'))
+		f.createVolume(t, "otherpool", "kept", importTestData('O'))
+
+		// A volume that no instance uses may hold data that somebody kept.
+		cleanup, err := ownerTestRefresh(t, f, f.inst, ownerTestVolume("srcvol", "datapool"), ownerTestVolume("kept", "otherpool"), "srcvol")
+		require.Truef(t, api.StatusErrorCheck(err, http.StatusConflict), "Refusal %v is not a conflict", err)
+		require.ErrorContains(t, err, "isn't a dependent disk of instance")
+		require.Nil(t, cleanup)
+		f.requireVolumeData(t, "otherpool", "kept", importTestData('O'))
+	})
+
 	t.Run("target_owned", func(t *testing.T) {
 		f := newMigrationCleanupFixture(t, true)
 		ownerTestStoppedInstances(t)
@@ -362,6 +386,11 @@ func TestDependentMigrationRefreshOwnership(t *testing.T) {
 
 			requireCopy(data)
 			f.requireVolumeData(t, "datapool", "srcvol", data)
+
+			// The first refresh ends with the disk on record.
+			if data[0] == 'L' {
+				ownerTestAttachInProject(t, f.s, ownerTestProject, f.inst.Name(), "datapool", "srcvol")
+			}
 		}
 	})
 }

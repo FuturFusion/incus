@@ -2368,7 +2368,7 @@ func CheckInstanceRefreshDependents(s *state.State, inst instance.Instance, src 
 			return err
 		}
 
-		return checkDependentVolumeRefreshOwner(s, poolName, storageProjectName, &dbVol.StorageVolume, inst)
+		return checkDependentVolumeRefreshOwner(s, poolName, storageProjectName, &dbVol.StorageVolume, inst, true)
 	})
 }
 
@@ -3101,7 +3101,7 @@ func CheckInstanceRefreshReceive(s *state.State, inst instance.Instance, rootSiz
 			return err
 		}
 
-		err = checkDependentVolumeRefreshOwner(s, dependent.Pool, storageProjectName, &dbVol.StorageVolume, inst)
+		err = checkDependentVolumeRefreshOwner(s, dependent.Pool, storageProjectName, &dbVol.StorageVolume, inst, !isRemoteClusterMove)
 		if err != nil {
 			return err
 		}
@@ -14456,11 +14456,21 @@ func (b *backend) migrateDependentVolumes(inst instance.Instance, conn io.ReadWr
 	return nil
 }
 
-// checkDependentVolumeRefreshOwner refuses a refresh into a dependent volume that an instance other than inst uses.
-func checkDependentVolumeRefreshOwner(s *state.State, poolName string, storageProjectName string, vol *api.StorageVolume, inst instance.Instance) error {
+// checkDependentVolumeRefreshOwner refuses a refresh into a dependent volume that an instance other than inst uses. With
+// requireOwn, the volume must also be on record as a dependent disk of inst, as the source and the request pick its name.
+func checkDependentVolumeRefreshOwner(s *state.State, poolName string, storageProjectName string, vol *api.StorageVolume, inst instance.Instance, requireOwn bool) error {
+	own := false
 	var consumers []db.InstanceArgs
-	err := VolumeUsedByInstanceDevices(s, poolName, storageProjectName, vol, true, func(consumer db.InstanceArgs, _ api.Project, _ []string) error {
+	err := VolumeUsedByInstanceDevices(s, poolName, storageProjectName, vol, true, func(consumer db.InstanceArgs, _ api.Project, usedByDevices []string) error {
 		consumers = append(consumers, consumer)
+
+		if consumer.Project == inst.Project().Name && consumer.Name == inst.Name() {
+			devices := db.ExpandInstanceDevices(consumer.Devices.Clone(), consumer.Profiles)
+			own = slices.ContainsFunc(usedByDevices, func(devName string) bool {
+				return util.IsTrue(devices[devName]["dependent"])
+			})
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -14471,6 +14481,10 @@ func checkDependentVolumeRefreshOwner(s *state.State, poolName string, storagePr
 		if consumer.Project != inst.Project().Name || consumer.Name != inst.Name() {
 			return api.StatusErrorf(http.StatusConflict, "Cannot refresh dependent volume %q in project %q on pool %q for instance %q because it is used by instance %q in project %q", vol.Name, storageProjectName, poolName, inst.Name(), consumer.Name, consumer.Project)
 		}
+	}
+
+	if requireOwn && !own {
+		return api.StatusErrorf(http.StatusConflict, "Cannot refresh into existing volume %q in project %q on pool %q because it isn't a dependent disk of instance %q", vol.Name, storageProjectName, poolName, inst.Name())
 	}
 
 	return nil
@@ -14580,7 +14594,7 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 
 		// A refresh must never write into a dependent volume that another instance uses, such as its source's.
 		if args.Refresh && volumeExists {
-			err = checkDependentVolumeRefreshOwner(b.state, dependentVol.Pool, storageProjectName, &dbVol.StorageVolume, inst)
+			err = checkDependentVolumeRefreshOwner(b.state, dependentVol.Pool, storageProjectName, &dbVol.StorageVolume, inst, args.ClusterMoveSourceName == "")
 			if err != nil {
 				return nil, err
 			}

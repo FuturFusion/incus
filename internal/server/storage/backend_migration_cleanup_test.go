@@ -223,6 +223,8 @@ func TestMigrationRefreshDependentVolumeCleanup(t *testing.T) {
 			f.createVolume(t, "datapool", "source-keep", importTestData('S'))
 			f.createVolume(t, "datapool", "source-new", importTestData('N'))
 			f.createVolume(t, "otherpool", "keep", importTestData('O'))
+			ownerTestStoppedInstances(t)
+			ownerTestAttach(t, f.s, f.inst.Name(), "otherpool", "keep")
 
 			snapshotConfig := map[string]string{"size": strconv.Itoa(drivers.MinBlockBoundary)}
 			err := f.s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
