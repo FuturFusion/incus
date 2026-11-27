@@ -289,6 +289,7 @@ type MigrateSendArgs struct {
 	AllowInconsistent    bool
 	Devices              api.DevicesMap
 	SkipDependentVolumes []string
+	InstanceOperation    *operationlock.InstanceOperation // Lock already held (and released) by the caller, if any.
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.
