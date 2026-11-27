@@ -9348,12 +9348,13 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 		return err // The VM isn't running as no monitor socket available.
 	}
 
-	baseSizeBytes, err := monitor.GetMemorySizeBytes()
+	// Total memory of the VM (boot memory and anything hotplugged since), regardless of the balloon.
+	totalSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
 		return err
 	}
 
-	baseSizeMB := baseSizeBytes / 1024 / 1024
+	totalSizeMB := totalSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
@@ -9364,7 +9365,8 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 
 	if curSizeMB == newSizeMB {
 		return nil
-	} else if baseSizeMB < newSizeMB {
+	} else if totalSizeMB < newSizeMB {
+
 		if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
 			return fmt.Errorf("Memory hotplug feature is disabled")
 		}
@@ -9380,8 +9382,8 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 			return fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
 		}
 
-		// Add the memory.
-		err = d.hotplugMemory(monitor, newSizeBytes-curSizeBytes)
+		// Only add what the VM is missing, whatever is in the balloon is handed back by deflating it below.
+		err = d.hotplugMemory(monitor, newSizeBytes-totalSizeBytes)
 		if err != nil {
 			return err
 		}
