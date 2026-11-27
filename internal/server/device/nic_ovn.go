@@ -554,7 +554,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 		// Check there isn't another NIC with any of the same addresses specified on the same network.
 		// Can only validate this when the instance is supplied (and not doing profile validation).
-		err := d.checkAddressConflict(d.inst.ExpandedDevices(), !partialValidation)
+		err := d.checkAddressConflict(!partialValidation)
 		if err != nil {
 			return err
 		}
@@ -758,10 +758,10 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 // checkAddressConflict checks for conflicting IP/MAC addresses on another NIC connected to same network.
 // Can only validate this when the instance is supplied (and not doing profile validation).
-// Takes our own instance's NICs from ourDevices, as an update validates its devices before storing them.
+// Takes our own instance's NICs from its loaded config, as an update validates its devices before storing them.
 // The other instances of a NIC without static IPs are only looked at with checkDynamic, as that loads all of them.
 // Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
-func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices, checkDynamic bool) error {
+func (d *nicOVN) checkAddressConflict(checkDynamic bool) error {
 	ourNICIPs := make(map[string]net.IP, 2)
 	ourNICIPs["ipv4.address"] = net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
 	ourNICIPs["ipv6.address"] = net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
@@ -859,7 +859,7 @@ func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices, checkDyna
 		}
 	}
 
-	return network.UsedByDevices(d.inst, ourDevices, d.network.Project(), d.network.Name(), d.network.Type(), checkNIC)
+	return network.UsedByDevices(d.inst, d.inst.ExpandedDevices(), d.network.Project(), d.network.Name(), d.network.Type(), checkNIC)
 }
 
 // portSharedWithOtherRecord checks if another record of the same logical instance, such as a temporary migration copy, uses this NIC's port.
@@ -888,6 +888,50 @@ func (d *nicOVN) portSharedWithOtherRecord() (bool, error) {
 	}
 
 	return shared, nil
+}
+
+// ipv4AddressUsedByOtherNIC checks if another NIC connected to the same network uses this NIC's static IPv4 address.
+// Unlike checkAddressConflict, this ignores MAC address and DNS name conflicts.
+func (d *nicOVN) ipv4AddressUsedByOtherNIC() (bool, error) {
+	ourNICIP := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	if ourNICIP == nil {
+		return false, nil
+	}
+
+	used := false
+	checkNIC := func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+		// Skip our own device.
+		if d.Name() == nicName && instance.IsSameLogicalInstance(d.inst, &inst) {
+			return nil
+		}
+
+		// Parse IPs to avoid being tripped up by presentation differences.
+		if !ourNICIP.Equal(net.ParseIP(nicAddressIP(nicConfig["ipv4.address"]))) {
+			return nil
+		}
+
+		used = true
+
+		return db.ErrInstanceListStop
+	}
+
+	// Our own instance's NICs come from its new config, as an update stores its devices later.
+	err := network.UsedByDevices(d.inst, d.inst.ExpandedDevices(), d.network.Project(), d.network.Name(), d.network.Type(), checkNIC)
+	if err == nil {
+		err = network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+			if inst.ID == d.inst.ID() {
+				return nil
+			}
+
+			return checkNIC(inst, nicName, nicConfig)
+		})
+	}
+
+	if err != nil && !errors.Is(err, db.ErrInstanceListStop) {
+		return false, err
+	}
+
+	return used, nil
 }
 
 // Add is run when a device is added to a non-snapshot instance whether or not the instance is running.
@@ -1680,14 +1724,13 @@ func (d *nicOVN) Remove(cleanupDependencies bool) error {
 		}
 	}
 
-	// Of our own NICs, only one with the same IPv4 address needs the DHCP reservation to stay.
-	ourIPv4 := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
-	ourDevices := d.inst.ExpandedDevices().Clone()
-	maps.DeleteFunc(ourDevices, func(_ string, dev deviceConfig.Device) bool {
-		return ourIPv4 == nil || !ourIPv4.Equal(net.ParseIP(nicAddressIP(dev["ipv4.address"])))
-	})
+	// The DHCPv4 reservation is only to be kept if another NIC uses the same static IPv4 address.
+	hasDuplicate, err := d.ipv4AddressUsedByOtherNIC()
+	if err != nil {
+		return err
+	}
 
-	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict(ourDevices, false) != nil)
+	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), hasDuplicate)
 }
 
 // State gets the state of an OVN NIC by querying the OVN Northbound logical switch port record.
