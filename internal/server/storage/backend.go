@@ -14237,6 +14237,12 @@ func (b *backend) createDependentVolumesFromBackup(srcBackup backup.Info, srcDat
 			continue
 		}
 
+		// Validate the device name to avoid path traversal when used as a path segment.
+		err = validate.IsDeviceName(devName)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Invalid dependent volume device name: %w", err)
+		}
+
 		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
 		devicesMap[backup.DependentVolumeRef{Pool: dev["pool"], Name: volName}] = devName
 	}
