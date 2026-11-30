@@ -449,6 +449,9 @@ type qemu struct {
 	// Indicates whether this is an inner-cluster or cross-cluster move.
 	migrationClusterMove bool
 
+	// Indicates that the source still has the config volume mounted.
+	migrationSharedConfig bool
+
 	// Keep a reference to the console socket when switching backends, so we can properly cleanup when switching back to a ring buffer.
 	consoleSocket     *net.UnixListener
 	consoleSocketFile *os.File
@@ -779,12 +782,40 @@ func (d *qemu) mount() (*storagePools.MountInfo, error) {
 		return mountInfo, nil
 	}
 
+	// Nothing may be written to the volume until the source hands it over.
+	if d.migrationSharedConfig {
+		return pool.MountInstanceReadOnly(d, nil)
+	}
+
 	mountInfo, err := pool.MountInstance(d, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	return mountInfo, nil
+}
+
+// migrationTakeOverConfig makes the config volume writable once the source has handed it over.
+func (d *qemu) migrationTakeOverConfig() error {
+	d.migrationSharedConfig = false
+
+	err := linux.SetMountReadOnly(d.Path(), false)
+	if err != nil {
+		return fmt.Errorf("Failed making config volume writable: %w", err)
+	}
+
+	// Write what was held back during the migration.
+	err = mirror.Resume(d.RunPath())
+	if err != nil {
+		return fmt.Errorf("Failed saving local instance state: %w", err)
+	}
+
+	err = d.UpdateBackupFile()
+	if err != nil {
+		return fmt.Errorf("Failed updating backup file: %w", err)
+	}
+
+	return nil
 }
 
 // unmount the instance's config volume if needed.
@@ -2473,6 +2504,12 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 
 	reverter.Add(func() { _ = d.unmount() })
 
+	// Hold back the writes to the config volume until the source hands it over.
+	if d.migrationSharedConfig {
+		mirror.Hold(d.RunPath())
+		defer mirror.Release(d.RunPath())
+	}
+
 	// Define a set of files to open and pass their file descriptors to QEMU command.
 	fdFiles := make([]*os.File, 0)
 
@@ -3107,11 +3144,14 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 	// Update the backup.yaml file just before starting the instance process, but after all devices have been
 	// setup, so that the backup file contains the volatile keys used for this instance start, so that they can
 	// be used for instance cleanup.
-	err = d.UpdateBackupFile()
-	if err != nil {
-		err = fmt.Errorf("Failed updating backup file: %w", err)
-		op.Done(err)
-		return err
+	// This is done after the hand-over when the source still has the config volume mounted.
+	if !d.migrationSharedConfig {
+		err = d.UpdateBackupFile()
+		if err != nil {
+			err = fmt.Errorf("Failed updating backup file: %w", err)
+			op.Done(err)
+			return err
+		}
 	}
 
 	err = p.StartWithFiles(context.Background(), fdFiles)
@@ -3305,6 +3345,14 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 		err = d.advertiseVsockAddress()
 		if err != nil {
 			d.logger.Debug("Failed to advertise vsock address to instance agent", logger.Ctx{"err": err})
+		}
+
+		// The guest already runs here, so don't fail the start over this.
+		if d.migrationSharedConfig {
+			err = d.migrationTakeOverConfig()
+			if err != nil {
+				d.logger.Warn("Failed taking over config volume", logger.Ctx{"err": err})
+			}
 		}
 
 		// Cleanup state.
@@ -5972,7 +6020,8 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 		bus.allocate(busFunctionGroupNone)
 	}
 
-	if !isWindows {
+	// A live migration target keeps the config drive as is, the running guest relies on it.
+	if !isWindows && !d.IsLiveMigration() {
 		// Write the agent mount config.
 		agentMountJSON, err := json.Marshal(agentMounts)
 		if err != nil {
@@ -7621,6 +7670,11 @@ func (d *qemu) writeNICDevConfig(mtuStr string, devName string, nicName string, 
 		}
 
 		nicConfig.MTU = uint32(mtuInt)
+	}
+
+	// A live migration target keeps the config drive as is, the running guest relies on it.
+	if d.IsLiveMigration() {
+		return nil
 	}
 
 	nicConfigBytes, err := json.Marshal(nicConfig)
@@ -11687,8 +11741,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	}
 
 	// With the guest paused, flush any pending config volume writes (TPM state, UEFI
-	// variables) so they reach the shared volume before the target writes to it during
-	// the switchover.
+	// variables) so they reach the shared volume before the target takes it over.
 	if sameSharedStorage {
 		err = linux.SyncFS(d.Path())
 		if err != nil {
@@ -12327,6 +12380,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				}
 
 				d.migrationRootDisk = !sameSharedStorage
+				d.migrationSharedConfig = sameSharedStorage
 				d.migrationClusterMove = args.ClusterMoveSourceName != ""
 			}
 
@@ -15849,6 +15903,11 @@ func (d *qemu) selinuxLabelFiles(contextIsNew bool) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Skip the instance directory if still in use by a migration source which already labeled it.
+	if d.migrationSharedConfig {
+		return nil
 	}
 
 	// Skip the instance directory if not first start and level is explicitly set.
