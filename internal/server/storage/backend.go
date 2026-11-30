@@ -4485,12 +4485,18 @@ func (b *backend) MountInstanceFiles(inst instance.Instance, op *operations.Oper
 
 // MountInstance mounts the instance's root volume.
 func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
-	return b.mountInstance(inst, op, false)
+	return b.mountInstance(inst, false, op, false)
+}
+
+// MountInstanceReadOnly is the same as MountInstance but mounts a not yet mounted filesystem read-only.
+// This is only effective on remote storage drivers using block volumes.
+func (b *backend) MountInstanceReadOnly(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
+	return b.mountInstance(inst, true, op, false)
 }
 
 // RegisterInstanceMount takes the references of the volumes a running instance has mounted again, as after a restart of the daemon.
 func (b *backend) RegisterInstanceMount(inst instance.Instance) error {
-	_, err := b.mountInstance(inst, nil, true)
+	_, err := b.mountInstance(inst, false, nil, true)
 	return err
 }
 
@@ -4963,7 +4969,7 @@ func (b *backend) prepareSnapshotDeletion(disk snapshotDisk, snapVol drivers.Vol
 }
 
 // mountInstance mounts the instance's root volume, or with registering counts the mounts of a running instance again.
-func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation, registering bool) (*MountInfo, error) {
+func (b *backend) mountInstance(inst instance.Instance, readOnly bool, op *operations.Operation, registering bool) (*MountInfo, error) {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 	l.Debug("MountInstance started")
 	defer l.Debug("MountInstance finished")
@@ -4972,6 +4978,8 @@ func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation
 	if err != nil {
 		return nil, err
 	}
+
+	vol.SetMountReadOnly(readOnly)
 
 	release, err := b.mountDisk(b.instanceDisk(inst, vol), registering, op)
 	if err != nil {
