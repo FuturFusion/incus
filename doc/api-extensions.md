@@ -3665,3 +3665,9 @@ The `parent` of an OVN network can now be a network of the default project share
 Adds the `can_view_sensitive` entitlement to instances and profiles.
 Clients that can view an instance, instance snapshot or profile but hold neither `can_view_sensitive` nor `can_edit` on it no longer get its `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*` and `user.*` configuration keys.
 See {ref}`authorization-sensitive-config`.
+
+## `instances_debug_repair_discard_bitmaps`
+
+Adds `discard-bitmaps` as an instance repair action (`POST /1.0/instances/{name}/debug/repair`).
+It discards the dirty bitmaps saved for the disks of a stopped virtual machine, for use when they keep it from starting.
+The incremental backup state is lost, so the next backup of the instance has to be a full one.

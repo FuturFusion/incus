@@ -609,6 +609,7 @@ var APIExtensions = []string{
 	"fincus_instances_memory_reserve",
 	"network_ovn_parent_shared",
 	"authorization_view_sensitive",
+	"instances_debug_repair_discard_bitmaps",
 }
 
 // APIExtensionsCount returns the number of available API extensions.
