@@ -6758,6 +6758,7 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 			devices []string
 		}
 
+		inUse := false
 		instDevices := []instDevice{}
 		err = VolumeUsedByInstanceDevices(b.state, b.name, projectName, &curVol.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 			if dbInst.Type != instancetype.VM {
@@ -6789,6 +6790,15 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				if err != nil {
 					return err
 				}
+
+				instState, _, err := c.GetInstanceState(entry.args.Name)
+				if err != nil {
+					return err
+				}
+
+				if instState.StatusCode != api.Stopped {
+					inUse = true
+				}
 			} else {
 				// Update the local instance.
 				inst, err := instance.LoadByProjectAndName(b.state, entry.args.Project, entry.args.Name)
@@ -6799,6 +6809,8 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				if !inst.IsRunning() {
 					continue
 				}
+
+				inUse = true
 
 				for _, devName := range entry.devices {
 					runConf := deviceConfig.RunConfig{}
@@ -6814,6 +6826,14 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 						return err
 					}
 				}
+			}
+		}
+
+		// A running instance grows the QCOW2 volume itself.
+		if !inUse {
+			err = b.qcow2Resize(nil, b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, newConfig), newSize, op)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -9760,7 +9780,7 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 	}
 
 	// For a running instance, the QMP command is used.
-	if inst.IsRunning() {
+	if inst != nil && inst.IsRunning() {
 		return nil
 	}
 
