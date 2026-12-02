@@ -236,6 +236,7 @@ type VM interface {
 	GetNVRAM() (*uefi.Store, error)
 	SetNVRAM(store *uefi.Store) error
 	ResetNVRAM() error
+	DiscardBitmaps() error
 	QemuArchConfig() (string, string, error)
 }
 
