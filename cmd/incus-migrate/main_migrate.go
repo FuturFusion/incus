@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -351,10 +353,11 @@ func (c *cmdMigrate) askServer() (incus.InstanceServer, string, error) {
 	}
 
 	// Attempt to connect
+	var certificate *x509.Certificate
 	server, err := incus.ConnectIncus(serverURL, &args)
 	if err != nil {
 		// Failed to connect using the system CA, so retrieve the remote certificate.
-		certificate, err := localtls.GetRemoteCertificate(serverURL, args.UserAgent)
+		certificate, err = localtls.GetRemoteCertificate(serverURL, args.UserAgent)
 		if err != nil {
 			return nil, "", fmt.Errorf("Failed to get remote certificate: %w", err)
 		}
@@ -374,7 +377,8 @@ func (c *cmdMigrate) askServer() (incus.InstanceServer, string, error) {
 			return nil, "", errors.New("Server certificate rejected by user")
 		}
 
-		args.InsecureSkipVerify = true
+		// Only talk to the server that was just approved.
+		args.TLSServerCert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}))
 		server, err = incus.ConnectIncus(serverURL, &args)
 		if err != nil {
 			return nil, "", fmt.Errorf("Failed to connect to server: %w", err)
@@ -474,7 +478,7 @@ func (c *cmdMigrate) askServer() (incus.InstanceServer, string, error) {
 		authType = api.AuthenticationMethodTLS
 	}
 
-	return c.connectTarget(serverURL, certPath, keyPath, authType, token)
+	return c.connectTarget(serverURL, certPath, keyPath, authType, token, certificate)
 }
 
 func (c *cmdMigrate) run(_ *cobra.Command, _ []string) error {
