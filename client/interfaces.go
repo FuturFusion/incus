@@ -549,7 +549,7 @@ type ImageFileRequest struct {
 	// Activity handler (called whenever data of an image delta is received, which isn't written to the files above)
 	DeltaActivityHandler func()
 
-	// Maximum unpacked size of an OCI image (0 for no limit)
+	// Maximum downloaded and unpacked size of an OCI image (0 for no limit)
 	MaxUnpackedSize int64
 }
 
