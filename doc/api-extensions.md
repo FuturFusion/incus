@@ -3635,3 +3635,9 @@ This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and 
 ## `events_target`
 
 Adds the `target` query parameter to `GET /1.0/events` to get the event stream of a specific cluster member.
+
+## `authorization_view_sensitive`
+
+Adds the `can_view_sensitive` entitlement to instances and profiles.
+Clients that can view an instance, instance snapshot or profile but hold neither `can_view_sensitive` nor `can_edit` on it no longer get its `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*` and `user.*` configuration keys.
+See {ref}`authorization-sensitive-config`.

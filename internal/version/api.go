@@ -604,6 +604,7 @@ var APIExtensions = []string{
 	"network_allocations_project",
 	"nic_bridged_vlan_ingress",
 	"events_target",
+	"authorization_view_sensitive",
 }
 
 // APIExtensionsCount returns the number of available API extensions.
