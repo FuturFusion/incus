@@ -3655,3 +3655,9 @@ Adds the server-managed `volatile.block.format_check` key to the block volumes o
 
 This adds the {config:option}`server-miscellaneous:instances.memory.reserve` server configuration key.
 When it's set, `POST /1.0/instances/<name>` refuses the live migration of a virtual machine to a cluster member that has too little memory for it.
+
+## `authorization_view_sensitive`
+
+Adds the `can_view_sensitive` entitlement to instances and profiles.
+Clients that can view an instance, instance snapshot or profile but hold neither `can_view_sensitive` nor `can_edit` on it no longer get its `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*` and `user.*` configuration keys.
+See {ref}`authorization-sensitive-config`.
