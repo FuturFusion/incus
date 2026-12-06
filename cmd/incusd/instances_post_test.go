@@ -781,7 +781,7 @@ func (s *containerTestSuite) TestMigrationRefreshPool() {
 					return &bug123LockInstance{Instance: inst, attempts: &attempts}
 				})
 				defer restore()
-				resp := createFromMigration(context.Background(), st, nil, api.ProjectDefaultName, nil, &req)
+				resp := createFromMigrationSource(context.Background(), st, nil, api.ProjectDefaultName, nil, &req, true, nil)
 				require.Equal(http.StatusInternalServerError, resp.Code())
 				require.Contains(resp.String(), "refresh-target-reached")
 				require.Equal(1, attempts)
@@ -891,7 +891,7 @@ func (s *containerTestSuite) TestMigrationRefreshPoolControls() {
 				require.Error(err)
 				require.Contains(err.Error(), "creation-reached")
 			} else {
-				resp := createFromMigration(context.Background(), st, nil, api.ProjectDefaultName, nil, &req)
+				resp := createFromMigrationSource(context.Background(), st, nil, api.ProjectDefaultName, nil, &req, true, nil)
 				require.Equal(http.StatusInternalServerError, resp.Code())
 				require.Contains(resp.String(), "creation-reached")
 				require.False(req.Source.Refresh)

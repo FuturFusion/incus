@@ -286,12 +286,13 @@ func migrationBaseImageAllowed(ctx context.Context, s *state.State, r *http.Requ
 }
 
 func createFromMigration(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
-	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, nil)
+	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, false, nil)
 }
 
-// createFromMigrationSource receives an instance, localSource is the identity of a refresh's source known to be on this server or cluster.
-func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost, localSource map[string]string) response.Response {
-	if s.ServerClustered && r != nil && r.Context().Value(request.CtxProtocol) != "cluster" && s.DB.Cluster.LocalNodeIsEvacuated() {
+// createFromMigrationSource receives an instance. An internal request is a cluster copy, checked already and only kept for its requestor.
+// localSource is the identity of a refresh's source known to be on this server or cluster.
+func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost, internal bool, localSource map[string]string) response.Response {
+	if s.ServerClustered && !internal && r.Context().Value(request.CtxProtocol) != "cluster" && s.DB.Cluster.LocalNodeIsEvacuated() {
 		return response.Forbidden(errors.New("Cluster member is evacuated"))
 	}
 
@@ -335,7 +336,10 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	var cleanup revert.Hook
 
 	// Decide if this is an internal cluster move request.
-	clusterMoveSourceName := migrationClusterMoveSource(r, req)
+	clusterMoveSourceName := ""
+	if !internal {
+		clusterMoveSourceName = migrationClusterMoveSource(r, req)
+	}
 
 	// Later transfers of the same move are refreshes.
 	if clusterMoveSourceName != "" && !req.Source.Refresh {
@@ -349,7 +353,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	clientRefresh := req.Source.Refresh && clusterMoveSourceName == ""
 
 	// A client that has this server or cluster as two remotes lets it pull from its own operation.
-	if clientRefresh && r != nil && req.Source.Mode == "pull" {
+	if clientRefresh && !internal && req.Source.Mode == "pull" {
 		local, err := isOwnOperation(ctx, s, req.Source.Operation)
 		if err != nil {
 			return response.SmartError(err)
@@ -609,9 +613,9 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	}
 
 	// The source picks the dependent volumes, so record whether the requestor may create any.
-	// Without a request this is a cluster copy, which createFromCopy has checked already.
+	// An internal request is a cluster copy, which createFromCopy has checked already.
 	allowDependentVolumes := true
-	if r != nil {
+	if !internal {
 		err = checkDependentVolumesAccess(s, r, projectName)
 		if err != nil && !auth.IsDenied(err) {
 			return response.SmartError(err)
@@ -622,7 +626,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 
 	// The base image is unpacked ahead of an rsync transfer, so record whether the requestor may view it.
 	allowBaseImage := true
-	if r != nil {
+	if !internal {
 		allowBaseImage, err = migrationBaseImageAllowed(ctx, s, r, inst)
 		if err != nil {
 			return response.SmartError(err)
@@ -646,7 +650,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	}
 
 	// Check if the pool is changing at all.
-	if r != nil && isClusterNotification(r) && inst != nil {
+	if !internal && isClusterNotification(r) && inst != nil {
 		_, currentPool, _ := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
 		if currentPool["pool"] == storagePool {
 			migrationArgs.StoragePool = ""
@@ -2685,8 +2689,8 @@ func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.R
 	req.Source.Source = ""
 	req.Source.Project = ""
 
-	// Run the migration
-	return createFromMigrationSource(ctx, s, nil, projectName, profiles, req, localRefreshSource(source, projectName, req))
+	// Run the migration (internally, keeping the request for the requestor).
+	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, true, localRefreshSource(source, projectName, req))
 }
 
 func instanceCreateFinish(s *state.State, req *api.InstancesPost, args db.InstanceArgs, op *operations.Operation) error {
