@@ -9718,6 +9718,12 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 		return errors.New("Snapshot name is not a valid snapshot name")
 	}
 
+	// The name ends up in paths and can come from a pattern.
+	err := validate.IsAPIName(newSnapshotName, false)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot name: %w", err)
+	}
+
 	fullSnapshotName := drivers.GetSnapshotVolumeName(volName, newSnapshotName)
 
 	// Check snapshot volume doesn't exist already.
@@ -10115,6 +10121,12 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 
 	// Get current volume.
 	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	// Check that the snapshot exists.
+	_, err = VolumeDBGet(b, projectName, drivers.GetSnapshotVolumeName(volName, snapshotName), drivers.VolumeTypeCustom)
 	if err != nil {
 		return err
 	}
