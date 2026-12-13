@@ -1099,7 +1099,7 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 		return doVolumeCreateOrCopy(s, r, request.ProjectParam(r), projectName, poolName, &req)
 	case "copy":
-		// Check that the caller is allowed to view the source volume.
+		// A copy hands out the data of the source volume, which takes edit access.
 		var srcProjectName, srcPoolName string
 		srcProjectName, srcPoolName, err = storageVolumeCopySourceCheck(s, r, projectName, poolName, req.Source)
 		if err != nil {
