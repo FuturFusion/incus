@@ -1531,7 +1531,7 @@ func TestBug107MigrationRepairsBitmapsBeforeTransfer(t *testing.T) {
 				return reached
 			}}
 			committed := false
-			err := d.migrateSendLive(context.Background(), pool, "source", "", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			err := d.migrateSendLive(context.Background(), pool, "source", "", 0, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 			if !errors.Is(err, reached) {
 				t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
 			}
@@ -1704,7 +1704,7 @@ func TestIssue64RBDDataChildRepair(t *testing.T) {
 				}}
 
 				committed := false
-				err = d.migrateSendLive(ctx, pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+				err = d.migrateSendLive(ctx, pool, "source", "other", 0, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 				if !errors.Is(err, reached) {
 					t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
 				}
@@ -1846,7 +1846,7 @@ func TestBug107StorageMoveRepairsBitmapsBeforeTransfer(t *testing.T) {
 			}}
 
 			committed := false
-			err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 			if !errors.Is(err, reached) {
 				t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
 			}
@@ -2004,7 +2004,7 @@ func TestBug107UnrelatedDiskCannotSupplyDataFile(t *testing.T) {
 					return errors.New("Storage transfer unexpectedly reached")
 				}}
 				committed := false
-				err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+				err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 			} else {
 				monitor, connectErr := d.qmpConnect()
 				if connectErr != nil {

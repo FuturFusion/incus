@@ -306,7 +306,7 @@ func issue559Send(t *testing.T, mode string) (issue460Run, string, int) {
 	run := issue460Run{d: d, model: model}
 
 	run.err = bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, volumes, false, &committed)
+		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, volumes, false, &committed)
 	})
 
 	model.mu.Lock()

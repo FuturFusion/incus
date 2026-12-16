@@ -410,7 +410,7 @@ func TestIssue63SharedMove(t *testing.T) {
 				return errIssue63Reached
 			}}
 			committed := false
-			err := d.migrateSendLive(context.Background(), pool, "source", "", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			err := d.migrateSendLive(context.Background(), pool, "source", "", 0, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 			if mode == "refuse" || mode == "empty-chain" {
 				issue63Locked(t, err)
 				if called || issue63Count(model, "migrate-set-parameters") != 0 {
@@ -450,7 +450,7 @@ func TestIssue63FailedMove(t *testing.T) {
 				return errIssue63Reached
 			}}
 			committed := false
-			err := d.migrateSendLive(context.Background(), pool, "source", "other", 64*1024*1024, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			err := d.migrateSendLive(context.Background(), pool, "source", "other", 64*1024*1024, nil, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
 			if !errors.Is(err, errIssue63Reached) {
 				t.Errorf("Expected storage boundary, got %v", err)
 			}

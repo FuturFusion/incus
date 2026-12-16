@@ -166,7 +166,7 @@ func issue36Send(t *testing.T, op *operations.Operation, events []map[string]any
 
 	committed := false
 	err = bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 	})
 
 	return d, err

@@ -179,7 +179,7 @@ func TestIssue37Send(t *testing.T) {
 			defer cancel()
 			committed := false
 			err := bug109Run(t, d, model, func() error {
-				return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+				return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 			})
 			if mode == "handover" {
 				require.NoError(t, err)

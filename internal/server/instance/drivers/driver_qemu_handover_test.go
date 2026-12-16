@@ -248,7 +248,7 @@ func TestBug109CrossServerHandOver(t *testing.T) {
 			pool := &bug107Pool{check: func() error { return nil }}
 			committed := false
 			err = bug109Run(t, d, model, func() error {
-				return d.migrateSendLive(context.Background(), pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+				return d.migrateSendLive(context.Background(), pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 			})
 			if err != nil {
 				t.Fatalf("Migration send failed: %v", err)
@@ -356,7 +356,7 @@ func TestIssue508StateSaveCapabilities(t *testing.T) {
 				pool := &bug107Pool{check: func() error { return nil }}
 				committed := false
 				err = bug109Run(t, d, model, func() error {
-					return d.migrateSendLive(context.Background(), pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+					return d.migrateSendLive(context.Background(), pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 				})
 				if err != nil {
 					t.Fatalf("Live copy failed: %v", err)
@@ -490,7 +490,7 @@ func TestBug109SettleAfterContinue(t *testing.T) {
 			pool := &bug107Pool{check: func() error { return nil }}
 			committed := false
 			err := bug109Run(t, d, model, func() error {
-				return d.migrateSendLive(ctx, pool, "source", "", 0, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+				return d.migrateSendLive(ctx, pool, "source", "", 0, nil, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 			})
 
 			conts := bug109After(model, "migrate-continue", "cont")

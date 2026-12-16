@@ -161,7 +161,7 @@ func issue460Send(t *testing.T, opts issue460Options) issue460Run {
 
 	committed := false
 	err = bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, opts.clusterMove, "", rootSize, source, bug109Discard{}, nil, volumes, false, &committed)
+		return d.migrateSendLive(ctx, pool, opts.clusterMove, "", rootSize, source, nil, bug109Discard{}, nil, volumes, false, &committed)
 	})
 
 	run := issue460Run{d: d, model: model, err: err}

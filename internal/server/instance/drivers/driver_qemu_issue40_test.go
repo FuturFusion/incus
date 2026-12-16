@@ -496,7 +496,7 @@ func TestIssue40EarlyDependent(t *testing.T) {
 			pool := &bug107Pool{check: func() error { return nil }}
 			committed := false
 			err := bug109Run(t, d, model, func() error {
-				return d.migrateSendLive(ctx, pool, clusterMove, "", 64*1024*1024, filesystem, bug109Discard{}, nil, volumes, false, &committed)
+				return d.migrateSendLive(ctx, pool, clusterMove, "", 64*1024*1024, filesystem, nil, bug109Discard{}, nil, volumes, false, &committed)
 			})
 
 			commands := issue63Commands(model)

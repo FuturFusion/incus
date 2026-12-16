@@ -272,7 +272,7 @@ func issue504Send(t *testing.T, opts issue504Options) issue504Run {
 	run.model = model
 	run.err = bug109Run(t, d, model, func() error {
 		start = time.Now()
-		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 	})
 
 	model.mu.Lock()

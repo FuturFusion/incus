@@ -110,7 +110,7 @@ func issue159Send(ctx context.Context, t *testing.T, d *qemu, model *bug107Monit
 	pool := &bug107Pool{check: func() error { return nil }}
 	committed := false
 	err := bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, clusterMoveSourceName, "", 64*1024*1024, filesystemConn, bug109Discard{}, extra, &localMigration.VolumeSourceArgs{}, dirtyBitmaps, &committed)
+		return d.migrateSendLive(ctx, pool, clusterMoveSourceName, "", 64*1024*1024, filesystemConn, nil, bug109Discard{}, extra, &localMigration.VolumeSourceArgs{}, dirtyBitmaps, &committed)
 	})
 
 	return committed, err

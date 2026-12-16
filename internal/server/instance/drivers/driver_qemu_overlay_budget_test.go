@@ -307,7 +307,7 @@ func issue460MigrationRun(t *testing.T, d *qemu, model *bug107Monitor, conn io.R
 	committed := false
 	run := issue460Run{d: d, model: model}
 	run.err = bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, conn, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, conn, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 	})
 
 	for _, command := range issue63Commands(model) {
