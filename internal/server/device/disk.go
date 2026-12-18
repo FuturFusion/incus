@@ -3769,6 +3769,7 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 				return nil, err
 			}
 
+			// Backfill before enabling dependent so restore can skip these snapshots.
 			for _, snap := range snapshots {
 				_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
 				err = d.pool.CreateCustomVolumeSnapshot(storageProjectName, volName, snapName, snap.ExpiryDate.Time, false, nil)

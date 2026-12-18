@@ -4490,6 +4490,18 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 			return err
 		}
 
+		// Backfilled snapshots capture attach-time data before dependent is enabled.
+		snapshotVolName := drivers.GetSnapshotVolumeName(volName, snapshotName)
+		snapshotVol, err := VolumeDBGet(diskPool, storageProjectName, snapshotVolName, drivers.VolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		if !util.IsTrue(snapshotVol.Config["dependent"]) {
+			l.Info("Keeping current data for volume whose snapshot is not flagged dependent", logger.Ctx{"pool": dev.Config["pool"], "volume": volName, "snapshot": snapshotName})
+			return nil
+		}
+
 		err = diskPool.RestoreCustomVolume(storageProjectName, volName, snapshotName, op)
 		if err != nil {
 			return err
