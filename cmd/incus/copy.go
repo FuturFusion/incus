@@ -443,6 +443,50 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			srcDev["pool"] = dstDev["pool"]
 		}
 
+		// Keep the target's protected initial keys so the refresh update avoids creation-only changes.
+		isContainer := inst.Type == string(api.InstanceTypeContainer)
+		for devName, srcDev := range writable.Devices {
+			// A device that changed type, root role or storage kind is a different device, so it keeps the source's keys.
+			dstDev, ok := inst.ExpandedDevices[devName]
+			if !ok || srcDev["type"] != dstDev["type"] || instance.IsRootDiskDevice(srcDev) != instance.IsRootDiskDevice(dstDev) || (srcDev["pool"] == "") != (dstDev["pool"] == "") {
+				continue
+			}
+
+			if srcDev["pool"] != "" && srcDev["path"] != "/" && strings.Contains(srcDev["source"], "/") {
+				continue
+			}
+
+			if isContainer && (strings.HasPrefix(srcDev["source"], "tmpfs:") || strings.HasPrefix(srcDev["source"], "tmpfs-overlay:")) {
+				continue
+			}
+
+			keepInitial := func(key string) bool {
+				if !strings.HasPrefix(key, "initial.") {
+					return false
+				}
+
+				// Container disks only support initial.copy with a pool, where changes are allowed.
+				return !isContainer || key != "initial.copy" || (srcDev["type"] != "disk" && srcDev["pool"] == "")
+			}
+
+			for key := range srcDev {
+				if !keepInitial(key) {
+					continue
+				}
+
+				_, ok := dstDev[key]
+				if !ok {
+					delete(srcDev, key)
+				}
+			}
+
+			for key, value := range dstDev {
+				if keepInitial(key) {
+					srcDev[key] = value
+				}
+			}
+		}
+
 		op, err := dstServer.UpdateInstance(dstInstanceName, writable, etag)
 		if err != nil {
 			return err
