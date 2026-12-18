@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -191,6 +192,7 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 	var op incus.RemoteOperation
 	var writable api.InstancePut
 	var start bool
+	var liveMove bool
 
 	if srcIsSnapshot {
 		if instanceOnly {
@@ -296,6 +298,16 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			start = true
 		}
 
+		// A live move of a running virtual machine must stop its source once the running state was handed over.
+		if entry.StatusCode == api.Running && move && stateful && entry.Type == string(api.InstanceTypeVM) {
+			if srcServer.HasExtension("fincus_instance_migration_move") {
+				args.Move = true
+				liveMove = true
+			} else {
+				fmt.Fprint(os.Stderr, i18n.G("The source server does not support stopping the source after the hand-over. Both instances may run until the source is stopped; an interrupted or failed move can leave both running.")+"\n")
+			}
+		}
+
 		// Overwrite profiles.
 		if c.flagProfile != nil {
 			entry.Profiles = c.flagProfile
@@ -370,17 +382,26 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 		Quiet:  c.global.flagQuiet,
 	}
 
+	// Once the transfer started, a live move may have handed the running state over.
+	transferFailed := func(err error) error {
+		progress.Done("")
+
+		if liveMove {
+			fmt.Fprint(os.Stderr, i18n.G("The source may have handed its running state over to the target. Check both servers before recovery. Before starting or resuming a stopped or paused source, make sure the target is not running the instance.")+"\n")
+		}
+
+		return err
+	}
+
 	_, err = op.AddHandler(progress.UpdateOp)
 	if err != nil {
-		progress.Done("")
-		return err
+		return transferFailed(err)
 	}
 
 	// Wait for the copy to complete
 	err = cli.CancelableWait(op, &progress)
 	if err != nil {
-		progress.Done("")
-		return err
+		return transferFailed(err)
 	}
 
 	progress.Done("")

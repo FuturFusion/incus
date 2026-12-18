@@ -133,6 +133,12 @@ type InstancePost struct {
 	//
 	// API extension: instance_move_config
 	Profiles []string `json:"profiles" yaml:"profiles"`
+
+	// Whether to stop a live virtual-machine source after confirmed hand-over instead of resuming it (ephemeral sources stay paused; migration only)
+	// Example: false
+	//
+	// API extension: fincus_instance_migration_move
+	Move bool `json:"move" yaml:"move"`
 }
 
 // InstancePostTarget represents the migration target host and operation.

@@ -871,6 +871,15 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 		sourceReq.Devices = req.Devices
 	}
 
+	// Only a live transfer hands the running state over, the source must then be able to stay off.
+	if args != nil && args.Move && req.Source.Live {
+		if !source.HasExtension("fincus_instance_migration_move") {
+			return nil, errors.New("The source server is missing the required \"fincus_instance_migration_move\" API extension")
+		}
+
+		sourceReq.Move = true
+	}
+
 	// Push mode migration
 	if args != nil && args.Mode == "push" {
 		// Get target server connection information
@@ -1126,6 +1135,10 @@ func (r *ProtocolIncus) MigrateInstance(name string, instance api.InstancePost) 
 
 	if instance.AllowInconsistent && !r.HasExtension("cluster_migration_inconsistent_copy") {
 		return nil, errors.New("The server is missing the required \"cluster_migration_inconsistent_copy\" API extension")
+	}
+
+	if instance.Move && instance.Live && !r.HasExtension("fincus_instance_migration_move") {
+		return nil, errors.New("The server is missing the required \"fincus_instance_migration_move\" API extension")
 	}
 
 	// Quick check.

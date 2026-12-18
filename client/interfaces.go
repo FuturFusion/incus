@@ -665,6 +665,10 @@ type InstanceCopyArgs struct {
 
 	// API extension: instance_allow_inconsistent_copy
 	AllowInconsistent bool
+
+	// API extension: fincus_instance_migration_move
+	// If set on a live virtual-machine transfer, the source is stopped (an ephemeral one stays paused) rather than resumed after confirmed hand-over
+	Move bool
 }
 
 // The InstanceSnapshotCopyArgs struct is used to pass additional options during instance copy.

@@ -603,6 +603,7 @@ var APIExtensions = []string{
 	"image_volume_size_hint",
 	"network_allocations_project",
 	"nic_bridged_vlan_ingress",
+	"fincus_instance_migration_move",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

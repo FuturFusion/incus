@@ -3631,3 +3631,14 @@ Adds the `project` field to the network allocations API response, holding the pr
 ## `nic_bridged_vlan_ingress`
 
 This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and to `physical` networks whose parent is a bridge, used for private VLANs where the return traffic for the untagged VLAN comes in on a separate ingress VLAN.
+
+## `fincus_instance_migration_move`
+
+Adds `move` to live migration requests (`POST /1.0/instances/<name>` with `migration: true`).
+For a live virtual-machine migration with `move: true`, the source is not resumed after a confirmed hand-over of its running state: it is stopped.
+An ephemeral source is left paused instead, as stopping it would delete it before the target's result is known; a plain `DELETE` refuses a paused instance, so stop it with `force` to remove it.
+A failure whose outcome can't be established doesn't authorize an automatic resume of the source.
+This is not a durable fence against later startup or restore policies.
+`incus move` sets it and deletes the source after a successful move.
+Before starting or resuming a source after a failed move, make sure the target doesn't run the instance: a failed target operation doesn't prove that its guest stopped.
+A stopped source is recovered cold, its guest boots again from its disk.

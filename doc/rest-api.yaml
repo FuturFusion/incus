@@ -2424,6 +2424,14 @@ definitions:
                 example: false
                 type: boolean
                 x-go-name: Migration
+            move:
+                description: |-
+                    Whether to stop a live virtual-machine source after confirmed hand-over instead of resuming it (ephemeral sources stay paused; migration only)
+
+                    API extension: fincus_instance_migration_move
+                example: false
+                type: boolean
+                x-go-name: Move
             name:
                 description: New name for the instance
                 example: bar

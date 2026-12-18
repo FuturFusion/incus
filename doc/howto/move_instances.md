@@ -60,6 +60,13 @@ set in the target project, because a running instance can't be given a different
 Attached custom volumes don't follow the instance and must be moved separately, except for those
 marked `dependent`, which move with it.
 
+When `incus move` live-migrates a virtual machine to another server, the source server stops the source instance as soon as its running state has been handed over to the target, instead of letting it run on, and `incus move` then deletes it.
+An ephemeral source is left paused instead, until the forced stop of `incus move` deletes it.
+If the move fails after that point, the source stays stopped or paused: this migration's handling doesn't automatically resume the source after hand-over.
+This is not a durable fence against later startup or restore policies.
+Before you start or resume the source, make sure the instance isn't running on the target server: a failed target doesn't prove that its copy stopped.
+This needs a source server with the `fincus_instance_migration_move` API extension; with an older source server, `incus move` warns that the instance may run on both servers until the source is stopped.
+
 (live-migration-containers)=
 ### Live migration for containers
 
