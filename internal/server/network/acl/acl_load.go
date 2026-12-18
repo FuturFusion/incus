@@ -133,6 +133,7 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 
 	var profiles []cluster.Profile
 	profileDevices := map[int]map[string]cluster.Device{}
+	profileProjects := map[string]*api.Project{}
 
 	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Find networks using the ACLs. Cheapest to do.
@@ -165,7 +166,7 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 		}
 
 		// Look for profiles. Next cheapest to do.
-		// Only profiles in the default project may belong to a different project than the ACL.
+		// Only default-project ACLs can have profile users in another project.
 		var profileFilters []cluster.ProfileFilter
 		if aclProjectName != api.ProjectDefaultName {
 			profileFilters = append(profileFilters, cluster.ProfileFilter{Project: &aclProjectName})
@@ -190,6 +191,7 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 			}
 
 			networkProjects[p.Name] = project.NetworkProjectFromRecord(apiProject)
+			profileProjects[p.Name] = apiProject
 		}
 
 		// Get all the profile devices.
@@ -199,8 +201,10 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 		}
 
 		for _, profile := range allProfiles {
-			// Skip profiles whose effective network project doesn't match this Network ACL's project.
-			if networkProjects[profile.Project] != aclProjectName {
+			// Skip profiles whose effective network project doesn't match this Network ACL's project, unless the
+			// ACL is in the default project: NICs on OVN networks shared from it use its ACLs.
+			networkProject, found := networkProjects[profile.Project]
+			if !found || (aclProjectName != api.ProjectDefaultName && networkProject != aclProjectName) {
 				continue
 			}
 
@@ -220,12 +224,22 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 	}
 
 	for _, profile := range profiles {
-		// Iterate through each of the instance's devices, looking for NICs that are using any of the ACLs.
+		// Iterate through each of the profile's devices, looking for NICs that are using any of the ACLs.
 		for devName, devConfig := range deviceConfig.NewDevices(cluster.DevicesToAPI(profileDevices[profile.ID])) {
 			matchedACLNames := isInUseByDevice(devConfig, matchACLNames...)
 			if len(matchedACLNames) > 0 {
-				// Call usageFunc with a list of matched ACLs and info about the instance NIC.
+				// Call usageFunc with a list of matched ACLs and info about the profile NIC.
 				err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+					// Skip NICs that use the ACLs of another project.
+					nicACLProject, err := project.NetworkACLProjectForNIC(ctx, tx, profileProjects[profile.Project], devConfig["network"])
+					if err != nil {
+						return err
+					}
+
+					if nicACLProject != aclProjectName {
+						return nil
+					}
+
 					return usageFunc(ctx, tx, matchedACLNames, profile, devName, devConfig)
 				})
 				if err != nil {
@@ -283,8 +297,9 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 			// Get the instance's effective network project name.
 			instNetworkProject := project.NetworkProjectFromRecord(&p)
 
-			// Skip instances who's effective network project doesn't match this Network ACL's project.
-			if instNetworkProject != aclProjectName {
+			// Skip instances who's effective network project doesn't match this Network ACL's project, unless the
+			// ACL is in the default project: NICs on OVN networks shared from it use its ACLs.
+			if aclProjectName != api.ProjectDefaultName && instNetworkProject != aclProjectName {
 				return nil
 			}
 
@@ -294,8 +309,18 @@ func UsedBy(s *state.State, aclProjectName string, usageFunc func(ctx context.Co
 			for devName, devConfig := range devices {
 				matchedACLNames := isInUseByDevice(devConfig, matchACLNames...)
 				if len(matchedACLNames) > 0 {
+					// Skip NICs that use the ACLs of another project.
+					nicACLProject, err := project.NetworkACLProjectForNIC(ctx, tx, &p, devConfig["network"])
+					if err != nil {
+						return err
+					}
+
+					if nicACLProject != aclProjectName {
+						continue
+					}
+
 					// Call usageFunc with a list of matched ACLs and info about the instance NIC.
-					err := usageFunc(ctx, tx, matchedACLNames, inst, devName, devConfig)
+					err = usageFunc(ctx, tx, matchedACLNames, inst, devName, devConfig)
 					if err != nil {
 						return err
 					}

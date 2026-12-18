@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -252,6 +253,31 @@ func NetworkProjectForNameFromRecord(p *api.Project, networkName string) string 
 	}
 
 	return NetworkProjectFromRecord(p)
+}
+
+// NetworkACLProjectForNIC returns the project whose network ACLs a NIC on the given network uses, based on the
+// supplied project. An OVN NIC on a network shared from the default project uses the default project's ACLs, any
+// other NIC (such as a bridged NIC) the ACLs of the project's network project. An empty name is returned when the
+// shared network does not exist, so that callers skip such a stale reference.
+func NetworkACLProjectForNIC(ctx context.Context, tx *db.ClusterTx, p *api.Project, networkName string) (string, error) {
+	if !NetworkSharedFromDefault(p, networkName) {
+		return NetworkProjectFromRecord(p), nil
+	}
+
+	_, network, _, err := tx.GetNetworkInAnyState(ctx, api.ProjectDefaultName, networkName)
+	if err != nil {
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return "", nil
+		}
+
+		return "", fmt.Errorf("Failed loading shared network %q in project %q: %w", networkName, api.ProjectDefaultName, err)
+	}
+
+	if network.Type == "ovn" {
+		return api.ProjectDefaultName, nil
+	}
+
+	return NetworkProjectFromRecord(p), nil
 }
 
 // NetworkProjectForName returns the effective project name to use for the given network based on the requested project.
