@@ -8657,7 +8657,7 @@ func (d *qemu) detachDisk(name string) error {
 }
 
 // Update the instance config.
-func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
+func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	// Setup a new operation.
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
 	if err != nil {
@@ -8927,29 +8927,6 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 
 	isRunning := d.IsRunning()
 
-	// Use the device interface to apply update changes.
-	err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
-	if err != nil {
-		return err
-	}
-
-	// Drop the metadata image of removed volumes so a reused device name starts without bitmaps.
-	for name, oldConf := range removeDevices {
-		if oldConf["type"] != "disk" || oldConf["path"] == "/" || oldConf["pool"] == "" {
-			continue
-		}
-
-		newConf, replaced := addDevices[name]
-		if replaced && newConf["pool"] == oldConf["pool"] && newConf["source"] == oldConf["source"] {
-			continue
-		}
-
-		err = d.removeImageMetadata(name)
-		if err != nil {
-			return err
-		}
-	}
-
 	if isRunning {
 		// Only certain keys can be changed on a running VM.
 		liveUpdateKeys := []string{
@@ -9008,7 +8985,42 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 				return fmt.Errorf("Key %q cannot be updated when VM is running", key)
 			}
 		}
+	}
 
+	// Use the device interface to apply update changes.
+	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	if err != nil {
+		return err
+	}
+
+	// Device cleanup must run before the instance's in-memory config is restored.
+	devicesReverter := revert.New()
+	devicesReverter.Add(devicesRevert)
+	defer func() {
+		devicesReverter.Fail()
+		if retErr != nil && len(kept) > 0 {
+			retErr = fmt.Errorf("%w (device changes kept: %s)", retErr, strings.Join(kept, ", "))
+		}
+	}()
+
+	// Drop the metadata image of removed volumes so a reused device name starts without bitmaps.
+	for name, oldConf := range removeDevices {
+		if oldConf["type"] != "disk" || oldConf["path"] == "/" || oldConf["pool"] == "" {
+			continue
+		}
+
+		newConf, replaced := addDevices[name]
+		if replaced && newConf["pool"] == oldConf["pool"] && newConf["source"] == oldConf["source"] {
+			continue
+		}
+
+		err = d.removeImageMetadata(name)
+		if err != nil {
+			return err
+		}
+	}
+
+	if isRunning {
 		// Mark the VM as needing a full reset on next reboot.
 		err = d.VolatileSet(map[string]string{
 			"volatile.vm.needs_reset": "true",
@@ -9171,6 +9183,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
 	}
+
+	// The committed device config remains authoritative if a later step fails.
+	devicesReverter.Success()
+	kept = nil
 
 	err = d.UpdateBackupFile()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

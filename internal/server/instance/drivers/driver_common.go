@@ -94,6 +94,16 @@ type deviceManager interface {
 	deviceStop(dev device.Device, instanceRunning bool, stopHookNetnsPath string) error
 }
 
+// removeReverter reverts dependency changes of a completed removal.
+type removeReverter interface {
+	RevertRemove()
+}
+
+// updateReverter reverts dependency changes of a completed update.
+type updateReverter interface {
+	RevertUpdate()
+}
+
 // common provides structure common to all instance types.
 type common struct {
 	op    *operations.Operation
@@ -1502,13 +1512,18 @@ func diskVolumeReattached(removed deviceConfig.Device, added deviceConfig.Device
 }
 
 // devicesUpdate applies device changes to an instance.
-func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) error {
+func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (cleanup revert.Hook, kept []string, retErr error) {
 	reverter := revert.New()
-	defer reverter.Fail()
+	defer func() {
+		reverter.Fail()
+		if retErr != nil && len(kept) > 0 {
+			retErr = fmt.Errorf("%w (device changes kept: %s)", retErr, strings.Join(kept, ", "))
+		}
+	}()
 
 	dm, ok := inst.(deviceManager)
 	if !ok {
-		return errors.New("Instance is not compatible with deviceManager interface")
+		return nil, kept, errors.New("Instance is not compatible with deviceManager interface")
 	}
 
 	// The root disk device can't be detached from a running instance, so reject any change
@@ -1517,7 +1532,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		for name, devConfig := range removeDevices {
 			_, recreated := addDevices[name]
 			if recreated && internalInstance.IsRootDiskDevice(devConfig) {
-				return fmt.Errorf("Cannot apply changes to root disk device %q while the instance is running", name)
+				return nil, kept, fmt.Errorf("Cannot apply changes to root disk device %q while the instance is running", name)
 			}
 		}
 	}
@@ -1537,11 +1552,14 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		// If a device was returned from deviceLoad even if validation fails, then try to stop and remove.
 		if dev != nil {
+			keptStart := len(kept)
 			if instanceRunning {
 				err = dm.deviceStop(dev, instanceRunning, "")
 				if err != nil {
-					return fmt.Errorf("Failed to stop device %q: %w", dev.Name(), err)
+					return nil, kept, fmt.Errorf("Failed to stop device %q: %w", dev.Name(), err)
 				}
+
+				kept = append(kept, fmt.Sprintf("stopped %q", dev.Name()))
 			}
 
 			// A disk whose volume is attached again keeps its dependent state until the add applies the requested one.
@@ -1549,8 +1567,22 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 			err = d.deviceRemove(dev, instanceRunning, cleanupDependencies)
 			if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
-				return fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
+				return nil, kept, fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
 			}
+
+			if err == nil {
+				kept = append(kept[:keptStart], fmt.Sprintf("removed %q", dev.Name()))
+				r, ok := dev.(removeReverter)
+				if ok {
+					reverter.Add(r.RevertRemove)
+				}
+			}
+		}
+
+		// Capture identity after stop and removal have cleared their runtime keys.
+		volatile := make(map[string]string)
+		for _, key := range d.deviceVolatileKeys(entry.Name) {
+			volatile[key] = d.localConfig[key]
 		}
 
 		// Check whether we are about to add the same device back with updated config and
@@ -1558,7 +1590,21 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		// this device (as its an actual removal or a device type change).
 		err = d.deviceVolatileReset(entry.Name, entry.Config, addDevices[entry.Name])
 		if err != nil {
-			return fmt.Errorf("Failed to reset volatile data for device %q: %w", entry.Name, err)
+			return nil, kept, fmt.Errorf("Failed to reset volatile data for device %q: %w", entry.Name, err)
+		}
+
+		// Restore only keys cleared by this reset.
+		for key := range volatile {
+			_, exists := d.localConfig[key]
+			if exists {
+				delete(volatile, key)
+			}
+		}
+
+		if len(volatile) > 0 {
+			reverter.Add(func() {
+				logger.WarnOnError(func() error { return d.VolatileSet(volatile) }, "Failed to restore device volatile data", logger.Ctx{"device": entry.Name})
+			})
 		}
 	}
 
@@ -1575,7 +1621,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				// Clear any volatile key that could have been set during validation.
 				_ = d.deviceVolatileReset(entry.Name, entry.Config, nil)
 
-				return fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
+				return nil, kept, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1588,28 +1634,34 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		err = d.deviceAdd(dev, instanceRunning)
 		if err != nil {
 			if userRequested {
-				return fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
+				return nil, kept, fmt.Errorf("Failed to add device %q: %w", dev.Name(), err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
 			// do to fix the config and we don't want to prevent the snapshot restore so log and allow.
 			l.Error("Failed to add device, skipping as non-user requested", logger.Ctx{"err": err})
+		} else {
+			reverter.Add(func() {
+				logger.WarnOnError(func() error { return d.deviceRemove(dev, instanceRunning, true) }, "Failed to revert device add", logger.Ctx{"device": dev.Name()})
+			})
 		}
-
-		reverter.Add(func() { _ = d.deviceRemove(dev, instanceRunning, true) })
 
 		if instanceRunning {
 			err = dev.PreStartCheck()
 			if err != nil {
-				return fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
+				return nil, kept, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
 			}
 
 			_, err := dm.deviceStart(dev, instanceRunning)
 			if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
-				return fmt.Errorf("Failed to start device %q: %w", dev.Name(), err)
+				return nil, kept, fmt.Errorf("Failed to start device %q: %w", dev.Name(), err)
 			}
 
-			reverter.Add(func() { _ = dm.deviceStop(dev, instanceRunning, "") })
+			if err == nil {
+				reverter.Add(func() {
+					logger.WarnOnError(func() error { return dm.deviceStop(dev, instanceRunning, "") }, "Failed to revert device start", logger.Ctx{"device": dev.Name()})
+				})
+			}
 		}
 
 		// For the root disk, call Update as its size may change.
@@ -1617,7 +1669,12 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		if internalInstance.IsRootDiskDevice(dev.Config()) {
 			err = dev.Update(oldExpandedDevices, instanceRunning)
 			if err != nil {
-				return fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
+				return nil, kept, fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
+			}
+
+			_, oldRoot, _ := internalInstance.GetRootDiskDevice(oldExpandedDevices.CloneNative())
+			if entry.Config["size"] != oldRoot["size"] || entry.Config["size.state"] != oldRoot["size.state"] {
+				kept = append(kept, fmt.Sprintf("updated %q", dev.Name()))
 			}
 		}
 	}
@@ -1631,7 +1688,7 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			}
 
 			if userRequested {
-				return fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
+				return nil, kept, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
 			}
 
 			// If update is non-user requested (i.e from a snapshot restore), there's nothing we can
@@ -1646,16 +1703,27 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			// invalid non-user requested config that has been applied to DB. The safest thing to do
 			// is to cleanup the device and wait for the config to be corrected.
 			if dev != nil {
+				keptStart := len(kept)
 				if instanceRunning {
 					err = dm.deviceStop(dev, instanceRunning, "")
 					if err != nil {
 						l.Error("Failed to stop device after update validation failed", logger.Ctx{"err": err})
+					} else {
+						kept = append(kept, fmt.Sprintf("stopped %q", dev.Name()))
 					}
 				}
 
 				err = d.deviceRemove(dev, instanceRunning, true)
 				if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
 					l.Error("Failed to remove device after update validation failed", logger.Ctx{"err": err})
+				}
+
+				if err == nil {
+					kept = append(kept[:keptStart], fmt.Sprintf("removed %q", dev.Name()))
+					r, ok := dev.(removeReverter)
+					if ok {
+						reverter.Add(r.RevertRemove)
+					}
 				}
 			}
 
@@ -1669,13 +1737,26 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 
 		err = dev.Update(oldExpandedDevices, instanceRunning)
 		if err != nil {
-			return fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
+			return nil, kept, fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
+		}
+
+		r, ok := dev.(updateReverter)
+		if ok {
+			reverter.Add(r.RevertUpdate)
+		}
+
+		// A stopped disk only keeps a root disk resize.
+		oldConfig := oldExpandedDevices[entry.Name]
+		rootResize := internalInstance.IsRootDiskDevice(entry.Config) && (entry.Config["size"] != oldConfig["size"] || entry.Config["size.state"] != oldConfig["size.state"])
+		if instanceRunning || entry.Config["type"] != "disk" || rootResize {
+			kept = append(kept, fmt.Sprintf("updated %q", dev.Name()))
 		}
 	}
 
+	cleanup = reverter.Clone().Fail
 	reverter.Success()
 
-	return nil
+	return cleanup, kept, nil
 }
 
 // devicesRemove runs device removal function for each device.

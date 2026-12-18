@@ -171,6 +171,12 @@ type disk struct {
 	// addRevert undoes volume changes when this device's attach is reverted.
 	addRevert revert.Hook
 
+	// removeRevert undoes volume changes when this device's detach is reverted.
+	removeRevert revert.Hook
+
+	// updateRevert undoes volume changes when this device's update is reverted.
+	updateRevert revert.Hook
+
 	// io.bus can contain imprecise information about the actual bus being used.
 	bus string
 }
@@ -2090,8 +2096,18 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		}
 	}
 
+	d.updateRevert = reverter.Clone().Fail
 	reverter.Success()
 	return nil
+}
+
+// RevertUpdate consumes the dependency cleanup of the last successful update.
+func (d *disk) RevertUpdate() {
+	cleanup := d.updateRevert
+	d.updateRevert = nil
+	if cleanup != nil {
+		cleanup()
+	}
 }
 
 // applyDeferredQuota attempts to apply the deferred quota specified in the volatile "apply_quota" key if set.
@@ -3682,15 +3698,32 @@ func (d *disk) Remove(cleanupDependencies bool) error {
 	}
 
 	if d.config["pool"] != "" && d.config["source"] != "" && util.IsTrue(d.config["dependent"]) && cleanupDependencies {
+		dependent := d.config["dependent"]
 		d.config["dependent"] = ""
 		// If the volume doesn't exist, ignore this as we remove the device anyway.
-		_, err := d.updateDependentConfig()
+		cleanup, err := d.updateDependentConfig()
 		if err != nil && !response.IsNotFoundError(err) {
 			return err
+		}
+
+		if err == nil {
+			d.removeRevert = func() {
+				d.config["dependent"] = dependent
+				cleanup()
+			}
 		}
 	}
 
 	return nil
+}
+
+// RevertRemove consumes the dependency cleanup of the last successful removal.
+func (d *disk) RevertRemove() {
+	cleanup := d.removeRevert
+	d.removeRevert = nil
+	if cleanup != nil {
+		cleanup()
+	}
 }
 
 // getAttachedInstanceCount returns the number of instances

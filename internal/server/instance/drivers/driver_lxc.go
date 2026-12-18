@@ -5144,7 +5144,7 @@ func (d *lxc) CGroupSet(key string, value string) error {
 }
 
 // Update applies updated config.
-func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
+func (d *lxc) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	// Setup a new operation
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionCreate, operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
 	if err != nil {
@@ -5500,10 +5500,20 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	isRunning := d.IsRunning()
 
 	// Use the device interface to apply update changes.
-	err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
 		return err
 	}
+
+	// Device cleanup must run before the instance's in-memory config is restored.
+	devicesReverter := revert.New()
+	devicesReverter.Add(devicesRevert)
+	defer func() {
+		devicesReverter.Fail()
+		if retErr != nil && len(kept) > 0 {
+			retErr = fmt.Errorf("%w (device changes kept: %s)", retErr, strings.Join(kept, ", "))
+		}
+	}()
 
 	// Apply the live changes
 	if isRunning {
@@ -5889,6 +5899,10 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
 	}
+
+	// The committed device config remains authoritative if a later step fails.
+	devicesReverter.Success()
+	kept = nil
 
 	err = d.UpdateBackupFile()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
