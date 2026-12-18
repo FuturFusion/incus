@@ -80,11 +80,22 @@ func (o *SB) DeleteMACBindings(ctx context.Context, portName OVNRouterPort, ips 
 }
 
 // GetServiceHealth returns the current health record for a particular server and port.
-func (o *SB) GetServiceHealth(ctx context.Context, address string, protocol string, port int) (string, error) {
+func (o *SB) GetServiceHealth(ctx context.Context, lb ovnNB.LoadBalancer, address string, port int) (string, error) {
+	// Only the monitor of the backend's own logical switch port counts, as other networks may use the same address.
+	mappingKey := address
+	if net.ParseIP(address).To4() == nil {
+		mappingKey = fmt.Sprintf("[%s]", address)
+	}
+
+	logicalPort, _, ok := strings.Cut(lb.IPPortMappings[mappingKey], ":")
+	if !ok || logicalPort == "" || lb.Protocol == nil {
+		return "unknown", nil
+	}
+
 	services := []ovnSB.ServiceMonitor{}
 
 	err := o.client.WhereCache(func(srv *ovnSB.ServiceMonitor) bool {
-		return srv.Protocol != nil && *srv.Protocol == protocol && srv.IP == address && srv.Port == port && srv.Status != nil
+		return srv.Protocol != nil && *srv.Protocol == *lb.Protocol && srv.IP == address && srv.Port == port && srv.LogicalPort == logicalPort && srv.Status != nil
 	}).List(ctx, &services)
 	if err != nil {
 		return "", err
@@ -121,7 +132,7 @@ func (o *SB) CheckLoadBalancerOnline(ctx context.Context, lb ovnNB.LoadBalancer)
 				return false, err
 			}
 
-			status, err := o.GetServiceHealth(ctx, host, *lb.Protocol, portInt)
+			status, err := o.GetServiceHealth(ctx, lb, host, portInt)
 			if err != nil {
 				return false, err
 			}

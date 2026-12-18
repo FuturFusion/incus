@@ -3147,6 +3147,12 @@ func (o *NB) CreatePortGroup(ctx context.Context, projectID int64, portGroupName
 
 	_, err = ovsdb.CheckOperationResults(resp, operations)
 	if err != nil {
+		// The name index is the only constraint of the table, so the port group exists already.
+		var constraintErr *ovsdb.ConstraintViolation
+		if errors.As(err, &constraintErr) {
+			return fmt.Errorf("%w: %w", ErrExists, err)
+		}
+
 		return err
 	}
 

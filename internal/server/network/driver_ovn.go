@@ -1889,6 +1889,11 @@ func (n *ovn) getLoadBalancerName(listenAddress string) networkOVN.OVNLoadBalanc
 	return networkOVN.OVNLoadBalancer(fmt.Sprintf("%s-lb-%s", n.getNetworkPrefix(), listenAddress))
 }
 
+// getExternalInterfacePortName returns OVN logical switch port name to use for an external interface on this member.
+func (n *ovn) getExternalInterfacePortName(ifName string) networkOVN.OVNSwitchPort {
+	return networkOVN.OVNSwitchPort(fmt.Sprintf("%s-external-n%d-%s", n.getNetworkPrefix(), n.state.DB.Cluster.GetNodeID(), ifName))
+}
+
 // getLogicalRouterPeerPortName returns OVN logical router port name to use for a peer connection.
 func (n *ovn) getLogicalRouterPeerPortName(peerNetworkID int64) networkOVN.OVNRouterPort {
 	return networkOVN.OVNRouterPort(fmt.Sprintf("%s-lrp-peer-net%d", n.getRouterName(), peerNetworkID))
@@ -3753,7 +3758,7 @@ func (n *ovn) setup(update bool) error {
 				return errors.New("Only unconfigured network interfaces can be bridged")
 			}
 
-			lspName := networkOVN.OVNSwitchPort(fmt.Sprintf("%s-external-n%d-%s", n.getNetworkPrefix(), n.state.DB.Cluster.GetNodeID(), entry))
+			lspName := n.getExternalInterfacePortName(entry)
 
 			integrationBridge := n.state.GlobalConfig.NetworkOVNIntegrationBridge()
 
@@ -4513,7 +4518,9 @@ func (n *ovn) ensureNetworkPortGroup(projectID int64) error {
 		// Create internal port group and associate it with the logical switch, so that it will be
 		// removed when the logical switch is removed.
 		err = n.ovnnb.CreatePortGroup(context.TODO(), projectID, intPortGroupName, []networkOVN.OVNPortGroup{}, n.getIntSwitchName())
-		if err != nil {
+
+		// Another member may have created it already without our cache having seen it yet.
+		if err != nil && !errors.Is(err, networkOVN.ErrExists) {
 			return fmt.Errorf("Failed creating port group %q for network %q setup: %w", intPortGroupName, n.Name(), err)
 		}
 	}
@@ -4620,6 +4627,79 @@ func (n *ovn) deleteExternalInterfaces() error {
 			if err != nil {
 				return fmt.Errorf("Failed removing external interface %q: %w", entry, err)
 			}
+		}
+	}
+
+	return nil
+}
+
+// externalInterfaceName returns the host interface name of a bridge.external_interfaces entry.
+func externalInterfaceName(entry string) string {
+	entry = strings.TrimSpace(entry)
+	entryParts := strings.Split(entry, "/")
+	if len(entryParts) == 3 {
+		return strings.TrimSpace(entryParts[0])
+	}
+
+	return entry
+}
+
+// detachRemovedExternalInterfaces detaches the external interfaces listed in oldValue but no longer in newValue.
+func (n *ovn) detachRemovedExternalInterfaces(oldValue string, newValue string) error {
+	kept := []string{}
+	for entry := range strings.SplitSeq(newValue, ",") {
+		kept = append(kept, externalInterfaceName(entry))
+	}
+
+	// Removed entries by interface name, each once, remembering whether it used the extended syntax.
+	removedNames := []string{}
+	removedExtended := map[string]bool{}
+	for entry := range strings.SplitSeq(oldValue, ",") {
+		ifName := externalInterfaceName(entry)
+		if ifName == "" || slices.Contains(kept, ifName) || slices.Contains(removedNames, ifName) {
+			continue
+		}
+
+		removedNames = append(removedNames, ifName)
+		removedExtended[ifName] = len(strings.Split(strings.TrimSpace(entry), "/")) == 3
+	}
+
+	if len(removedNames) == 0 {
+		return nil
+	}
+
+	vswitch, err := n.state.OVS()
+	if err != nil {
+		return fmt.Errorf("Failed to connect to OVS: %w", err)
+	}
+
+	integrationBridge := n.state.GlobalConfig.NetworkOVNIntegrationBridge()
+	for _, ifName := range removedNames {
+		lspName := n.getExternalInterfacePortName(ifName)
+
+		associatedPort, err := vswitch.GetInterfaceAssociatedOVNSwitchPort(context.TODO(), ifName)
+		if err != nil && !errors.Is(err, ovs.ErrNotFound) {
+			return fmt.Errorf("Failed getting OVS association of external interface %q: %w", ifName, err)
+		}
+
+		// Leave the host side alone if another network has taken the interface over.
+		if associatedPort == "" || associatedPort == string(lspName) {
+			err = vswitch.DeleteBridgePort(context.TODO(), integrationBridge, ifName)
+			if err != nil {
+				return fmt.Errorf("Failed detaching external interface %q: %w", ifName, err)
+			}
+
+			if removedExtended[ifName] && InterfaceExists(ifName) {
+				err = InterfaceRemove(ifName)
+				if err != nil {
+					return fmt.Errorf("Failed removing external interface %q: %w", ifName, err)
+				}
+			}
+		}
+
+		err = n.ovnnb.DeleteLogicalSwitchPort(context.TODO(), n.getIntSwitchName(), lspName)
+		if err != nil {
+			return fmt.Errorf("Failed deleting logical switch port for external interface %q: %w", ifName, err)
 		}
 	}
 
@@ -5480,6 +5560,14 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 		err = n.deleteStaleRouterNATAddressARPProxy(oldNetwork.Config, newNetwork.Config)
 		if err != nil {
 			return err
+		}
+
+		// Detach the external interfaces that are no longer listed before the refresh attaches the current ones.
+		if slices.Contains(changedKeys, "bridge.external_interfaces") {
+			err = n.detachRemovedExternalInterfaces(oldNetwork.Config["bridge.external_interfaces"], n.config["bridge.external_interfaces"])
+			if err != nil {
+				return err
+			}
 		}
 
 		err = n.setup(true)
@@ -8890,17 +8978,67 @@ func (n *ovn) LoadBalancerUpdate(listenAddress string, req api.NetworkLoadBalanc
 	return nil
 }
 
+// loadBalancerPortList expands a comma separated list of ports and port ranges, keeping their order.
+func loadBalancerPortList(spec string) ([]int64, error) {
+	ports := []int64{}
+	for _, portSpec := range util.SplitNTrimSpace(spec, ",", -1, true) {
+		portFirst, portRange, err := ParsePortRange(portSpec)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range portRange {
+			ports = append(ports, portFirst+i)
+		}
+	}
+
+	return ports, nil
+}
+
 // LoadBalancerState returns the current state of the load balancer.
 func (n *ovn) LoadBalancerState(lb api.NetworkLoadBalancer) (*api.NetworkLoadBalancerState, error) {
 	lbState := &api.NetworkLoadBalancerState{}
 
+	// healthKey identifies a monitored protocol and port of a backend.
+	type healthKey struct {
+		protocol string
+		port     int64
+	}
+
 	if util.IsTrue(lb.Config["healthcheck"]) {
 		lbState.BackendHealth = map[string]api.NetworkLoadBalancerStateBackendHealth{}
+
+		// The OVN load balancer of each protocol maps its backends to the logical switch ports OVN monitors.
+		ovnLoadBalancers := map[string]*ovnNB.LoadBalancer{}
+		getOVNLoadBalancer := func(protocol string) (*ovnNB.LoadBalancer, error) {
+			ovnLB, found := ovnLoadBalancers[protocol]
+			if found {
+				return ovnLB, nil
+			}
+
+			lbName := networkOVN.OVNLoadBalancer(fmt.Sprintf("%s-%s", n.getLoadBalancerName(lb.ListenAddress), protocol))
+			ovnLB, err := n.ovnnb.GetLoadBalancer(context.TODO(), lbName)
+			if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
+				return nil, fmt.Errorf("Failed getting OVN load balancer %q: %w", lbName, err)
+			}
+
+			ovnLoadBalancers[protocol] = ovnLB
+
+			return ovnLB, nil
+		}
 
 		for _, backend := range lb.Backends {
 			backendHealth := api.NetworkLoadBalancerStateBackendHealth{}
 			backendHealth.Address = backend.TargetAddress
 			backendHealth.Ports = []api.NetworkLoadBalancerStateBackendHealthPort{}
+
+			// OVN monitors the backend at the target port(s) the listen ports forward to.
+			targetPorts, err := loadBalancerPortList(backend.TargetPort)
+			if err != nil {
+				return nil, fmt.Errorf("Invalid target port in backend %q: %w", backend.Name, err)
+			}
+
+			seen := map[healthKey]bool{}
 
 			for _, lbPort := range lb.Ports {
 				if !slices.Contains(lbPort.TargetBackend, backend.Name) {
@@ -8908,33 +9046,59 @@ func (n *ovn) LoadBalancerState(lb api.NetworkLoadBalancer) (*api.NetworkLoadBal
 				}
 
 				// Check valid listen port(s) supplied.
-				listenPortRanges := util.SplitNTrimSpace(lbPort.ListenPort, ",", -1, true)
-				if len(listenPortRanges) <= 0 {
+				listenPorts, err := loadBalancerPortList(lbPort.ListenPort)
+				if err != nil {
+					return nil, fmt.Errorf("Invalid listen port in port specification %q: %w", lbPort.ListenPort, err)
+				}
+
+				if len(listenPorts) == 0 {
 					return nil, fmt.Errorf("Missing listen port in port specification %q", lbPort.ListenPort)
 				}
 
-				for _, pr := range listenPortRanges {
-					portFirst, portRange, err := ParsePortRange(pr)
-					if err != nil {
-						return nil, fmt.Errorf("Invalid listen port in port specification %q: %w", lbPort.ListenPort, err)
+				if len(targetPorts) > 1 && len(targetPorts) != len(listenPorts) {
+					return nil, fmt.Errorf("Mismatch of listen port(s) and target port(s) count for backend %q", backend.Name)
+				}
+
+				for i, listenPort := range listenPorts {
+					// Use the same target port as the load balancer forwards the listen port to.
+					var port int64
+					switch len(targetPorts) {
+					case 0:
+						port = listenPort
+					case 1:
+						port = targetPorts[0]
+					default:
+						port = targetPorts[i]
 					}
 
-					for i := range portRange {
-						port := portFirst + i
+					// Report each monitored port once.
+					key := healthKey{protocol: lbPort.Protocol, port: port}
+					if seen[key] {
+						continue
+					}
 
-						status, err := n.ovnsb.GetServiceHealth(context.TODO(), backend.TargetAddress, lbPort.Protocol, int(port))
+					seen[key] = true
+
+					ovnLB, err := getOVNLoadBalancer(lbPort.Protocol)
+					if err != nil {
+						return nil, err
+					}
+
+					status := "unknown"
+					if ovnLB != nil {
+						status, err = n.ovnsb.GetServiceHealth(context.TODO(), *ovnLB, backend.TargetAddress, int(port))
 						if err != nil {
 							return nil, fmt.Errorf("Failed retrieving OVN load-balancer health: %w", err)
 						}
-
-						portHealth := api.NetworkLoadBalancerStateBackendHealthPort{
-							Protocol: lbPort.Protocol,
-							Port:     int(port),
-							Status:   status,
-						}
-
-						backendHealth.Ports = append(backendHealth.Ports, portHealth)
 					}
+
+					portHealth := api.NetworkLoadBalancerStateBackendHealthPort{
+						Protocol: lbPort.Protocol,
+						Port:     int(port),
+						Status:   status,
+					}
+
+					backendHealth.Ports = append(backendHealth.Ports, portHealth)
 				}
 			}
 
@@ -10248,25 +10412,30 @@ func (n *ovn) loadBalancerHealthEvent(lb ovnNB.LoadBalancer, listenAddress strin
 	// Include the status of the service monitors for the load balancer's backends.
 	if lb.Protocol != nil {
 		serviceMonitors := []map[string]any{}
+		seen := map[string]bool{}
 
-		for listenAddr, targets := range lb.Vips {
-			_, portStr, err := net.SplitHostPort(listenAddr)
-			if err != nil {
-				continue
-			}
-
-			port, err := strconv.Atoi(portStr)
-			if err != nil {
-				continue
-			}
-
+		// OVN monitors each backend at its target address and port.
+		for _, targets := range lb.Vips {
 			for target := range strings.SplitSeq(targets, ",") {
-				host, _, err := net.SplitHostPort(target)
+				host, portStr, err := net.SplitHostPort(target)
 				if err != nil {
 					continue
 				}
 
-				monitorStatus, err := n.ovnsb.GetServiceHealth(context.TODO(), host, *lb.Protocol, port)
+				port, err := strconv.Atoi(portStr)
+				if err != nil {
+					continue
+				}
+
+				// Report each backend address and port once.
+				key := net.JoinHostPort(host, portStr)
+				if seen[key] {
+					continue
+				}
+
+				seen[key] = true
+
+				monitorStatus, err := n.ovnsb.GetServiceHealth(context.TODO(), lb, host, port)
 				if err != nil {
 					continue
 				}
