@@ -128,36 +128,21 @@ func Exists(s *state.State, projectName string, name ...string) error {
 
 // AddressSetUsedBy calls usageFunc for each ACL that references the specified address set name.
 func AddressSetUsedBy(s *state.State, projectName string, usageFunc func(aclName string) error, addressSetName string) error {
-	var aclNames []string
+	var acls []dbCluster.NetworkACL
 	var err error
 
+	// Read the rules with the list, so an ACL deleted or renamed meanwhile can't fail the scan.
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		acls, err := dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &projectName})
-		if err != nil {
-			return err
-		}
-
-		aclNames = make([]string, len(acls))
-		for i, acl := range acls {
-			aclNames[i] = acl.Name
-		}
-
-		return nil
+		acls, err = dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &projectName})
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	// Load each ACL and check rules.
-	for _, aclName := range aclNames {
-		var aclInfo *api.NetworkACL
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			_, aclInfo, err = dbCluster.GetNetworkACLAPI(ctx, tx.Tx(), projectName, aclName)
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("Failed loading ACL %q: %w", aclName, err)
-		}
+	// Check the rules of each listed ACL.
+	for _, aclInfo := range acls {
+		aclName := aclInfo.Name
 
 		// Check all rules for reference to $addressSetName.
 		refFound := false
@@ -296,7 +281,7 @@ func GetAddressSetsForACLs(s *state.State, projectName string, ACLNames []string
 			return nil
 		}, setName)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to fetch address set %s use", setName)
+			return nil, fmt.Errorf("Failed to fetch address set %q use: %w", setName, err)
 		}
 	}
 
