@@ -333,50 +333,9 @@ func getInstanceCountLimit(info *projectInfo, instanceType instancetype.Type) (i
 	return instanceCount, -1, nil
 }
 
-// isVolatileConfigRestricted returns whether the project restricts setting volatile.* keys.
-func isVolatileConfigRestricted(project api.Project, instanceType instancetype.Type) bool {
-	if util.IsFalseOrEmpty(project.Config["restricted"]) {
-		return false
-	}
-
-	var restrictedLowLevel string
-	switch instanceType {
-	case instancetype.Container:
-		restrictedLowLevel = "restricted.containers.lowlevel"
-	case instancetype.VM:
-		restrictedLowLevel = "restricted.virtual-machines.lowlevel"
-	}
-
-	return project.Config[restrictedLowLevel] != "allow"
-}
-
-// isSafeVolatileKey returns whether a volatile.* key may be set in restricted projects.
-func isSafeVolatileKey(key string) bool {
-	if slices.Contains([]string{"volatile.apply_template", "volatile.base_image", "volatile.last_state.power", "volatile.selinux.context"}, key) {
-		return true
-	}
-
-	// The guest already sets its own RTC correction through RTC_CHANGE.
-	if instance.IsVMRTCKey(key) {
-		return true
-	}
-
-	if strings.HasPrefix(key, instance.ConfigVolatilePrefix) {
-		if strings.HasSuffix(key, ".apply_quota") {
-			return true
-		}
-
-		if strings.HasSuffix(key, ".hwaddr") {
-			return true
-		}
-	}
-
-	return false
-}
-
 // Check restrictions on setting volatile.* keys.
 func checkRestrictionsOnVolatileConfig(project api.Project, instanceType instancetype.Type, instanceName string, config, currentConfig map[string]string, strip bool, keepVMState bool) error {
-	if !isVolatileConfigRestricted(project, instanceType) {
+	if !instance.IsVolatileConfigRestricted(project, instanceType.ToAPI()) {
 		return nil
 	}
 
@@ -386,7 +345,7 @@ func checkRestrictionsOnVolatileConfig(project api.Project, instanceType instanc
 		}
 
 		// Allow given safe volatile keys to be set
-		if isSafeVolatileKey(key) {
+		if instance.IsSafeVolatileKey(key) {
 			continue
 		}
 
@@ -438,12 +397,12 @@ func StripRestrictedVolatileConfig(tx *db.ClusterTx, projectName string, instanc
 
 // Replace unsafe volatile.* keys that can't be restored from a snapshot with the instance's current values.
 func restoreRestrictedVolatileConfig(project api.Project, instanceType instancetype.Type, config, currentConfig map[string]string) {
-	if !isVolatileConfigRestricted(project, instanceType) {
+	if !instance.IsVolatileConfigRestricted(project, instanceType.ToAPI()) {
 		return
 	}
 
 	for key := range config {
-		if !strings.HasPrefix(key, instance.ConfigVolatilePrefix) || isSafeVolatileKey(key) {
+		if !strings.HasPrefix(key, instance.ConfigVolatilePrefix) || instance.IsSafeVolatileKey(key) {
 			continue
 		}
 

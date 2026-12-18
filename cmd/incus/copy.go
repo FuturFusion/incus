@@ -412,6 +412,9 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			return fmt.Errorf(i18n.G("Failed to refresh target instance '%s': %v"), dstInstanceName, err)
 		}
 
+		// A restricted project doesn't let users set the target's protected volatile keys, so the target keeps its own.
+		writable.Config = refreshRestrictedVolatileConfig(dstServer, inst, writable.Config)
+
 		// Ensure we don't change the target's volatile.idmap.next value.
 		if inst.Config["volatile.idmap.next"] != writable.Config["volatile.idmap.next"] {
 			writable.Config["volatile.idmap.next"] = inst.Config["volatile.idmap.next"]
@@ -523,4 +526,35 @@ func (c *cmdCopy) run(cmd *cobra.Command, args []string) error {
 	instanceOnly := c.flagInstanceOnly
 
 	return c.copyOrMove(cmd, parsed[0], parsed[1], keepVolatile, ephem, stateful, instanceOnly, mode, c.flagStorage, false)
+}
+
+// refreshRestrictedVolatileConfig keeps the target's protected volatile keys when its project doesn't let users set them.
+func refreshRestrictedVolatileConfig(server incus.InstanceServer, target *api.Instance, config map[string]string) map[string]string {
+	if target.Project == "" {
+		return config
+	}
+
+	project, _, err := server.GetProject(target.Project)
+	if err != nil || !instance.IsVolatileConfigRestricted(*project, api.InstanceType(target.Type)) {
+		return config
+	}
+
+	isProtected := func(key string) bool {
+		return strings.HasPrefix(key, instance.ConfigVolatilePrefix) && !instance.IsSafeVolatileKey(key)
+	}
+
+	newConfig := make(map[string]string, len(config))
+	for key, value := range config {
+		if !isProtected(key) {
+			newConfig[key] = value
+		}
+	}
+
+	for key, value := range target.Config {
+		if isProtected(key) {
+			newConfig[key] = value
+		}
+	}
+
+	return newConfig
 }

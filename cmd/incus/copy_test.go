@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -18,6 +19,7 @@ type bug123CopyServer struct {
 	entry    api.Instance
 	gets     []string
 	copyArgs *incus.InstanceCopyArgs
+	copies   int
 	updates  []api.InstancePut
 }
 
@@ -34,6 +36,7 @@ func (s *bug123CopyServer) GetInstance(name string) (*api.Instance, string, erro
 
 // CopyInstance records the copy arguments and returns a completed transfer.
 func (s *bug123CopyServer) CopyInstance(_ incus.InstanceServer, _ api.Instance, args *incus.InstanceCopyArgs) (incus.RemoteOperation, error) {
+	s.copies++
 	s.copyArgs = args
 	return &bug123CopyRemoteOperation{}, nil
 }
@@ -130,6 +133,238 @@ func TestBug123CopyRefreshPreservesRootPool(t *testing.T) {
 			require.True(t, target.copyArgs.Refresh)
 			require.Len(t, target.updates, 1)
 			require.Equal(t, "pool-b", target.updates[0].Devices["root"]["pool"])
+		})
+	}
+}
+
+// copyRefreshVolatileServer fakes the destination of a refresh copy, adding the project lookup.
+type copyRefreshVolatileServer struct {
+	bug123CopyServer
+
+	project    *api.Project
+	projectErr error
+	projects   []string
+}
+
+// GetProject records the requested name and returns the fixture project or error.
+func (s *copyRefreshVolatileServer) GetProject(name string) (*api.Project, string, error) {
+	s.projects = append(s.projects, name)
+	if s.projectErr != nil {
+		return nil, "", s.projectErr
+	}
+
+	return s.project, "", nil
+}
+
+// copyRefreshVolatileFixture returns the source and target configs and the expected restricted and unrestricted updates.
+func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, api.ConfigMap, api.ConfigMap, api.ConfigMap) {
+	if instanceType == api.InstanceTypeContainer {
+		source := api.ConfigMap{
+			"limits.cpu":                      "2",
+			"user.note":                       "source",
+			"volatile.base_image":             "source-image",
+			"volatile.eth0.host_name":         "vethsource",
+			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+			"volatile.idmap.base":             "0",
+			"volatile.idmap.next":             "[source-next]",
+			"volatile.last_state.idmap":       "[source-last]",
+			"volatile.last_state.power":       "RUNNING",
+			"volatile.root.apply_quota":       "true",
+			"volatile.uuid":                   "source-uuid",
+			"volatile.uuid.generation":        "source-generation",
+		}
+
+		target := api.ConfigMap{
+			"limits.cpu":                "1",
+			"user.note":                 "target",
+			"user.target-only":          "target",
+			"volatile.apply_template":   "copy",
+			"volatile.base_image":       "target-image",
+			"volatile.eth0.hwaddr":      "00:16:3e:00:00:0a",
+			"volatile.idmap.base":       "0",
+			"volatile.idmap.current":    "[target-current]",
+			"volatile.idmap.next":       "[target-next]",
+			"volatile.last_state.idmap": "[target-last]",
+			"volatile.last_state.power": "STOPPED",
+			"volatile.uuid":             "target-uuid",
+			"volatile.uuid.generation":  "target-generation",
+		}
+
+		restricted := api.ConfigMap{
+			"limits.cpu":                      "2",
+			"user.note":                       "source",
+			"volatile.base_image":             "source-image",
+			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+			"volatile.idmap.base":             "0",
+			"volatile.idmap.current":          "[target-current]",
+			"volatile.idmap.next":             "[target-next]",
+			"volatile.last_state.idmap":       "[target-last]",
+			"volatile.root.apply_quota":       "true",
+			"volatile.uuid":                   "target-uuid",
+			"volatile.uuid.generation":        "target-generation",
+		}
+
+		unrestricted := api.ConfigMap{
+			"limits.cpu":                      "2",
+			"user.note":                       "source",
+			"volatile.base_image":             "source-image",
+			"volatile.eth0.host_name":         "vethsource",
+			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+			"volatile.idmap.base":             "0",
+			"volatile.idmap.next":             "[target-next]",
+			"volatile.last_state.idmap":       "[source-last]",
+			"volatile.root.apply_quota":       "true",
+			"volatile.uuid":                   "source-uuid",
+			"volatile.uuid.generation":        "source-generation",
+		}
+
+		return source, target, restricted, unrestricted
+	}
+
+	source := api.ConfigMap{
+		"limits.cpu":                      "2",
+		"user.note":                       "source",
+		"volatile.base_image":             "source-image",
+		"volatile.eth0.host_name":         "tapsource",
+		"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+		"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+		"volatile.last_state.power":       "RUNNING",
+		"volatile.root.apply_quota":       "true",
+		"volatile.uuid":                   "source-uuid",
+		"volatile.uuid.generation":        "source-generation",
+		"volatile.vm.rtc_adjustment":      "18000",
+		"volatile.vm.rtc_offset":          "-60",
+	}
+
+	target := api.ConfigMap{
+		"limits.cpu":                 "1",
+		"user.note":                  "target",
+		"user.target-only":           "target",
+		"volatile.apply_template":    "copy",
+		"volatile.base_image":        "target-image",
+		"volatile.eth0.hwaddr":       "00:16:3e:00:00:0a",
+		"volatile.last_state.power":  "STOPPED",
+		"volatile.uuid":              "target-uuid",
+		"volatile.uuid.generation":   "target-generation",
+		"volatile.vm.rtc_adjustment": "3600",
+		"volatile.vm.rtc_offset":     "0",
+		"volatile.vsock_id":          "42",
+	}
+
+	restricted := api.ConfigMap{
+		"limits.cpu":                      "2",
+		"user.note":                       "source",
+		"volatile.base_image":             "source-image",
+		"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+		"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+		"volatile.root.apply_quota":       "true",
+		"volatile.uuid":                   "target-uuid",
+		"volatile.uuid.generation":        "target-generation",
+		"volatile.vm.rtc_adjustment":      "18000",
+		"volatile.vm.rtc_offset":          "-60",
+		"volatile.vsock_id":               "42",
+	}
+
+	unrestricted := api.ConfigMap{
+		"limits.cpu":                      "2",
+		"user.note":                       "source",
+		"volatile.base_image":             "source-image",
+		"volatile.eth0.host_name":         "tapsource",
+		"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
+		"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
+		"volatile.root.apply_quota":       "true",
+		"volatile.uuid":                   "source-uuid",
+		"volatile.uuid.generation":        "source-generation",
+		"volatile.vm.rtc_adjustment":      "18000",
+		"volatile.vm.rtc_offset":          "-60",
+	}
+
+	return source, target, restricted, unrestricted
+}
+
+// TestCopyRefreshVolatileConfig checks that only a restricted target keeps its protected volatile keys on refresh.
+func TestCopyRefreshVolatileConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		instanceType  api.InstanceType
+		projectConfig map[string]string
+		projectErr    error
+		restricted    bool
+	}{
+		{name: "vm-restricted", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{"restricted": "true"}, restricted: true},
+		{name: "container-restricted-block", instanceType: api.InstanceTypeContainer, projectConfig: map[string]string{"restricted": "true", "restricted.containers.lowlevel": "block"}, restricted: true},
+		{name: "vm-other-type-allow", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{"restricted": "true", "restricted.containers.lowlevel": "allow"}, restricted: true},
+		{name: "vm-lowlevel-allow", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{"restricted": "true", "restricted.virtual-machines.lowlevel": "allow"}},
+		{name: "vm-unrestricted", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{}},
+		{name: "vm-project-error", instanceType: api.InstanceTypeVM, projectErr: errors.New("not allowed")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sourceConfig, targetConfig, restricted, unrestricted := copyRefreshVolatileFixture(tt.instanceType)
+
+			source := &bug123CopyServer{
+				entry: api.Instance{
+					InstancePut: api.InstancePut{
+						Config:   sourceConfig,
+						Devices:  bug123CopyRoot("pool-a"),
+						Profiles: []string{"default"},
+					},
+					Name:       "i1",
+					Type:       string(tt.instanceType),
+					StatusCode: api.Stopped,
+				},
+			}
+
+			target := &copyRefreshVolatileServer{
+				bug123CopyServer: bug123CopyServer{
+					entry: api.Instance{
+						InstancePut: api.InstancePut{
+							Config:   targetConfig,
+							Devices:  bug123CopyRoot("pool-a"),
+							Profiles: []string{"default"},
+						},
+						Name:       "i1",
+						Project:    "p109",
+						Type:       string(tt.instanceType),
+						StatusCode: api.Stopped,
+					},
+				},
+				project:    &api.Project{Name: "p109", ProjectPut: api.ProjectPut{Config: tt.projectConfig}},
+				projectErr: tt.projectErr,
+			}
+
+			c := cmdCopy{global: &cmdGlobal{flagQuiet: true}, flagRefresh: true}
+			src := &u.Parsed{
+				RemoteServer: source,
+				RemoteObject: &u.Parsed{
+					List: []*u.Parsed{{String: "i1"}, {Skipped: true}},
+				},
+			}
+
+			dst := &u.Parsed{RemoteServer: target, RemoteObject: &u.Parsed{String: "i1"}}
+
+			err := c.copyOrMove(&cobra.Command{Use: "copy"}, src, dst, true, 0, false, false, "pull", "", false)
+			require.NoError(t, err)
+			require.Equal(t, 1, target.copies)
+			require.NotNil(t, target.copyArgs)
+			require.True(t, target.copyArgs.Refresh)
+			require.Len(t, target.updates, 1)
+
+			if tt.restricted {
+				require.Equal(t, "target-uuid", target.updates[0].Config["volatile.uuid"])
+				require.Equal(t, restricted, target.updates[0].Config)
+				require.Equal(t, []string{"p109"}, target.projects)
+				return
+			}
+
+			require.Equal(t, unrestricted, target.updates[0].Config)
+			for _, name := range target.projects {
+				require.Equal(t, "p109", name)
+			}
 		})
 	}
 }
