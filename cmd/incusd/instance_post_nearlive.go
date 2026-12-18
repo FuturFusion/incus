@@ -364,6 +364,9 @@ func runNearLiveCopyRound(ctx context.Context, s *state.State, inst instance.Ins
 		return fmt.Errorf("Failed starting migration source operation: %w", err)
 	}
 
+	// A destination can still connect after a failed request, so end the source before this move unwinds.
+	defer cancelAndWaitMigrationSource(sourceOp)
+
 	// Extract the migration secrets.
 	sourceSecrets := make(map[string]string, len(sourceMigration.conns))
 	for connName, conn := range sourceMigration.conns {

@@ -59,6 +59,7 @@ func newMigrationConn(secret string, outgoingDialer *websocket.Dialer, outgoingU
 		outgoingDialer: outgoingDialer,
 		outgoingURL:    outgoingURL,
 		connected:      make(chan struct{}),
+		closed:         make(chan struct{}),
 	}
 }
 
@@ -70,6 +71,7 @@ type migrationConn struct {
 	outgoingURL    *url.URL
 	conn           *websocket.Conn
 	connected      chan struct{}
+	closed         chan struct{}
 	disconnected   bool
 
 	// Additional connections sharing the secret, used by the multifd state transfer.
@@ -181,6 +183,8 @@ func (c *migrationConn) WebSocket(ctx context.Context) (*websocket.Conn, error) 
 	select {
 	case <-c.connected:
 		return c.conn, nil
+	case <-c.closed:
+		return nil, errors.New("Connection already disconnected")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -292,6 +296,7 @@ func (c *migrationConn) Close() {
 	}
 
 	c.disconnected = true
+	close(c.closed)
 
 	if c.conn != nil {
 		c.conn.Close()

@@ -830,13 +830,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		return fmt.Errorf("Unexpected result from source instance render: %w", err)
 	}
 
-	// Apply the config overrides.
+	// Apply the config overrides to a copy, as the rendered config is the instance's own.
+	targetInstInfo.Config = maps.Clone(targetInstInfo.Config)
 	maps.Copy(targetInstInfo.Config, req.Config)
-
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
-		targetInstInfo.Config["volatile.apply_nvram"] = "true"
-	}
 
 	// Apply the device overrides.
 	maps.Copy(targetInstInfo.Devices, req.Devices)
@@ -846,13 +842,17 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		targetInstInfo.Profiles = req.Profiles
 	}
 
-	// Enforce project restrictions against the overridden config, as the migration
-	// request can otherwise set restricted keys (e.g. security.privileged, raw.lxc).
+	// Check the overrides against the stored config, as the migration request can otherwise set restricted keys.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
 	})
 	if err != nil {
 		return err
+	}
+
+	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
+	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+		targetInstInfo.Config["volatile.apply_nvram"] = "true"
 	}
 
 	// Handle storage pool override.
@@ -1298,6 +1298,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Failed starting migration source operation: %w", err)
 		}
 
+		// A destination can still connect after a failed request, so end the source before this move unwinds.
+		defer cancelAndWaitMigrationSource(sourceOp)
+
 		// Extract the migration secrets.
 		sourceSecrets := make(map[string]string, len(sourceMigration.conns))
 		for connName, conn := range sourceMigration.conns {
@@ -1510,6 +1513,19 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	}
 
 	return nil
+}
+
+// cancelAndWaitMigrationSource cancels a started migration source and waits for it to end, so a failed move can't complete later.
+func cancelAndWaitMigrationSource(sourceOp *operations.Operation) {
+	cancelResult, err := sourceOp.Cancel()
+	if err == nil {
+		err = <-cancelResult
+		if err != nil {
+			logger.Warn("Failed cancelling migration source", logger.Ctx{"err": err})
+		}
+	}
+
+	_ = sourceOp.Wait(context.Background())
 }
 
 // moveDependentVolume is a dependent volume that a move removes from the source.
@@ -1872,8 +1888,20 @@ func checkProjectMoveLive(ctx context.Context, s *state.State, inst instance.Ins
 	}
 
 	// The target member skips this check, as it receives the instance as a cluster notification.
-	localConfig := maps.Clone(inst.LocalConfig())
+	currentConfig := inst.LocalConfig()
+	localConfig := maps.Clone(currentConfig)
 	maps.Copy(localConfig, req.Config)
+
+	// Only the protected volatile keys that the move adds or changes are checked, the others are the instance's own state.
+	for key, value := range currentConfig {
+		if !strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) || internalInstance.IsSafeVolatileKey(key) {
+			continue
+		}
+
+		if localConfig[key] == value {
+			delete(localConfig, key)
+		}
+	}
 
 	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		return project.AllowInstanceCreation(tx, targetProject, api.InstancesPost{
