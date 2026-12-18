@@ -1270,15 +1270,19 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
-	// Possibly set a quota on the amount of disk space this project is
-	// allowed to use.
-	var budget int64
-	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		budget, err = projectutils.GetImageSpaceBudget(tx, projectName)
-		return err
-	})
-	if err != nil {
-		return response.SmartError(err)
+	// Apply the project's image budget unless this is internal member replication.
+	budget := int64(-1)
+
+	// Image replicas sent by another cluster member were accepted when the image was added.
+	memberReplica := r.Context().Value(request.CtxProtocol) == "cluster" && isClusterNotification(r) && len(r.Header.Values(request.HeaderForwardedUsername)) == 0
+	if !memberReplica {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			budget, err = projectutils.GetImageSpaceBudget(tx, projectName)
+			return err
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	_, err = util.SafeCopy(internalIO.NewQuotaWriter(post, budget), r.Body)
@@ -2309,7 +2313,7 @@ func distributeImage(ctx context.Context, s *state.State, nodes []string, oldFin
 			image := api.ImagesPost{}
 			image.Filename = createArgs.MetaName
 
-			op, err := client.CreateImage(image, createArgs)
+			op, err := client.UseProject(newImage.Project).CreateImage(image, createArgs)
 			if err != nil {
 				return err
 			}
@@ -2494,6 +2498,9 @@ func autoUpdateImage(ctx context.Context, s *state.State, op *operations.Operati
 			logger.Error("Failed to update the image", logger.Ctx{"err": err, "fingerprint": fingerprint})
 			continue
 		}
+
+		// The new image belongs to the old image's project, whatever the source reports.
+		newInfo.Project = info.Project
 
 		hash = newInfo.Fingerprint
 		if hash == fingerprint {
@@ -4695,9 +4702,16 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	var imgInfo *api.Image
+	var address string
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Check if the image exists
 		_, imgInfo, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &projectName})
+		if err != nil {
+			return err
+		}
+
+		// Check if the image is only available on another member.
+		address, err = tx.LocateImage(ctx, imgInfo.Fingerprint)
 
 		return err
 	})
@@ -4707,6 +4721,16 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 
 	// Use the full fingerprint when the request used a prefix.
 	fingerprint = imgInfo.Fingerprint
+
+	if address != "" {
+		// Forward the request to a member that holds the image.
+		client, err := cluster.Connect(address, s.Endpoints.NetworkCert(), s.ServerCert(), r, false)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		return response.ForwardedResponse(client, r)
+	}
 
 	req := api.ImageExportPost{}
 
@@ -5001,6 +5025,9 @@ func imageRefresh(d *Daemon, r *http.Request) response.Response {
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	// Use the full fingerprint when the request used a prefix.
+	fingerprint = imageInfo.Fingerprint
 
 	// Begin background operation
 	run := func(op *operations.Operation) error {
