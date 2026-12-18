@@ -4412,6 +4412,23 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 		return err
 	}
 
+	// Snapshot names can be backfilled, so match dependent volumes by pool and volume name.
+	type dependentVolumeKey struct {
+		pool   string
+		volume string
+	}
+
+	snapshotVolumes := map[dependentVolumeKey]bool{}
+	err = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		snapshotVolumes[dependentVolumeKey{pool: dev.Config["pool"], volume: volName}] = true
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
 	// Restore snapshot volume config if different.
 	changedConfig, _ := b.detectChangedConfig(dbVol.Config, srcDBVol.Config)
 	if len(changedConfig) != 0 || dbVol.Description != srcDBVol.Description {
@@ -4435,6 +4452,14 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 	}
 
 	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+
+		// Preserve current data when the volume is not dependent in the source snapshot.
+		if !snapshotVolumes[dependentVolumeKey{pool: dev.Config["pool"], volume: volName}] {
+			l.Info("Keeping current data for volume not dependent in snapshot", logger.Ctx{"pool": dev.Config["pool"], "volume": volName})
+			return nil
+		}
+
 		// Load the pool for the disk.
 		diskPool, err := LoadByName(b.state, dev.Config["pool"])
 		if err != nil {
@@ -4446,7 +4471,6 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 			return err
 		}
 
-		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
 		err = diskPool.RestoreCustomVolume(storageProjectName, volName, snapshotName, op)
 		if err != nil {
 			return err
