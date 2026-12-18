@@ -804,11 +804,32 @@ func genericVFSBackupUnpack(d Driver, sysOS *sys.OS, vol Volume, snapshots []str
 	return postHook, cleanup, nil
 }
 
+// CheckBlockFormatsMatch rejects byte copies across block formats, checking the source before its snapshots.
+func CheckBlockFormatsMatch(vol Volume, srcVols ...Volume) error {
+	for i, srcVol := range srcVols {
+		// A snapshot without block.type of its own, as received from pools of other drivers, has its volume's format.
+		if i > 0 && srcVol.IsSnapshot() && srcVol.config["block.type"] == "" {
+			continue
+		}
+
+		if IsQcow2Block(srcVol) != IsQcow2Block(vol) {
+			return fmt.Errorf("Cannot copy %q (block.type %s) onto %q (block.type %s), block volumes of a different block.type can only be copied through another storage pool", srcVol.name, blockFormatName(IsQcow2Block(srcVol)), vol.name, blockFormatName(IsQcow2Block(vol)))
+		}
+	}
+
+	return nil
+}
+
 // genericVFSCopyVolume copies a volume and its snapshots using a non-optimized method.
 // initVolume is run against the main volume (not the snapshots) and is often used for quota initialization.
 func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, error), vol Volume, srcVol Volume, srcSnapshots []Volume, refresh bool, allowInconsistent bool, op *operations.Operation) error {
 	if vol.contentType != srcVol.contentType {
 		return errors.New("Content type of source and target must be the same")
+	}
+
+	err := CheckBlockFormatsMatch(vol, append([]Volume{srcVol}, srcSnapshots...)...)
+	if err != nil {
+		return err
 	}
 
 	bwlimit := d.Config()["rsync.bwlimit"]
@@ -885,7 +906,7 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 	}
 
 	// Ensure the volume is mounted.
-	err := vol.MountTask(func(targetMountPath string, op *operations.Operation) error {
+	err = vol.MountTask(func(targetMountPath string, op *operations.Operation) error {
 		// If copying snapshots is indicated, check the source isn't itself a snapshot.
 		if len(srcSnapshots) > 0 && !srcVol.IsSnapshot() {
 			for _, srcVol := range srcSnapshots {

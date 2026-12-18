@@ -673,6 +673,11 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 		delete(commonRules, "block.mount_options")
 	}
 
+	// The server marks the block volumes whose content it still has to check once against their block.type.
+	if d.clustered && (vol.IsVMBlock() || vol.IsCustomBlock()) {
+		commonRules[BlockFormatCheckKey] = validate.Optional(validate.IsOneOf("true"))
+	}
+
 	err := d.validateVolume(vol, commonRules, removeUnknownKeys)
 	if err != nil {
 		return err
@@ -699,6 +704,11 @@ func (d *lvm) ValidateVolume(vol Volume, removeUnknownKeys bool) error {
 
 // UpdateVolume applies config changes to the volume.
 func (d *lvm) UpdateVolume(vol Volume, changedConfig map[string]string) error {
+	_, changed := changedConfig[BlockFormatCheckKey]
+	if changed {
+		return fmt.Errorf("%s is managed by the server", BlockFormatCheckKey)
+	}
+
 	newSize, sizeChanged := changedConfig["size"]
 	if sizeChanged {
 		err := d.SetVolumeQuota(vol, newSize, false, nil)
@@ -707,7 +717,7 @@ func (d *lvm) UpdateVolume(vol Volume, changedConfig map[string]string) error {
 		}
 	}
 
-	_, changed := changedConfig["lvm.stripes"]
+	_, changed = changedConfig["lvm.stripes"]
 	if changed {
 		return errors.New("lvm.stripes cannot be changed")
 	}

@@ -115,6 +115,7 @@ var patches = []patch{
 	{name: "instance_idmap_base_non_isolated", stage: patchPostDaemonStorage, run: patchInstanceIdmapBaseNonIsolated},
 	{name: "storage_lvmcluster_exclusive_instance_locks", stage: patchPostDaemonStorage, run: patchStorageLvmclusterExclusiveInstanceLocks},
 	{name: "fincus_auth_openfga_storage_bucket_backups", stage: patchPostNetworks, run: patchGenericAuthorization},
+	{name: "fincus_storage_lvmcluster_block_format_check", stage: patchPostDaemonStorage, run: patchStorageLvmclusterBlockFormatCheck},
 }
 
 type patchRun func(name string, d *Daemon) error
@@ -2398,6 +2399,22 @@ func patchStorageLvmclusterExclusiveInstanceLocks(_ string, d *Daemon) error {
 	}
 
 	return nil
+}
+
+// patchStorageLvmclusterBlockFormatCheck marks the block volumes of lvmcluster pools for a one-time check of their
+// content against their block.type, once every cluster member supports it. Until then, members still running an
+// earlier version would refuse the marked volume configs, so the last member to upgrade does the marking.
+func patchStorageLvmclusterBlockFormatCheck(name string, d *Daemon) error {
+	ready, err := storagePools.BlockFormatCheckReady(d.State())
+	if err != nil {
+		return err
+	}
+
+	if !ready {
+		return errRetryNextTime
+	}
+
+	return patchGenericStorage(name, d)
 }
 
 // Patches end here

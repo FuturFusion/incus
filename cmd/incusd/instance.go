@@ -431,6 +431,14 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 	defer instOp.Done(err)
 
+	// A same-pool refresh copies the data byte for byte, so check the block formats before changing anything.
+	if opts.refresh {
+		err = storagePools.CheckInstanceRefreshBlockFormat(s, inst, opts.sourceInstance, !opts.instanceOnly && !opts.sourceInstance.IsSnapshot())
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// At this point we have already figured out the instance's root disk device so we can simply retrieve it
 	// from the expanded devices.
 	instRootDiskDeviceKey, instRootDiskDevice, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())

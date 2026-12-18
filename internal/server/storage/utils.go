@@ -36,6 +36,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/sys"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
 	"github.com/lxc/incus/v7/shared/ioprogress"
@@ -240,6 +241,19 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 	// Prevent using this function to create storage volume bucket records.
 	if volumeType == drivers.VolumeTypeBucket {
 		return errors.New("Cannot store volume using bucket type")
+	}
+
+	// A cluster member without the block format check would refuse a volume carrying its key, so the key is only
+	// stored once every member supports it. The upgrade patch then marks the volumes stored meanwhile.
+	if util.IsTrue(volumeConfig[drivers.BlockFormatCheckKey]) {
+		ready, err := BlockFormatCheckReady(p.state)
+		if err != nil {
+			return err
+		}
+
+		if !ready {
+			delete(volumeConfig, drivers.BlockFormatCheckKey)
+		}
 	}
 
 	// If the volumeType represents an instance type then check that the volumeConfig doesn't contain any of
@@ -1930,4 +1944,188 @@ func UnmountStaleSnapshots(pool Pool) error {
 	}
 
 	return nil
+}
+
+// BlockFormatCheckReady returns whether every cluster member supports the block format check, so that marking a
+// volume for it can't make an operation fail on a member still running an earlier version.
+func BlockFormatCheckReady(s *state.State) (bool, error) {
+	required := slices.Index(version.APIExtensions, "fincus_storage_block_format_check") + 1
+	ready := true
+
+	err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		members, err := tx.GetNodes(ctx)
+		if err != nil {
+			return err
+		}
+
+		for _, member := range members {
+			if member.APIExtensions < required {
+				ready = false
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return ready, nil
+}
+
+// blockFormatCommands returns the qemu-img commands rewriting the block device at srcPath into dstPath, in qcow2 if
+// toQcow2 is set and in raw otherwise. The info command, nil when converting to qcow2, checks a qcow2 source first.
+// The content is tenant controlled, so the input format is always forced.
+func blockFormatCommands(srcPath string, dstPath string, toQcow2 bool) ([]string, []string) {
+	if toQcow2 {
+		return nil, []string{"nice", "-n19", "qemu-img", "convert", "-f", drivers.BlockVolumeTypeRaw, "-O", drivers.BlockVolumeTypeQcow2, "-n", srcPath, dstPath}
+	}
+
+	// Limit qemu-img as for image unpacking, a crafted image can make it consume a lot of resources.
+	info := []string{"prlimit", "--cpu=2", "--as=1073741824", "qemu-img", "info", "-f", drivers.BlockVolumeTypeQcow2, "--output=json", srcPath}
+	convert := []string{"nice", "-n19", "qemu-img", "convert", "-f", drivers.BlockVolumeTypeQcow2, "-O", drivers.BlockVolumeTypeRaw, "-n", srcPath, dstPath}
+
+	return info, convert
+}
+
+// checkStandaloneQcow2 returns an error unless the qemu-img info output describes a qcow2 image naming neither a
+// backing file nor an external data file.
+func checkStandaloneQcow2(imgJSON string) error {
+	imgInfo := struct {
+		Format          string `json:"format"`
+		BackingFilename string `json:"backing-filename"`
+		FormatSpecific  struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
+	}{}
+
+	err := json.Unmarshal([]byte(imgJSON), &imgInfo)
+	if err != nil {
+		return fmt.Errorf("Failed unmarshalling image info: %w (%q)", err, imgJSON)
+	}
+
+	if imgInfo.Format != drivers.BlockVolumeTypeQcow2 || imgInfo.BackingFilename != "" || imgInfo.FormatSpecific.Data.DataFile != "" {
+		return errors.New("Not a standalone qcow2 image")
+	}
+
+	return nil
+}
+
+// blockFormatConvert returns the function that rewrites a block device in the other block format with qemu-img,
+// confined by AppArmor. A qcow2 source must name no other file.
+func blockFormatConvert(sysOS *sys.OS) func(srcPath string, dstPath string, toQcow2 bool) error {
+	return func(srcPath string, dstPath string, toQcow2 bool) error {
+		info, convert := blockFormatCommands(srcPath, dstPath, toQcow2)
+
+		if info != nil {
+			imgJSON, err := apparmor.QemuImg(sysOS, info, srcPath, dstPath, nil)
+			if err != nil {
+				return fmt.Errorf("Failed reading image info of %q: %w", srcPath, err)
+			}
+
+			err = checkStandaloneQcow2(imgJSON)
+			if err != nil {
+				return fmt.Errorf("Refusing to convert %q: %w", srcPath, err)
+			}
+		}
+
+		_, err := apparmor.QemuImg(sysOS, convert, srcPath, dstPath, nil)
+		if err != nil {
+			return fmt.Errorf("Failed converting %q: %w", srcPath, err)
+		}
+
+		return nil
+	}
+}
+
+// snapshotBlockFormatConfig returns the config of the volume record volName, with its parent's block.type if it's a snapshot record without one.
+func snapshotBlockFormatConfig(pool Pool, projectName string, volName string, volType drivers.VolumeType, config map[string]string) (map[string]string, error) {
+	parentName, _, isSnapshot := api.GetParentAndSnapshotName(volName)
+	if !isSnapshot || config["block.type"] != "" {
+		return config, nil
+	}
+
+	// Snapshots received from pools of other drivers are stored without block.type, they have their parent's format.
+	parentVol, err := VolumeDBGet(pool, projectName, parentName, volType)
+	if err != nil {
+		return nil, err
+	}
+
+	if parentVol.Config["block.type"] == "" {
+		return config, nil
+	}
+
+	config = util.CloneMap(config)
+	config["block.type"] = parentVol.Config["block.type"]
+
+	return config, nil
+}
+
+// CheckInstanceRefreshBlockFormat returns an error when refreshing inst from src within one storage pool would copy
+// data of one block format into a volume that declares the other, including from the source's snapshots when they
+// are copied too. Run it before the refresh changes anything.
+func CheckInstanceRefreshBlockFormat(s *state.State, inst instance.Instance, src instance.Instance, snapshots bool) error {
+	pool, err := LoadByInstance(s, inst)
+	if err != nil {
+		return err
+	}
+
+	// A pool that isn't a storage backend (the mock pool of tests) keeps no volume records to compare.
+	_, ok := pool.(*backend)
+	if !ok {
+		return nil
+	}
+
+	srcPool, err := LoadByInstance(s, src)
+	if err != nil {
+		return err
+	}
+
+	// Refreshes between pools go through the migration, which writes each volume in its own format.
+	if pool.Name() != srcPool.Name() {
+		return nil
+	}
+
+	volType, err := InstanceTypeToVolumeType(inst.Type())
+	if err != nil {
+		return err
+	}
+
+	contentType := InstanceContentType(inst)
+
+	dbVol, err := VolumeDBGet(pool, inst.Project().Name, inst.Name(), volType)
+	if err != nil {
+		return err
+	}
+
+	// Use the source's own record, including when the source is a snapshot.
+	srcName := src.Name()
+
+	srcDBVol, err := VolumeDBGet(pool, src.Project().Name, srcName, volType)
+	if err != nil {
+		return err
+	}
+
+	srcVolConfig, err := snapshotBlockFormatConfig(pool, src.Project().Name, srcName, volType, srcDBVol.Config)
+	if err != nil {
+		return err
+	}
+
+	vol := pool.GetVolume(volType, contentType, project.Instance(inst.Project().Name, inst.Name()), dbVol.Config)
+	srcVols := []drivers.Volume{pool.GetVolume(volType, contentType, project.Instance(src.Project().Name, srcName), srcVolConfig)}
+
+	if snapshots {
+		srcSnaps, err := VolumeDBSnapshotsGet(pool, src.Project().Name, srcName, volType)
+		if err != nil {
+			return err
+		}
+
+		for _, srcSnap := range srcSnaps {
+			srcVols = append(srcVols, pool.GetVolume(volType, contentType, project.Instance(src.Project().Name, srcSnap.Name), srcSnap.Config))
+		}
+	}
+
+	return drivers.CheckBlockFormatsMatch(vol, srcVols...)
 }

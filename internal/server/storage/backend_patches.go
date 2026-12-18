@@ -14,6 +14,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 var earlyPatches = map[string]func(b *backend) error{
@@ -23,7 +24,8 @@ var earlyPatches = map[string]func(b *backend) error{
 }
 
 var latePatches = map[string]func(b *backend) error{
-	"storage_lvmcluster_qcow2_overhead": patchLvmclusterQcow2Overhead,
+	"storage_lvmcluster_qcow2_overhead":            patchLvmclusterQcow2Overhead,
+	"fincus_storage_lvmcluster_block_format_check": patchLvmclusterBlockFormatCheck,
 }
 
 // Patches start here.
@@ -291,4 +293,46 @@ func patchLvmclusterQcow2Overhead(b *backend) error {
 	}
 
 	return nil
+}
+
+// patchLvmclusterBlockFormatCheck marks every block volume of an lvmcluster pool for a one-time check of its content
+// against its block.type at its next use. Earlier releases could write qcow2 data into a raw volume and raw data into
+// a qcow2 one, which the instances only read correctly as long as the disk format was probed at start.
+func patchLvmclusterBlockFormatCheck(b *backend) error {
+	if b.driver.Info().Name != "lvmcluster" {
+		return nil
+	}
+
+	volTypeCustom := db.StoragePoolVolumeTypeCustom
+	volTypeVM := db.StoragePoolVolumeTypeVM
+
+	return b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVols, err := tx.GetStoragePoolVolumes(ctx, b.ID(), false, db.StorageVolumeFilter{Type: &volTypeCustom}, db.StorageVolumeFilter{Type: &volTypeVM})
+		if err != nil {
+			return fmt.Errorf("Failed getting storage volumes: %w", err)
+		}
+
+		for _, dbVol := range dbVols {
+			// The check covers the main volume; snapshots of raw block volumes don't exist on lvmcluster.
+			_, _, isSnapshot := api.GetParentAndSnapshotName(dbVol.Name)
+			if isSnapshot || dbVol.ContentType != db.StoragePoolVolumeContentTypeNameBlock || util.IsTrue(dbVol.Config[drivers.BlockFormatCheckKey]) {
+				continue
+			}
+
+			volDBType, err := VolumeTypeNameToDBType(dbVol.Type)
+			if err != nil {
+				return err
+			}
+
+			config := util.CloneMap(dbVol.Config)
+			config[drivers.BlockFormatCheckKey] = "true"
+
+			err = tx.UpdateStoragePoolVolume(ctx, dbVol.Project, dbVol.Name, volDBType, b.ID(), dbVol.Description, config)
+			if err != nil {
+				return fmt.Errorf("Failed marking volume %q in project %q: %w", dbVol.Name, dbVol.Project, err)
+			}
+		}
+
+		return nil
+	})
 }

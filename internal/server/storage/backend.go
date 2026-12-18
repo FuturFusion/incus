@@ -735,6 +735,123 @@ func (b *backend) applyInstanceRootDiskInitialValues(inst instance.Instance, vol
 	return nil
 }
 
+// blockFormatRepairer is implemented by drivers whose block volumes can hold either raw or qcow2 data.
+type blockFormatRepairer interface {
+	RepairBlockFormat(vol drivers.Volume, convert func(srcPath string, dstPath string, toQcow2 bool) error, op *operations.Operation) error
+}
+
+// declaresBlockType returns whether the pool records a block.type for the given block volume.
+func (b *backend) declaresBlockType(vol drivers.Volume) bool {
+	if vol.ContentType() != drivers.ContentTypeBlock {
+		return false
+	}
+
+	probe := b.GetVolume(vol.Type(), vol.ContentType(), vol.Name(), vol.Config())
+	delete(probe.Config(), "block.type")
+
+	err := b.driver.FillVolumeConfig(probe)
+	if err != nil {
+		return false
+	}
+
+	return probe.Config()["block.type"] != ""
+}
+
+// pinKeylessBlockFormat keeps a volume receiving data as is from a source without block.type in the raw format
+// of that data, where the pool would otherwise default the volume to another format.
+func (b *backend) pinKeylessBlockFormat(srcConfig map[string]string, vol drivers.Volume) {
+	if srcConfig["block.type"] != "" || vol.Config()["block.type"] != "" || !b.declaresBlockType(vol) {
+		return
+	}
+
+	vol.Config()["block.type"] = drivers.BlockVolumeTypeRaw
+}
+
+// prepareRestoredBlockVolume sets up the config of a block volume restored as is from a backup. A backup without
+// block.type holds raw data, and the restored content gets checked once against its block.type, as backups made
+// by earlier releases can hold content of the other format.
+func (b *backend) prepareRestoredBlockVolume(vol drivers.Volume) {
+	if !b.declaresBlockType(vol) {
+		return
+	}
+
+	if vol.Config()["block.type"] == "" {
+		vol.Config()["block.type"] = drivers.BlockVolumeTypeRaw
+	}
+
+	vol.Config()[drivers.BlockFormatCheckKey] = "true"
+}
+
+// setBlockFormatCheck sets or clears the pending block format check of a volume in the database.
+func (b *backend) setBlockFormatCheck(projectName string, volName string, volType drivers.VolumeType, pending bool) error {
+	volDBType, err := VolumeTypeToDBType(volType)
+	if err != nil {
+		return err
+	}
+
+	return b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVol, err := tx.GetStoragePoolVolume(ctx, b.ID(), projectName, volDBType, volName, true)
+		if err != nil {
+			return err
+		}
+
+		if util.IsTrue(dbVol.Config[drivers.BlockFormatCheckKey]) == pending {
+			return nil
+		}
+
+		config := util.CloneMap(dbVol.Config)
+		if pending {
+			config[drivers.BlockFormatCheckKey] = "true"
+		} else {
+			delete(config, drivers.BlockFormatCheckKey)
+		}
+
+		return tx.UpdateStoragePoolVolume(ctx, projectName, volName, volDBType, b.ID(), dbVol.Description, config)
+	})
+}
+
+// inheritBlockFormatCheck marks an existing volume for the block format check before it receives the data of a
+// source that is still marked. Until every cluster member supports the check, the upgrade patch marks it later.
+func (b *backend) inheritBlockFormatCheck(srcConfig map[string]string, projectName string, volName string, vol drivers.Volume) error {
+	if !util.IsTrue(srcConfig[drivers.BlockFormatCheckKey]) || !b.declaresBlockType(vol) {
+		return nil
+	}
+
+	ready, err := BlockFormatCheckReady(b.state)
+	if err != nil || !ready {
+		return err
+	}
+
+	err = b.setBlockFormatCheck(projectName, volName, vol.Type(), true)
+	if err != nil {
+		return err
+	}
+
+	vol.Config()[drivers.BlockFormatCheckKey] = "true"
+
+	return nil
+}
+
+// checkBlockFormat runs the pending one-time check of a block volume's content against its block.type, which
+// rewrites mismatching content in the declared format where possible, then clears the mark.
+func (b *backend) checkBlockFormat(projectName string, volName string, vol drivers.Volume, op *operations.Operation) error {
+	if !util.IsTrue(vol.Config()[drivers.BlockFormatCheckKey]) {
+		return nil
+	}
+
+	repairer, ok := b.driver.(blockFormatRepairer)
+	if !ok {
+		return nil
+	}
+
+	err := repairer.RepairBlockFormat(vol, blockFormatConvert(b.state.OS), op)
+	if err != nil {
+		return fmt.Errorf("Failed checking the block format of volume %q: %w", volName, err)
+	}
+
+	return b.setBlockFormatCheck(projectName, volName, vol.Type(), false)
+}
+
 // CreateInstance creates an empty instance.
 func (b *backend) CreateInstance(inst instance.Instance, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
@@ -987,6 +1104,9 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 
 	vol := b.GetVolume(volType, contentType, volStorageName, volumeConfig)
 
+	// The volume is restored as is, in the block format of the backup.
+	b.prepareRestoredBlockVolume(vol)
+
 	// Unpack the backup into the new storage volume(s).
 	var volPostHook drivers.VolumePostHook
 	var revertHook revert.Hook
@@ -1077,11 +1197,22 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 			// If the backup restore interface provides volume config use it, otherwise use
 			// default volume config for the storage pool.
 			volumeDescription = srcBackup.Config.Volume.Description
-			volumeConfig = srcBackup.Config.Volume.Config
+			volumeConfig = maps.Clone(srcBackup.Config.Volume.Config)
 
 			// Use volume's creation date if available.
 			if !srcBackup.Config.Volume.CreatedAt.IsZero() {
 				volumeCreationDate = srcBackup.Config.Volume.CreatedAt
+			}
+		}
+
+		// Record the block format the volume was restored in.
+		for _, key := range []string{"block.type", drivers.BlockFormatCheckKey} {
+			if vol.Config()[key] != "" {
+				if volumeConfig == nil {
+					volumeConfig = map[string]string{}
+				}
+
+				volumeConfig[key] = vol.Config()[key]
 			}
 		}
 
@@ -1288,6 +1419,14 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		return fmt.Errorf("Failed generating instance copy config: %w", err)
 	}
 
+	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
+	if b.Name() == srcPool.Name() {
+		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, src.Project().Name, src.Name(), volType, srcConfig.Volume.Config)
+		if err != nil {
+			return err
+		}
+	}
+
 	// If we are copying snapshots, retrieve a list of snapshots from source volume.
 	var snapshotNames []string
 	if snapshots {
@@ -1335,6 +1474,9 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		// Get the src volume name on storage.
 		srcVolStorageName := project.Instance(src.Project().Name, src.Name())
 		srcVol := b.GetVolume(volType, contentType, srcVolStorageName, srcConfig.Volume.Config)
+
+		// The volume is copied byte for byte, so it keeps the format of a source without block.type.
+		b.pinKeylessBlockFormat(srcConfig.Volume.Config, vol)
 
 		// Validate config and create database entry for new storage volume.
 		err = VolumeDBCreate(b, inst.Project().Name, inst.Name(), "", vol.Type(), false, vol.Config(), inst.CreationDate(), time.Time{}, contentType, false, true)
@@ -1632,6 +1774,14 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		return fmt.Errorf("Failed generating volume refresh config: %w", err)
 	}
 
+	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
+	if srcPool == b {
+		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, srcProjectName, srcVolName, drivers.VolumeTypeCustom, srcConfig.Volume.Config)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Use the source volume's config if not supplied.
 	if config == nil {
 		config = srcConfig.Volume.Config
@@ -1668,6 +1818,29 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 	storagePoolSupported := slices.Contains(b.Driver().Info().VolumeTypes, drivers.VolumeTypeCustom)
 	if !storagePoolSupported {
 		return errors.New("Storage pool does not support custom volume type")
+	}
+
+	// A same-pool refresh copies the data byte for byte, so check the formats of an existing target before changing anything.
+	if srcPool == b && dstVol != nil {
+		targetVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, volName), dstVol.Config)
+		srcVols := []drivers.Volume{b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(srcProjectName, srcVolName), srcConfig.Volume.Config)}
+		for _, srcSnap := range srcConfig.VolumeSnapshots {
+			srcSnapVolName := drivers.GetSnapshotVolumeName(srcVolName, srcSnap.Name)
+			srcVols = append(srcVols, b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(srcProjectName, srcSnapVolName), srcSnap.Config))
+		}
+
+		err = drivers.CheckBlockFormatsMatch(targetVol, srcVols...)
+		if err != nil {
+			return err
+		}
+
+		// The target keeps its stored format, whatever config the caller supplied.
+		config = util.CloneMap(config)
+		if dstVol.Config["block.type"] != "" {
+			config["block.type"] = dstVol.Config["block.type"]
+		} else {
+			delete(config, "block.type")
+		}
 	}
 
 	reverter := revert.New()
@@ -1752,6 +1925,11 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 			srcSnapVolStorageName := project.StorageVolume(srcProjectName, srcSnapVolumeName)
 			srcSnapVol := srcPool.GetVolume(drivers.VolumeTypeCustom, contentType, srcSnapVolStorageName, srcSnap.Config)
 			srcSnapVols = append(srcSnapVols, srcSnapVol)
+		}
+
+		err = b.inheritBlockFormatCheck(srcConfig.Volume.Config, projectName, volName, vol)
+		if err != nil {
+			return err
 		}
 
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, false, op)
@@ -1934,6 +2112,14 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 		return fmt.Errorf("Failed generating instance refresh config: %w", err)
 	}
 
+	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
+	if b.Name() == srcPool.Name() {
+		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, src.Project().Name, src.Name(), volType, srcConfig.Volume.Config)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Ensure that only the requested snapshots are included in the source config.
 	allSnapshots := srcConfig.VolumeSnapshots
 	srcConfig.VolumeSnapshots = make([]*api.StorageVolumeSnapshot, 0, len(srcSnapshots))
@@ -1992,6 +2178,17 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 
 	if b.Name() == srcPool.Name() {
 		l.Debug("RefreshInstance same-pool mode detected")
+
+		// The data is copied byte for byte, so check the formats before changing anything.
+		err = drivers.CheckBlockFormatsMatch(vol, append([]drivers.Volume{srcVol}, srcSnapVols...)...)
+		if err != nil {
+			return err
+		}
+
+		err = b.inheritBlockFormatCheck(srcConfig.Volume.Config, inst.Project().Name, inst.Name(), vol)
+		if err != nil {
+			return err
+		}
 
 		// Create database entries for new storage volume snapshots.
 		for i := range srcConfig.VolumeSnapshots {
@@ -2523,6 +2720,11 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
 	vol := b.GetVolume(volType, contentType, volStorageName, volumeConfig)
 
+	// An existing volume without block.type holds raw data.
+	if dbVol != nil {
+		b.pinKeylessBlockFormat(dbVol.Config, vol)
+	}
+
 	// Ensure storage volume settings are honored when doing migration.
 	// This is only done for non-optimized migration because some storage volume settings,
 	// in particular block mode, cannot be honored when doing optimized migration.
@@ -2555,6 +2757,13 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	// detecting if the instance DB record exists or not. If we get here then something has gone wrong.
 	if args.Refresh && !volExists {
 		return errors.New("Cannot refresh volume, doesn't exist on migration target storage")
+	}
+
+	if args.Refresh && dbVol != nil && srcInfo != nil && srcInfo.Config != nil && srcInfo.Config.Volume != nil {
+		err = b.inheritBlockFormatCheck(srcInfo.Config.Volume.Config, inst.Project().Name, inst.Name(), vol)
+		if err != nil {
+			return err
+		}
 	}
 
 	if !args.Refresh {
@@ -3595,6 +3804,14 @@ func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation
 		err = b.applyInstanceRootDiskOverrides(inst, &vol)
 		if err != nil {
 			return nil, err
+		}
+
+		// A running instance keeps using its disk as it was opened.
+		if util.IsTrue(vol.Config()[drivers.BlockFormatCheckKey]) && !inst.IsRunning() {
+			err = b.checkBlockFormat(inst.Project().Name, inst.Name(), vol, op)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		contentType := InstanceContentType(inst)
@@ -6139,6 +6356,11 @@ func (b *backend) CreateCustomVolume(projectName string, volName string, desc st
 		return err
 	}
 
+	_, found := config[drivers.BlockFormatCheckKey]
+	if found {
+		return fmt.Errorf("Config key %q is managed by the server", drivers.BlockFormatCheckKey)
+	}
+
 	// Get the volume name on storage.
 	volStorageName := project.StorageVolume(projectName, volName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, config)
@@ -6219,9 +6441,26 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 		return fmt.Errorf("Failed generating volume copy config: %w", err)
 	}
 
+	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
+	if srcPool == b {
+		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, srcProjectName, srcVolName, drivers.VolumeTypeCustom, srcConfig.Volume.Config)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Use the source volume's config if not supplied.
 	if config == nil {
 		config = srcConfig.Volume.Config
+	} else {
+		// A pending block format check comes with the source's data, never from the request. Clients copy the
+		// source's config into the request, so a supplied key is ignored rather than refused.
+		config = util.CloneMap(config)
+		delete(config, drivers.BlockFormatCheckKey)
+
+		if util.IsTrue(srcConfig.Volume.Config[drivers.BlockFormatCheckKey]) {
+			config[drivers.BlockFormatCheckKey] = "true"
+		}
 	}
 
 	// Check project restrictions against the effective config.
@@ -6278,6 +6517,13 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 		// Get the volume name on storage.
 		volStorageName := project.StorageVolume(projectName, volName)
 		vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, config)
+
+		// The volume is copied byte for byte, so it keeps the source's format unless one was requested.
+		if vol.Config()["block.type"] == "" && srcConfig.Volume.Config["block.type"] != "" {
+			vol.Config()["block.type"] = srcConfig.Volume.Config["block.type"]
+		}
+
+		b.pinKeylessBlockFormat(srcConfig.Volume.Config, vol)
 
 		// Validate config and create database entry for new storage volume.
 		err = VolumeDBCreate(b, projectName, volName, desc, vol.Type(), false, vol.Config(), time.Now().UTC(), time.Time{}, vol.ContentType(), false, true)
@@ -6689,6 +6935,25 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	srcInfo, err := b.migrationIndexHeaderReceive(l, args.IndexHeaderVersion, conn, args.Refresh)
 	if err != nil {
 		return err
+	}
+
+	// A pending block format check comes with the source's own config, never from the request.
+	var srcConfig map[string]string
+	if srcInfo != nil && srcInfo.Config != nil && srcInfo.Config.Volume != nil {
+		srcConfig = srcInfo.Config.Volume.Config
+	}
+
+	if args.Refresh {
+		err = b.inheritBlockFormatCheck(srcConfig, projectName, args.Name, vol)
+		if err != nil {
+			return err
+		}
+	} else {
+		delete(vol.Config(), drivers.BlockFormatCheckKey)
+
+		if util.IsTrue(srcConfig[drivers.BlockFormatCheckKey]) && b.declaresBlockType(vol) {
+			vol.Config()[drivers.BlockFormatCheckKey] = "true"
+		}
 	}
 
 	reverter := revert.New()
@@ -7560,6 +7825,11 @@ func (b *backend) MountCustomVolume(projectName, volName string, op *operations.
 	// Get the volume name on storage.
 	volStorageName := project.StorageVolume(projectName, volName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config)
+
+	err = b.checkBlockFormat(projectName, volName, vol, op)
+	if err != nil {
+		return nil, err
+	}
 
 	// Perform the mount.
 	mountInfo := &MountInfo{}
@@ -9290,6 +9560,9 @@ func (b *backend) CreateCustomVolumeFromBackup(srcBackup backup.Info, srcData io
 	volStorageName := project.StorageVolume(srcBackup.Project, srcBackup.Name)
 
 	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(srcBackup.Config.Volume.ContentType), volStorageName, srcBackup.Config.Volume.Config)
+
+	// The volume is restored as is, in the block format of the backup.
+	b.prepareRestoredBlockVolume(vol)
 
 	// Check if the volume exists in database.
 	dbVol, err := VolumeDBGet(b, srcBackup.Project, srcBackup.Name, vol.Type())
