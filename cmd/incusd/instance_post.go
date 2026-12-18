@@ -762,6 +762,31 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		inst.SetOperation(op)
 	}
 
+	// Keep the snapshots of a stopped instance moved to another member until its source is cleaned up; the transfer takes its own lock.
+	crossMemberMove := !req.Live && !sameMember && !inst.IsRunning()
+	if crossMemberMove {
+		releaseMove, err := operationlock.ReserveCrossMemberMove(inst.Project().Name, inst.Name())
+		if err != nil {
+			return fmt.Errorf("Failed reserving cross-member instance move: %w", err)
+		}
+
+		defer releaseMove()
+
+		// Load the source again, as it may have changed before the move reserved it.
+		inst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+		if err != nil {
+			return err
+		}
+
+		inst.SetOperation(op)
+
+		// Stored backups would be left behind or deleted with the source, so check again now that none can be created.
+		err = checkMoveInstanceBackups(ctx, s, inst)
+		if err != nil {
+			return err
+		}
+	}
+
 	// A project move copies the instance and deletes the source with its stored backups.
 	if sameMember && req.Project != "" {
 		err = checkMoveInstanceBackups(ctx, s, inst)
@@ -852,6 +877,16 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			}
 
 			defer renamedMoveOp.Done(nil)
+		}
+
+		// A move to another member reserves the new name too; the old one stays reserved for snapshot requests loaded before the rename.
+		if crossMemberMove {
+			releaseRenamed, err := operationlock.ReserveCrossMemberMove(inst.Project().Name, req.Name)
+			if err != nil {
+				return fmt.Errorf("Failed reserving cross-member instance move: %w", err)
+			}
+
+			defer releaseRenamed()
 		}
 
 		err = inst.Rename(req.Name, true)

@@ -702,7 +702,21 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 			continue // Deletion of this snapshot is already running, skip.
 		}
 
+		parentName, _, _ := api.GetParentAndSnapshotName(snapshot.Name())
+		release, err := operationlock.ReserveSnapshotPrune(snapshot.Project().Name, parentName)
+		if err != nil {
+			instSnapshotsPruneRunning.Delete(snapshot.ID())
+
+			// The instance is being moved to another member, a later run prunes the snapshot if it's still there.
+			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+				continue
+			}
+
+			return fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err)
+		}
+
 		err = snapshot.Delete(true, true)
+		release()
 		instSnapshotsPruneRunning.Delete(snapshot.ID())
 		if err != nil {
 			return fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err)

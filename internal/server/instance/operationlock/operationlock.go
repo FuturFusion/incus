@@ -70,6 +70,12 @@ var (
 
 	// migrationStops counts the moves, migrations and evacuations whose stops must keep the instance, using the keys of instanceOperations.
 	migrationStops = make(map[string]int)
+
+	// crossMemberMoves marks the stopped instances being moved to another cluster member, using the keys of instanceOperations.
+	crossMemberMoves = make(map[string]bool)
+
+	// snapshotPrunes counts the expired snapshot deletions in progress per instance, using the keys of instanceOperations.
+	snapshotPrunes = make(map[string]int)
 )
 
 // InstanceOperation operation locking.
@@ -121,18 +127,8 @@ func CreateMove(projectName string, instanceName string, apiOp *operations.Opera
 	return createLocked(projectName, instanceName, apiOp, ActionMove, false, false)
 }
 
-// ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move or delete.
-func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName)
-}
-
-// ReserveBackupCreation registers a stored backup creation of the instance and returns its release; refused during a move or delete.
-func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
-	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName)
-}
-
-// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move or delete.
-func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string) (func(), error) {
+// ReserveCrossMemberMove reserves a stopped instance for its move to another cluster member and returns the release; refused while the instance is busy.
+func ReserveCrossMemberMove(projectName string, instanceName string) (func(), error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
 	}
@@ -142,8 +138,67 @@ func reserveChange(counts map[string]int, lockedErr error, projectName string, i
 
 	opKey := project.Instance(projectName, instanceName)
 
+	if crossMemberMoves[opKey] {
+		return nil, errors.New("Instance is already being moved to another cluster member")
+	}
+
+	if snapshotChanges[opKey] > 0 || snapshotPrunes[opKey] > 0 {
+		return nil, errors.New("Instance is busy changing its snapshots")
+	}
+
+	if backupCreations[opKey] > 0 {
+		return nil, errors.New("Instance is busy creating backups")
+	}
+
 	op := instanceOperations[opKey]
-	if op != nil && op.ActionMatch(ActionMove, ActionDelete) {
+	if op != nil {
+		return nil, fmt.Errorf("Instance is busy running a %q operation", op.action)
+	}
+
+	crossMemberMoves[opKey] = true
+
+	release := sync.OnceFunc(func() {
+		instanceOperationsLock.Lock()
+		defer instanceOperationsLock.Unlock()
+
+		delete(crossMemberMoves, opKey)
+	})
+
+	return release, nil
+}
+
+// ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move or delete.
+func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true)
+}
+
+// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member.
+func ReserveSnapshotPrune(projectName string, instanceName string) (func(), error) {
+	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false)
+}
+
+// ReserveBackupCreation registers a stored backup creation of the instance and returns its release; refused during a move or delete.
+func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
+	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true)
+}
+
+// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move to another member, or a move or delete when checkParentOperation is set.
+func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string, checkParentOperation bool) (func(), error) {
+	if projectName == "" || instanceName == "" {
+		return nil, errors.New("Invalid project or instance name")
+	}
+
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	opKey := project.Instance(projectName, instanceName)
+
+	if crossMemberMoves[opKey] {
+		return nil, fmt.Errorf("%w while the instance is being moved to another cluster member", lockedErr)
+	}
+
+	op := instanceOperations[opKey]
+	if checkParentOperation && op != nil && op.ActionMatch(ActionMove, ActionDelete) {
 		return nil, fmt.Errorf("%w while the instance is busy running a %q operation", lockedErr, op.action)
 	}
 
