@@ -1060,6 +1060,9 @@ func (d *qemu) runStopHook(target string, reason string) error {
 
 	d.logger.Debug("VM process finished")
 
+	// Guest writes still held by temporary migration snapshots went with the process.
+	d.publishMigrationLoss()
+
 	// Fully cleanup the existing QEMU monitor.
 	if monitor != nil {
 		monitor.Disconnect()
@@ -2266,6 +2269,9 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		op.Done(err)
 		return err
 	}
+
+	// Report migrations whose temporary snapshots an earlier QEMU of this instance took with it, without ever refusing the start.
+	d.publishMigrationLoss()
 
 	// Rotate the log files.
 	for _, logfile := range []string{d.LogFilePath(), d.ConsoleBufferLogPath(), d.QMPLogFilePath()} {
@@ -3781,12 +3787,16 @@ func (d *qemu) RegisterDevices() {
 				go func() {
 					err := d.recoverAdoptedMigrationSnapshots()
 					if err != nil {
+						d.publishMigrationRecoveryFailure()
 						d.logger.Error("Failed recovering adopted temporary migration snapshots", logger.Ctx{"err": err})
 						return
 					}
 
 					d.logger.Info("Adopted temporary migration snapshot recovery finished")
 				}()
+			} else if err == nil {
+				// No temporary snapshot holds guest writes in the running QEMU.
+				d.retireMigrationMarkers()
 			}
 		}
 
@@ -8601,6 +8611,10 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 			err = renamePath(d.localImageMetadataDir(), internalUtil.VarPath("virtual-machines-bitmaps", newFullName), reverter)
 		}
 
+		if err == nil {
+			err = renamePath(d.migrationMarkerDir(), filepath.Join(qemuMigrationMarkerBase(), newFullName), reverter)
+		}
+
 		if err != nil {
 			d.logger.Error("Failed renaming instance", ctxMap)
 			return err
@@ -9831,6 +9845,12 @@ func (d *qemu) delete(force bool, cleanupDependencies bool) error {
 
 		// Clean things up.
 		d.cleanup()
+
+		// The markers of interrupted migrations concern disks deleted with the instance.
+		markerErr := os.RemoveAll(d.migrationMarkerDir())
+		if markerErr != nil {
+			d.logger.Warn("Failed removing live migration markers", logger.Ctx{"err": markerErr})
+		}
 	}
 
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -10911,6 +10931,7 @@ func (d *qemu) mergeRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
 	}
 
 	if len(snapshots) == 0 {
+		d.retireMigrationMarkers()
 		return nil
 	}
 
@@ -10945,6 +10966,8 @@ func (d *qemu) mergeRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
 
 		d.logger.Warn("Merged retained temporary migration snapshot", logger.Ctx{"disk": snapshot.disk, "overlay": snapshot.overlay})
 	}
+
+	d.retireMigrationMarkers()
 
 	return nil
 }
@@ -11897,6 +11920,9 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	// Watches the growth and the failed guest requests of the temporary snapshots, nil without snapshots.
 	var overlayWatch *qemuOverlayWatch
 
+	// Records this attempt on the member while its temporary snapshots hold guest writes, empty without snapshots.
+	var migrationMarker string
+
 	// Non-shared storage snapshot setup.
 	if !sameSharedStorage || dependentVolumeMove {
 		// Setup migration capabilities.
@@ -12095,6 +12121,20 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 				d.logger.Error("Failed merging back a temporary migration snapshot", logger.Ctx{"err": err})
 			}
 		}
+
+		// A QEMU or host crash before the merges would lose the guest writes silently, so record the attempt first.
+		migrationMarker, err = d.writeMigrationMarker(slices.Sorted(maps.Keys(snapshotBuses)))
+		if err != nil {
+			return fmt.Errorf("Live migration refused: %w", err)
+		}
+
+		// Runs after the merges of a failed migration, the marker goes once no snapshot is left.
+		reverter.Add(func() {
+			snapshots, err := d.retainedEphemeralSnapshots(monitor)
+			if err == nil && len(snapshots) == 0 {
+				d.removeMigrationMarker(migrationMarker)
+			}
+		})
 
 		if !sameSharedStorage {
 			cleanup, err := d.createMigrationSnapshot(rootDiskName, rootDiskSize, snapshotDir, overlayWatch.add)
@@ -12422,6 +12462,9 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 			dependentTransferDone[diskName] = true
 		}
+
+		// Every temporary snapshot of this attempt is merged back now.
+		d.removeMigrationMarker(migrationMarker)
 	}
 
 	// With the guest paused, flush any pending config volume writes (TPM state, UEFI

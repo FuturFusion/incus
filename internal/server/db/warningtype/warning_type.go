@@ -62,6 +62,8 @@ const (
 	InstanceForcedStop
 	// InstanceStoredBackupsLeftBehind represents an instance that healing moved away from its stored backups.
 	InstanceStoredBackupsLeftBehind
+	// InstanceLiveMigrationInterrupted represents a storage live migration interrupted before its temporary snapshots were merged back.
+	InstanceLiveMigrationInterrupted
 )
 
 // TypeNames associates a warning code to its name.
@@ -93,6 +95,7 @@ var TypeNames = map[Type]string{
 	SELinuxNotAvailable:               "SELinux support has been disabled",
 	InstanceForcedStop:                "Instance forcefully stopped",
 	InstanceStoredBackupsLeftBehind:   "Instance moved away from its stored backups",
+	InstanceLiveMigrationInterrupted:  "Interrupted storage live migration",
 }
 
 // Severity returns the severity of the warning type.
@@ -148,6 +151,8 @@ func (t Type) Severity() Severity {
 		return SeverityLow
 	case SELinuxNotAvailable:
 		return SeverityLow
+	case InstanceLiveMigrationInterrupted:
+		return SeverityHigh
 	}
 
 	return SeverityLow
@@ -155,5 +160,5 @@ func (t Type) Severity() Severity {
 
 // SurvivesRestart returns whether the warning stays relevant across a daemon restart.
 func (t Type) SurvivesRestart() bool {
-	return t == InstanceForcedStop || t == InstanceStoredBackupsLeftBehind
+	return t == InstanceForcedStop || t == InstanceStoredBackupsLeftBehind || t == InstanceLiveMigrationInterrupted
 }

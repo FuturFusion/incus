@@ -529,6 +529,9 @@ func instancesInStartOrder(ctx context.Context, limit *instanceLimiter, instance
 }
 
 func instancesStart(s *state.State, instances []instance.Instance) {
+	// Report the storage live migrations a crash interrupted on this member, evacuated or not.
+	instanceDrivers.PublishMigrationMarkers(s)
+
 	// Check if the cluster is currently evacuated.
 	if s.ServerClustered && s.DB.Cluster.LocalNodeIsEvacuated() {
 		return
