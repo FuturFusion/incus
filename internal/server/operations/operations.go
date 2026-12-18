@@ -110,6 +110,9 @@ type Operation struct {
 	request     *http.Request
 	logger      logger.Logger
 
+	// Metadata entries that later replacements of the metadata keep.
+	keptMetadata map[string]any
+
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     func(*Operation) error
 	onCancel  func(*Operation) error
@@ -683,6 +686,15 @@ func (op *Operation) UpdateMetadata(opMetadata any) error {
 		return err
 	}
 
+	// Keep the entries set through KeepMetadata.
+	if len(op.keptMetadata) > 0 {
+		if newMetadata == nil {
+			newMetadata = map[string]any{}
+		}
+
+		maps.Copy(newMetadata, op.keptMetadata)
+	}
+
 	op.updatedAt = time.Now()
 	op.metadata = newMetadata
 	op.lock.Unlock()
@@ -729,6 +741,49 @@ func (op *Operation) ExtendMetadata(metadata any) error {
 	} else {
 		maps.Copy(newMetadata, extraMetadata)
 	}
+
+	// Update the operation.
+	op.updatedAt = time.Now()
+	op.metadata = newMetadata
+	op.lock.Unlock()
+
+	op.logger.Debug("Updated metadata for operation")
+	_, md, _ := op.Render()
+
+	op.lock.Lock()
+	op.sendEvent(md)
+	op.lock.Unlock()
+
+	return nil
+}
+
+// KeepMetadata adds metadata entries that later replacements of the operation metadata keep.
+func (op *Operation) KeepMetadata(metadata map[string]any) error {
+	op.lock.Lock()
+
+	// Quick checks.
+	if op.status != api.Pending && op.status != api.Running {
+		op.lock.Unlock()
+		return errors.New("Only pending or running operations can be updated")
+	}
+
+	if op.readonly {
+		op.lock.Unlock()
+		return errors.New("Read-only operations can't be updated")
+	}
+
+	if op.keptMetadata == nil {
+		op.keptMetadata = map[string]any{}
+	}
+
+	maps.Copy(op.keptMetadata, metadata)
+
+	newMetadata := maps.Clone(op.metadata)
+	if newMetadata == nil {
+		newMetadata = map[string]any{}
+	}
+
+	maps.Copy(newMetadata, metadata)
 
 	// Update the operation.
 	op.updatedAt = time.Now()
