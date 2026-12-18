@@ -42,13 +42,25 @@ const ActionMigrate Action = "migrate"
 // ActionConsoleRetrieve for retrieving and saving a VM's console history.
 const ActionConsoleRetrieve Action = "console_retrieve"
 
+// ActionMove for moving an instance to another storage pool or project through a copy on the same member.
+const ActionMove Action = "move"
+
+// ActionRename for renaming an instance.
+const ActionRename Action = "rename"
+
 // ErrNonReusuableSucceeded is returned when no operation is created due to having to wait for a matching
 // non-reusuable operation that has now completed successfully.
 var ErrNonReusuableSucceeded = errors.New("A matching non-reusable operation has now succeeded")
 
+// ErrSnapshotsLocked is returned when snapshot changes are refused because the instance is being moved or deleted.
+var ErrSnapshotsLocked = errors.New("Instance snapshots can't be changed")
+
 var (
 	instanceOperationsLock sync.Mutex
 	instanceOperations     = make(map[string]*InstanceOperation)
+
+	// snapshotChanges counts the snapshot changes in progress per instance, using the keys of instanceOperations.
+	snapshotChanges = make(map[string]int)
 )
 
 // InstanceOperation operation locking.
@@ -75,6 +87,58 @@ func Create(projectName string, instanceName string, apiOp *operations.Operation
 	instanceOperationsLock.Lock()
 	defer instanceOperationsLock.Unlock()
 
+	return createLocked(projectName, instanceName, apiOp, action, createReusuable, reuseExisting)
+}
+
+// CreateMove creates a move operation lock like Create, but also refuses while snapshots of the instance are being changed.
+func CreateMove(projectName string, instanceName string, apiOp *operations.Operation) (*InstanceOperation, error) {
+	if projectName == "" || instanceName == "" {
+		return nil, errors.New("Invalid project or instance name")
+	}
+
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	if snapshotChanges[project.Instance(projectName, instanceName)] > 0 {
+		return nil, errors.New("Instance is busy changing its snapshots")
+	}
+
+	return createLocked(projectName, instanceName, apiOp, ActionMove, false, false)
+}
+
+// ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move or delete.
+func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
+	if projectName == "" || instanceName == "" {
+		return nil, errors.New("Invalid project or instance name")
+	}
+
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	opKey := project.Instance(projectName, instanceName)
+
+	op := instanceOperations[opKey]
+	if op != nil && op.ActionMatch(ActionMove, ActionDelete) {
+		return nil, fmt.Errorf("%w while the instance is busy running a %q operation", ErrSnapshotsLocked, op.action)
+	}
+
+	snapshotChanges[opKey]++
+
+	release := sync.OnceFunc(func() {
+		instanceOperationsLock.Lock()
+		defer instanceOperationsLock.Unlock()
+
+		snapshotChanges[opKey]--
+		if snapshotChanges[opKey] <= 0 {
+			delete(snapshotChanges, opKey)
+		}
+	})
+
+	return release, nil
+}
+
+// createLocked creates a new operation lock as described for Create; instanceOperationsLock must be held.
+func createLocked(projectName string, instanceName string, apiOp *operations.Operation, action Action, createReusuable bool, reuseExisting bool) (*InstanceOperation, error) {
 	opKey := project.Instance(projectName, instanceName)
 
 	op := instanceOperations[opKey]

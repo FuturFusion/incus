@@ -17,6 +17,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -555,6 +556,13 @@ func snapshotPut(s *state.State, r *http.Request, snapInst instance.Instance) re
 
 		// Update instance configuration
 		do = func(op *operations.Operation) error {
+			release, err := reserveSnapshotChange(snapInst)
+			if err != nil {
+				return err
+			}
+
+			defer release()
+
 			snapInst.SetOperation(op)
 
 			args := db.InstanceArgs{
@@ -815,6 +823,13 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 	}
 
 	rename := func(op *operations.Operation) error {
+		release, err := reserveSnapshotChange(snapInst)
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		snapInst.SetOperation(op)
 		return snapInst.Rename(fullName, false)
 	}
@@ -873,6 +888,13 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 //	    $ref: "#/responses/InternalServerError"
 func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance) response.Response {
 	remove := func(op *operations.Operation) error {
+		release, err := reserveSnapshotChange(snapInst)
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		snapInst.SetOperation(op)
 		return snapInst.Delete(false, true)
 	}
@@ -889,4 +911,11 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 	}
 
 	return operations.OperationResponse(op)
+}
+
+// reserveSnapshotChange registers a snapshot change on the parent instance; refused while it's moved or deleted.
+func reserveSnapshotChange(snapInst instance.Instance) (func(), error) {
+	parentName, _, _ := api.GetParentAndSnapshotName(snapInst.Name())
+
+	return operationlock.ReserveSnapshotChange(snapInst.Project().Name, parentName)
 }

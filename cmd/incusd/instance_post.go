@@ -224,6 +224,14 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	// Handle simple instance renaming.
 	if !req.Migration {
 		run := func(op *operations.Operation) error {
+			// Refuse the rename while the instance is moved, as the move locks it by name, and keep a move from starting.
+			renameOp, err := operationlock.Create(inst.Project().Name, inst.Name(), op, operationlock.ActionRename, false, false)
+			if err != nil {
+				return fmt.Errorf("Failed creating instance rename operation: %w", err)
+			}
+
+			defer renameOp.Done(nil)
+
 			inst.SetOperation(op)
 			return inst.Rename(req.Name, true)
 		}
@@ -687,6 +695,26 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		return nil
 	}
 
+	// Keep the source unchanged while a pool or project move on this member copies and then deletes it.
+	sameMember := targetMemberInfo == nil || inst.Location() == targetMemberInfo.Name
+	var moveOp *operationlock.InstanceOperation
+	if !req.Live && sameMember && (req.Project != "" || req.Pool != "") {
+		moveOp, err = operationlock.CreateMove(inst.Project().Name, inst.Name(), op)
+		if err != nil {
+			return fmt.Errorf("Failed creating instance move operation: %w", err)
+		}
+
+		defer moveOp.Done(nil)
+
+		// Load the source again, as it may have changed before the move took its lock.
+		inst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+		if err != nil {
+			return err
+		}
+
+		inst.SetOperation(op)
+	}
+
 	// Save the original value of the "volatile.apply_template" config key,
 	// since we'll want to preserve it in the copied container.
 	instVolatileApplyTemplate := inst.LocalConfig()["volatile.apply_template"]
@@ -754,7 +782,18 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 	// Handle the renames first.
 	if req.Name != "" {
-		err := inst.Rename(req.Name, true)
+		// Keep the source locked under its new name as well while it's renamed.
+		var renamedMoveOp *operationlock.InstanceOperation
+		if moveOp != nil {
+			renamedMoveOp, err = operationlock.CreateMove(inst.Project().Name, req.Name, op)
+			if err != nil {
+				return fmt.Errorf("Failed creating instance move operation: %w", err)
+			}
+
+			defer renamedMoveOp.Done(nil)
+		}
+
+		err = inst.Rename(req.Name, true)
 		if err != nil {
 			return err
 		}
@@ -764,12 +803,16 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return err
 		}
 
+		// Go on under the new name; keep the old one locked for snapshot requests loaded before the rename.
+		if moveOp != nil {
+			moveOp = renamedMoveOp
+		}
+
 		// Clear the rename part of the request.
 		req.Name = ""
 	}
 
 	// Handle pool and project moves for stopped instances.
-	sameMember := targetMemberInfo == nil || inst.Location() == targetMemberInfo.Name
 	if !req.Live && (req.Project != "" || (req.Pool != "" && sameMember)) {
 		// Get a local client.
 		args := &incus.ConnectionArgs{
@@ -909,6 +952,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		if err != nil {
 			return fmt.Errorf("Instance move to destination failed: %w", err)
 		}
+
+		// Hand the source over to its delete, whose own lock keeps snapshot changes refused until it's gone.
+		moveOp.Done(nil)
 
 		// Delete the source instance.
 		err = inst.Delete(true, false)

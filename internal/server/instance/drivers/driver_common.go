@@ -871,6 +871,14 @@ func (d *common) runHooks(hooks []func() error) error {
 
 // snapshot handles the common part of the snapshotting process.
 func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time.Time, stateful bool) error {
+	// Refuse while the instance is moved or deleted; reserved first so a failed snapshot is cleaned up before a move.
+	release, err := operationlock.ReserveSnapshotChange(inst.Project().Name, inst.Name())
+	if err != nil {
+		return err
+	}
+
+	defer release()
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
