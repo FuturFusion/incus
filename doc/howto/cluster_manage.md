@@ -83,8 +83,10 @@ You can also set `cluster.evacuate` to `stop` on the instance and evacuate witho
 
 Each project is evacuated independently of the others.
 If {config:option}`instance-boot:boot.stop.priority`, {config:option}`instance-boot:boot.autostart.priority` or {config:option}`instance-boot:boot.autostart.delay` is set on an instance of a project that gets stopped or started, the evacuation honors them for that project.
-Those instances are first all stopped following `boot.stop.priority`, then moved and started in the same order as when the server starts up.
-Instances that are live migrated or aren't running aren't part of that order.
+Running instances that need to be stopped are first stopped following `boot.stop.priority`.
+Then the instances selected to move and start on another server are processed in the same order as when the server starts up.
+This includes stopped instances selected for migration that would be started when the server starts up (see {config:option}`instance-boot:boot.autostart`).
+Running instances selected for `live-migrate` or `refresh-migrate` and stopped instances not selected for startup aren't part of that order.
 Otherwise, all instances of the project are processed in parallel.
 
 When the evacuated server is available again, use the [`incus cluster restore`](incus_cluster_restore.md) command to move the server back into a normal running state.
