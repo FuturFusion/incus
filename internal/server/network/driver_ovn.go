@@ -4341,6 +4341,11 @@ func (n *ovn) logicalRouterPolicySetup(ovnnb *networkOVN.NB, excludePeers ...int
 
 // logicalRouterPolicySetupExcludingNetworks applies the router policies without the policies of the networks in excludeNetworks.
 func (n *ovn) logicalRouterPolicySetupExcludingNetworks(ovnnb *networkOVN.NB, excludeNetworks []int64, excludePeers ...int64) error {
+	return n.logicalRouterPolicySetupWithPeerNetwork(ovnnb, nil, excludeNetworks, excludePeers...)
+}
+
+// logicalRouterPolicySetupWithPeerNetwork applies the router policies, listing the networks of peerNetwork's router as peerNetwork sees them.
+func (n *ovn) logicalRouterPolicySetupWithPeerNetwork(ovnnb *networkOVN.NB, peerNetwork *ovn, excludeNetworks []int64, excludePeers ...int64) error {
 	extRouterPort := n.getRouterExtPortName()
 
 	// The logical router is shared with any child networks, so its policies are always applied as a whole.
@@ -4392,8 +4397,13 @@ func (n *ovn) logicalRouterPolicySetupExcludingNetworks(ovnnb *networkOVN.NB, ex
 			return nil // Don't setup rules for this peer network connection.
 		}
 
-		// The peer routes every network sharing its logical router.
-		targetRelated, err := targetOVNNet.relatedNetworks()
+		// The peer routes every network sharing its logical router, including peerNetwork while its creation is in progress.
+		routeSource := targetOVNNet
+		if peerNetwork != nil && peerNetwork.getRouterOwnerID() == targetOVNNet.ID() {
+			routeSource = peerNetwork
+		}
+
+		targetRelated, err := routeSource.relatedNetworks()
 		if err != nil {
 			return err
 		}
@@ -9085,12 +9095,12 @@ func (n *ovn) localPeerCreate(peer api.NetworkPeersPost) error {
 		return errors.New("Target network is not ovn interface type")
 	}
 
-	opts, err := n.peerGetLocalOpts()
+	opts, err := n.peerGetLocalOpts(n)
 	if err != nil {
 		return err
 	}
 
-	err = n.peerSetup(n.ovnnb, targetOVNNet, *opts)
+	err = n.peerSetup(n.ovnnb, targetOVNNet, *opts, n)
 	if err != nil {
 		return err
 	}
@@ -9575,25 +9585,26 @@ func (n *ovn) peerRebuild() error {
 		return err
 	}
 
-	opts, err := owner.peerGetLocalOpts()
+	// We may not be listed as sharing the router while our own creation is in progress, so the routes follow our view.
+	opts, err := owner.peerGetLocalOpts(n)
 	if err != nil {
 		return err
 	}
 
 	return owner.forPeers(func(targetOVNNet *ovn) error {
-		return owner.peerSetup(owner.ovnnb, targetOVNNet, *opts)
+		return owner.peerSetup(owner.ovnnb, targetOVNNet, *opts, n)
 	})
 }
 
-// peerGetLocalOpts returns peering options prefilled with local router config and the routes to the local networks.
+// peerGetLocalOpts returns peering options prefilled with local router config and the routes to the local networks as seen by routeSource.
 // It can then be modified with the target peering network options.
-func (n *ovn) peerGetLocalOpts() (*networkOVN.OVNRouterPeering, error) {
+func (n *ovn) peerGetLocalOpts(routeSource *ovn) (*networkOVN.OVNRouterPeering, error) {
 	localRouterPortMAC, err := n.getRouterMAC()
 	if err != nil {
 		return nil, fmt.Errorf("Failed getting router MAC address: %w", err)
 	}
 
-	targetRouterRoutes, err := n.peerRoutes()
+	targetRouterRoutes, err := routeSource.peerRoutes()
 	if err != nil {
 		return nil, err
 	}
@@ -9632,8 +9643,8 @@ func (n *ovn) peerGetLocalOpts() (*networkOVN.OVNRouterPeering, error) {
 }
 
 // peerSetup applies the network peering configuration to both networks.
-// Accepts an OVN client, a target OVN network, and a set of OVNRouterPeering options pre-filled with local config.
-func (n *ovn) peerSetup(ovnnb *networkOVN.NB, targetOVNNet *ovn, opts networkOVN.OVNRouterPeering) error {
+// Accepts an OVN client, a target OVN network, a set of OVNRouterPeering options pre-filled with local config, and the network whose view lists the local networks.
+func (n *ovn) peerSetup(ovnnb *networkOVN.NB, targetOVNNet *ovn, opts networkOVN.OVNRouterPeering, routeSource *ovn) error {
 	targetRouterMAC, err := targetOVNNet.getRouterMAC()
 	if err != nil {
 		return fmt.Errorf("Failed getting target router MAC address: %w", err)
@@ -9675,7 +9686,7 @@ func (n *ovn) peerSetup(ovnnb *networkOVN.NB, targetOVNNet *ovn, opts networkOVN
 		opts.TargetRouterPortIPs = append(opts.TargetRouterPortIPs, *routerIntPortIPv6Net)
 	}
 
-	err = targetOVNNet.logicalRouterPolicySetup(n.ovnnb)
+	err = targetOVNNet.logicalRouterPolicySetupWithPeerNetwork(n.ovnnb, routeSource, nil)
 	if err != nil {
 		return fmt.Errorf("Failed applying target router security policy: %w", err)
 	}
