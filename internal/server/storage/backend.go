@@ -90,6 +90,9 @@ var (
 
 	// offlineNBDSocketTimeout bounds the wait for the socket and errors delayed by driver cleanup.
 	offlineNBDSocketTimeout = 30 * time.Second
+
+	// nbdRootDiskLockTimeout bounds how long a root-disk NBD export waits for the instance's NBD lock.
+	nbdRootDiskLockTimeout = 30 * time.Second
 )
 
 // instanceDiskVolumeEffectiveFields fields from the instance disks that are applied to the volume's effective
@@ -12504,7 +12507,8 @@ func (b *backend) GetInstanceNBD(inst instance.Instance, writable bool) (net.Con
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
 	vol := b.GetVolume(drivers.VolumeTypeVM, drivers.ContentTypeBlock, volStorageName, nil)
 
-	unlock, err := nbdOperationLock(inst.Project().Name, inst.Name())
+	// The previous export of the instance may still be tearing down, so wait for it.
+	unlock, err := NBDOperationLock(inst.Project().Name, inst.Name(), nbdRootDiskLockTimeout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -12514,7 +12518,13 @@ func (b *backend) GetInstanceNBD(inst instance.Instance, writable bool) (net.Con
 
 	reverter.Add(func() { unlock() })
 
-	if !inst.IsRunning() {
+	// The instance may have started while we waited for the previous export to disconnect.
+	running := inst.IsRunning()
+	if writable && running {
+		return nil, nil, errors.New("Writable NBD requires the instance be stopped")
+	}
+
+	if !running {
 		b.logger.Debug("NBD connection (offline mode)")
 		conn, disconnect, err := b.connectOfflineNBD(vol, writable)
 		if err != nil {

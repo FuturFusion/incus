@@ -342,23 +342,40 @@ func (c *cmdLowLevelNBD) run(cmd *cobra.Command, args []string) error {
 			fmt.Printf(i18n.G("NBD client connected %q")+"\n", nConn.RemoteAddr())
 			defer fmt.Printf(i18n.G("NBD client disconnected %q")+"\n", nConn.RemoteAddr())
 
+			// Hold the lock through startup so waiters see whether the session was created.
 			connMu.Lock()
 			reuse := activeConns > 0
-			activeConns++
-			connMu.Unlock()
+			if reuse {
+				activeConns++
+				connMu.Unlock()
+			}
+
+			// Get a connection to the NBD session.
+			conn, err := d.GetInstanceNBDConn(instanceName, incus.InstanceNBDArgs{Reuse: reuse})
+			if !reuse {
+				if err == nil {
+					activeConns++
+				}
+
+				connMu.Unlock()
+			}
+
+			if err != nil {
+				if reuse {
+					connMu.Lock()
+					activeConns--
+					connMu.Unlock()
+				}
+
+				fmt.Printf(i18n.G("NBD connection failed: %v")+"\n", err)
+				return
+			}
 
 			defer func() {
 				connMu.Lock()
 				activeConns--
 				connMu.Unlock()
 			}()
-
-			// Get a connection to the NBD session.
-			conn, err := d.GetInstanceNBDConn(instanceName, incus.InstanceNBDArgs{Reuse: reuse})
-			if err != nil {
-				fmt.Printf(i18n.G("NBD connection failed: %v")+"\n", err)
-				return
-			}
 
 			defer func() { _ = conn.Close() }()
 
