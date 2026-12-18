@@ -21,6 +21,7 @@ import (
 
 	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
 	"github.com/lxc/incus/v7/internal/server/db"
+	serverDevice "github.com/lxc/incus/v7/internal/server/device"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
@@ -129,6 +130,8 @@ type bug107Arguments struct {
 	Active   bool             `json:"active"`
 	Image    string           `json:"image-node-name"`
 	Backing  any              `json:"backing"`
+	DataFile map[string]any   `json:"data-file"`
+	Drive    string           `json:"drive"`
 
 	// Migration setup, parsed for issue 159.
 	Capabilities []struct {
@@ -732,7 +735,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 	args := command.Arguments
 	switch command.Execute {
-	case "qmp_capabilities", "query-version", "remove-fd", "set-action":
+	case "qmp_capabilities", "query-version", "remove-fd", "set-action", "object-add":
 		return map[string]any{}, nil
 	case "migrate-set-capabilities":
 		if m.capabilities == nil {
@@ -766,7 +769,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		m.activateNode(args.NodeName)
 		return map[string]any{}, nil
-	case "query-block-exports":
+	case "query-block-exports", "query-iothreads":
 		return []map[string]any{}, nil
 	case "query-block":
 		result := []map[string]any{}
@@ -795,10 +798,48 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		return map[string]any{}, nil
 	case "add-fd":
 		return map[string]int{"fdset-id": 99, "fd": 7}, nil
+	case "device_add":
+		if args.Drive != "" {
+			if m.devices == nil {
+				m.devices = map[string]string{}
+			}
+
+			m.devices[args.ID] = args.Drive
+		}
+
+		return map[string]any{}, nil
 	case "blockdev-add":
 		_, exists := m.nodes[args.NodeName]
 		if exists {
 			return nil, fmt.Errorf("Duplicate node name %q", args.NodeName)
+		}
+
+		if args.DataFile != nil {
+			dataName, ok := args.DataFile["node-name"].(string)
+			if !ok {
+				for number := 1; ; number++ {
+					dataName = fmt.Sprintf("#issue64-data-%d", number)
+					_, exists = m.nodes[dataName]
+					if !exists && dataName != args.NodeName {
+						break
+					}
+				}
+			}
+
+			_, exists = m.nodes[dataName]
+			if exists || dataName == args.NodeName {
+				return nil, fmt.Errorf("Duplicate node name %q", dataName)
+			}
+
+			node := m.addDisk(args.NodeName, "file")
+			m.nodes[dataName] = &bug107Node{
+				name:   dataName,
+				driver: fmt.Sprint(args.DataFile["driver"]),
+				file:   fmt.Sprintf("rbd:%s/%s", args.DataFile["pool"], args.DataFile["image"]),
+			}
+
+			node.dataFile = dataName
+			return map[string]any{}, nil
 		}
 
 		m.addDisk(args.NodeName, "file")
@@ -1396,6 +1437,210 @@ func bug107FakeQemuImg(t *testing.T) {
 	}
 
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// issue64AttachRBDDataFile attaches the root disk as a metadata image with an RBD data file through the real attach hook.
+func issue64AttachRBDDataFile(t *testing.T, d *qemu, model *bug107Monitor) {
+	t.Helper()
+
+	dir := t.TempDir()
+	err := os.WriteFile(filepath.Join(dir, "ceph"), []byte("#!/bin/sh\nprintf '%s\\n' none\n"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+
+	metadataPath := filepath.Join(dir, "root.qcow2")
+	err = os.WriteFile(metadataPath, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hook, err := d.addDriveConfig(nil, nil, deviceConfig.MountEntryItem{
+		DevName:      "root",
+		DevPath:      metadataPath,
+		DataFilePath: serverDevice.DiskGetRBDFormat("ceph", "admin", "pool", "virtual-machine_v"),
+		TargetPath:   "/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = hook(monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	root := d.blockNodeName("root")
+	dataName := derivedBlockNodeName(root, "raw")
+	for _, command := range model.commands {
+		if command.Execute != "blockdev-add" || command.Arguments.NodeName != root {
+			continue
+		}
+
+		dataFile := command.Arguments.DataFile
+		if dataFile == nil || dataFile["driver"] != "rbd" || dataFile["node-name"] != dataName {
+			t.Errorf("Root data file = %#v, want driver rbd and node name %q", dataFile, dataName)
+		}
+
+		return
+	}
+
+	t.Error("Root blockdev-add was not recorded")
+}
+
+// TestIssue64RBDDataChildRepair repairs the persistent dirty bitmaps of a metadata image whose data file is an RBD image.
+func TestIssue64RBDDataChildRepair(t *testing.T) {
+	bug107FakeQemuImg(t)
+
+	ctx := context.Background()
+	tx, cleanup := db.NewTestClusterTx(t)
+	t.Cleanup(cleanup)
+	globalConfig, err := clusterConfig.Load(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, operation := range []string{"storage-move", "merge"} {
+		t.Run(operation, func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			d.state.GlobalConfig = globalConfig
+			root := d.blockNodeName("root")
+			overlay := ephemeralSnapshotName(root)
+
+			err := os.MkdirAll(d.Path(), 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			issue64AttachRBDDataFile(t, d, model)
+
+			model.mu.Lock()
+			rootNode := model.nodes[root]
+			rootNode.bitmap = true
+			rootNode.persistent = true
+			model.mu.Unlock()
+
+			switch operation {
+			case "storage-move":
+				reached := errors.New("Storage transfer reached")
+				pool := &bug107Pool{check: func() error {
+					model.mu.Lock()
+					defer model.mu.Unlock()
+
+					_, exists := model.nodes[overlay]
+					if !exists {
+						return errors.New("No temporary snapshot before the storage transfer")
+					}
+
+					if rootNode.damaged {
+						return errors.New("Storage transfer preceded the bitmap repair")
+					}
+
+					reopens := bug107Commands(model.commands, "blockdev-reopen")
+					want := []map[string]any{bug107Options(root, rootNode.protocol, derivedBlockNodeName(root, "raw"))}
+					if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, want) {
+						return fmt.Errorf("Reopens = %#v, want one reopen with %#v", reopens, want)
+					}
+
+					snapshots := bug107Commands(model.commands, "blockdev-snapshot")
+					if len(snapshots) != 1 || snapshots[0].Arguments.Node != root || snapshots[0].Arguments.Overlay != overlay {
+						return fmt.Errorf("Expected one snapshot of %q into %q: %#v", root, overlay, snapshots)
+					}
+
+					snapshotIndex := slices.IndexFunc(model.commands, func(command bug107Command) bool {
+						return command.Execute == "blockdev-snapshot"
+					})
+					reopenIndex := slices.IndexFunc(model.commands, func(command bug107Command) bool {
+						return command.Execute == "blockdev-reopen"
+					})
+					if snapshotIndex >= reopenIndex {
+						return errors.New("Bitmap repair did not follow the temporary snapshot")
+					}
+
+					commits := bug107Commands(model.commands, "block-commit")
+					if len(commits) != 0 {
+						return fmt.Errorf("Commit preceded the storage transfer: %#v", commits)
+					}
+
+					return reached
+				}}
+
+				committed := false
+				err = d.migrateSendLive(ctx, pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+				if !errors.Is(err, reached) {
+					t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
+				}
+
+			case "merge":
+				model.mu.Lock()
+				model.addDisk(overlay, "file")
+				model.mu.Unlock()
+
+				monitor, err := d.qmpConnect()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = monitor.BlockDevSnapshot(root, overlay)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				model.mu.Lock()
+				damaged := rootNode.damaged
+				model.mu.Unlock()
+				if !damaged {
+					t.Fatal("Snapshot did not damage the persistent bitmap")
+				}
+
+				err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				model.mu.Lock()
+				defer model.mu.Unlock()
+				reopens := bug107Commands(model.commands, "blockdev-reopen")
+				want := []map[string]any{bug107Options(root, rootNode.protocol, derivedBlockNodeName(root, "raw"))}
+				if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, want) {
+					t.Fatalf("Reopens = %#v, want one reopen with %#v", reopens, want)
+				}
+
+				commits := bug107Commands(model.commands, "block-commit")
+				if len(commits) != 1 || commits[0].Arguments.Base != root || commits[0].Arguments.Top != "" {
+					t.Fatalf("Expected an active commit into %q: %#v", root, commits)
+				}
+
+				reopenIndex := slices.IndexFunc(model.commands, func(command bug107Command) bool {
+					return command.Execute == "blockdev-reopen"
+				})
+				commitIndex := slices.IndexFunc(model.commands, func(command bug107Command) bool {
+					return command.Execute == "block-commit"
+				})
+				if reopenIndex >= commitIndex {
+					t.Error("Reopen did not precede commit")
+				}
+
+				if rootNode.damaged {
+					t.Error("Persistent bitmap was not repaired")
+				}
+
+				_, exists := model.nodes[overlay]
+				if exists {
+					t.Error("Successfully merged overlay was retained")
+				}
+			}
+		})
+	}
 }
 
 // TestBug107StorageMoveRepairsBitmapsBeforeTransfer checks bitmap repairs before a live storage move transfers data.

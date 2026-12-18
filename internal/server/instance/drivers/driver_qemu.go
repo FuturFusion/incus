@@ -7004,6 +7004,9 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 
 					dataDev["key-secret"] = secretID
 
+					// QEMU opens RBD data files itself, so give the child the name a sent data file is known by.
+					dataDev["node-name"] = derivedBlockNodeName(nodeName, "raw")
+
 					// Let the system-configured rbd cache take effect.
 					dataDev["cache"] = map[string]any{
 						"direct":   false,
@@ -14999,9 +15002,22 @@ func (d *qemu) qcow2ReopenOptions(monitor *qmp.Monitor, nodeName string, backing
 
 	if file.DataFile != "" {
 		// The image records the data file it was created with, keep the one it was opened with.
-		dataNode, err := monitor.GetFDSetBlockNode(derivedBlockNodeName(nodeName, "raw"))
+		dataName := derivedBlockNodeName(nodeName, "raw")
+		dataNode, err := monitor.GetFDSetBlockNode(dataName)
 		if err != nil {
 			return nil, err
+		}
+
+		// RBD data children have a node name instead of an fd set.
+		if dataNode == "" {
+			names, err := monitor.QueryNamedBlockNodes()
+			if err != nil {
+				return nil, err
+			}
+
+			if slices.Contains(names, dataName) {
+				dataNode = dataName
+			}
 		}
 
 		// An older data-file name may belong to another disk, so never use it in that case.
