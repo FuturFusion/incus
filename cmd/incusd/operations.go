@@ -156,6 +156,26 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
 		return api.StatusErrorf(http.StatusForbidden, "Operation has no associated permission")
 	}
 
+	// Objects resolved by the operation's creator carry the resource's own project and cluster member.
+	objects := op.PermissionObjects()
+	if len(objects) > 0 {
+		checked := map[auth.Object]bool{}
+		for _, object := range objects {
+			if checked[object] {
+				continue
+			}
+
+			checked[object] = true
+
+			err := s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
 	projectName := op.Project()
 	if projectName == "" {
 		projectName = api.ProjectDefaultName

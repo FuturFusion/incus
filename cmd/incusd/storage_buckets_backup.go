@@ -506,7 +506,10 @@ func storagePoolBucketBackupsPost(d *Daemon, r *http.Request) response.Response 
 		resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", req.Name)}
 	}
 
-	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupCreate, resources, nil, do, nil, nil, r)
+	// The operation is authorized on the bucket's own identity: its project and, on a member-local pool, its member.
+	bucketObject := auth.ObjectStorageBucket(projectName, poolName, bucketName, storagePools.AuthorizationLocation(s, pool))
+
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupCreate, resources, nil, do, nil, nil, r, bucketObject)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -796,7 +799,10 @@ func storagePoolBucketBackupPost(d *Daemon, r *http.Request) response.Response {
 	resources["storage_buckets"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName)}
 	resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName)}
 
-	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRename, resources, nil, rename, nil, nil, r)
+	// The operation is authorized on the bucket's own identity: its project and, on a member-local pool, its member.
+	bucketObject := auth.ObjectStorageBucket(projectName, poolName, bucketName, storagePools.AuthorizationLocation(s, pool))
+
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRename, resources, nil, rename, nil, nil, r, bucketObject)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -931,7 +937,10 @@ func storagePoolBucketBackupDelete(d *Daemon, r *http.Request) response.Response
 	resources["storage_buckets"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName)}
 	resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName)}
 
-	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRemove, resources, nil, remove, nil, nil, r)
+	// The operation is authorized on the bucket's own identity: its project and, on a member-local pool, its member.
+	bucketObject := auth.ObjectStorageBucket(projectName, poolName, bucketName, storagePools.AuthorizationLocation(s, pool))
+
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRemove, resources, nil, remove, nil, nil, r, bucketObject)
 	if err != nil {
 		return response.InternalError(err)
 	}

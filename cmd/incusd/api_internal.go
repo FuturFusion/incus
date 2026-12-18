@@ -960,34 +960,7 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 	internalImportRootDevicePopulate(instancePoolName, backupConf.Container.Devices, backupConf.Container.ExpandedDevices, profiles)
 
 	// Override device.
-	currentDevices := db.ExpandInstanceDevices(deviceConfig.NewDevices(backupConf.Container.Devices), profiles)
-	for k, m := range deviceMap {
-		for key, value := range m {
-			if backupConf.Container.Devices[k] == nil {
-				// A device from the profiles starts from the device they supply, unless the override changes its type.
-				base := currentDevices[k]
-				if m["type"] != "" && m["type"] != base["type"] {
-					base = nil
-				}
-
-				backupConf.Container.Devices[k] = base.Clone()
-			}
-
-			if backupConf.Container.ExpandedDevices[k] == nil {
-				backupConf.Container.ExpandedDevices[k] = map[string]string{}
-			}
-
-			// An empty value unsets the key.
-			if value == "" {
-				delete(backupConf.Container.Devices[k], key)
-				delete(backupConf.Container.ExpandedDevices[k], key)
-				continue
-			}
-
-			backupConf.Container.Devices[k][key] = value
-			backupConf.Container.ExpandedDevices[k][key] = value
-		}
-	}
+	internalImportDeviceOverrides(backupConf.Container.Devices, backupConf.Container.ExpandedDevices, profiles, deviceMap)
 
 	// Override config.
 	for key, value := range configMap {
@@ -1157,6 +1130,38 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 
 	reverter.Success()
 	return nil
+}
+
+// internalImportDeviceOverrides applies an import's device overrides to the instance's local and expanded devices.
+func internalImportDeviceOverrides(devices map[string]map[string]string, expandedDevices map[string]map[string]string, profiles []api.Profile, overrides map[string]map[string]string) {
+	currentDevices := db.ExpandInstanceDevices(deviceConfig.NewDevices(devices), profiles)
+	for k, m := range overrides {
+		for key, value := range m {
+			if devices[k] == nil {
+				// A device from the profiles starts from the device they supply, unless the override changes its type.
+				base := currentDevices[k]
+				if m["type"] != "" && m["type"] != base["type"] {
+					base = nil
+				}
+
+				devices[k] = base.Clone()
+			}
+
+			if expandedDevices[k] == nil {
+				expandedDevices[k] = map[string]string{}
+			}
+
+			// An empty value unsets the key.
+			if value == "" {
+				delete(devices[k], key)
+				delete(expandedDevices[k], key)
+				continue
+			}
+
+			devices[k][key] = value
+			expandedDevices[k][key] = value
+		}
+	}
 }
 
 // internalImportRootDevicePopulate considers the local and expanded devices from backup.yaml as well as the

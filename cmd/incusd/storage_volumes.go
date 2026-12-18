@@ -3154,6 +3154,11 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 		return response.InternalError(err)
 	}
 
+	targetPool, err := storagePools.LoadByName(s, bInfo.Pool)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Copy reverter so far so we can use it inside run after this function has finished.
 	runReverter := reverter.Clone()
 
@@ -3161,18 +3166,13 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 		defer logger.WarnOnError(backupFile.Close, "Failed to close backup file")
 		defer runReverter.Fail()
 
-		pool, err := storagePools.LoadByName(s, bInfo.Pool)
-		if err != nil {
-			return err
-		}
-
 		// Check if the backup is optimized that the source pool driver matches the target pool driver.
-		if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
-			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+		if *bInfo.OptimizedStorage && targetPool.Driver().Info().Name != bInfo.Backend {
+			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, targetPool.Driver().Info().Name)
 		}
 
 		// Dump tarball to storage.
-		err = pool.CreateCustomVolumeFromBackup(*bInfo, backupFile, backup.DefaultBackupPrefix, nil)
+		err := targetPool.CreateCustomVolumeFromBackup(*bInfo, backupFile, backup.DefaultBackupPrefix, nil)
 		if err != nil {
 			return fmt.Errorf("Create custom volume from backup: %w", err)
 		}
@@ -3184,7 +3184,10 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	resources := map[string][]api.URL{}
 	resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", bInfo.Pool, "volumes", string(bInfo.Type), bInfo.Name)}
 
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.CustomVolumeBackupRestore, resources, nil, run, nil, nil, r)
+	// The operation is authorized on the new volume's own identity: its project and, on a member-local pool, its member.
+	volumeObject := auth.ObjectStorageVolume(bInfo.Project, bInfo.Pool, string(bInfo.Type), bInfo.Name, storagePools.AuthorizationLocation(s, targetPool))
+
+	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.CustomVolumeBackupRestore, resources, nil, run, nil, nil, r, volumeObject)
 	if err != nil {
 		return response.InternalError(err)
 	}

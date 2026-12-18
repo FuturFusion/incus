@@ -127,6 +127,15 @@ func CreateSnapshotMountpoint(snapshotMountpoint string, snapshotsSymlinkTarget 
 	return nil
 }
 
+// AuthorizationLocation returns the local member for a member-local pool in a cluster, the location the authorizer uses.
+func AuthorizationLocation(s *state.State, pool Pool) string {
+	if s.ServerClustered && !pool.Driver().Info().Remote {
+		return s.ServerName
+	}
+
+	return ""
+}
+
 // UsedBy returns list of API resources using storage pool. Accepts firstOnly argument to indicate that only the
 // first resource using network should be returned. This can help to quickly check if the storage pool is in use.
 // If memberSpecific is true, then the search is restricted to volumes that belong to this member or belong to

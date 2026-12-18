@@ -160,7 +160,10 @@ func storagePoolVolumeTypeRebuildPost(d *Daemon, r *http.Request) response.Respo
 	resources := map[string][]api.URL{}
 	resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "volumes", volumeTypeName, volumeName)}
 
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeRebuild, resources, nil, run, nil, nil, r)
+	// The operation is authorized on the volume's own identity: its project and, on a member-local pool, its member.
+	volumeObject := auth.ObjectStorageVolume(volumeProjectName, poolName, volumeTypeName, volumeName, storagePools.AuthorizationLocation(s, pool))
+
+	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeRebuild, resources, nil, run, nil, nil, r, volumeObject)
 	if err != nil {
 		return response.InternalError(err)
 	}

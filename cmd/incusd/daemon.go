@@ -2428,30 +2428,7 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string, tl
 				return err
 			}
 
-			err = query.Scan(ctx, tx.Tx(), "SELECT storage_volumes.name, storage_volumes.type, storage_pools.name, projects.name, nodes.name FROM storage_volumes JOIN projects ON projects.id=storage_volumes.project_id JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id LEFT JOIN nodes ON storage_volumes.node_id=nodes.id", func(scan func(dest ...any) error) error {
-				var storageVolumeName string
-				var storageVolumeType int
-				var storageVolumeLocation sql.NullString
-				var storagePoolName string
-				var projectName string
-				err := scan(&storageVolumeName, &storageVolumeType, &storagePoolName, &projectName, &storageVolumeLocation)
-				if err != nil {
-					return err
-				}
-
-				storageVolumeTypeName, err := db.StoragePoolVolumeTypeToName(storageVolumeType)
-				if err != nil {
-					return err
-				}
-
-				var location string
-				if d.serverClustered && storageVolumeType != db.StoragePoolVolumeTypeContainer && storageVolumeType != db.StoragePoolVolumeTypeVM && storageVolumeLocation.Valid {
-					location = storageVolumeLocation.String
-				}
-
-				resources.StoragePoolVolumeObjects = append(resources.StoragePoolVolumeObjects, auth.ObjectStorageVolume(projectName, storagePoolName, storageVolumeTypeName, storageVolumeName, location))
-				return nil
-			})
+			resources.StoragePoolVolumeObjects, err = storageVolumeAuthorizationObjects(ctx, tx, d.serverClustered)
 			if err != nil {
 				return err
 			}
@@ -2488,6 +2465,41 @@ func (d *Daemon) setupOpenFGA(apiURL string, apiToken string, storeID string, tl
 	}
 
 	return auth.LoadAuthorizer(d.shutdownCtx, auth.DriverOpenFGA, logger.Log, d.clientCerts, auth.WithConfig(config), auth.WithResourcesFunc(refreshResources))
+}
+
+// storageVolumeAuthorizationObjects returns the authorization objects of all volumes, with the member of member-local ones.
+func storageVolumeAuthorizationObjects(ctx context.Context, tx *db.ClusterTx, clustered bool) ([]auth.Object, error) {
+	var objects []auth.Object
+
+	err := query.Scan(ctx, tx.Tx(), "SELECT storage_volumes.name, storage_volumes.type, storage_pools.name, projects.name, nodes.name FROM storage_volumes JOIN projects ON projects.id=storage_volumes.project_id JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id LEFT JOIN nodes ON storage_volumes.node_id=nodes.id", func(scan func(dest ...any) error) error {
+		var storageVolumeName string
+		var storageVolumeType int
+		var storageVolumeLocation sql.NullString
+		var storagePoolName string
+		var projectName string
+		err := scan(&storageVolumeName, &storageVolumeType, &storagePoolName, &projectName, &storageVolumeLocation)
+		if err != nil {
+			return err
+		}
+
+		storageVolumeTypeName, err := db.StoragePoolVolumeTypeToName(storageVolumeType)
+		if err != nil {
+			return err
+		}
+
+		var location string
+		if clustered && storageVolumeLocation.Valid {
+			location = storageVolumeLocation.String
+		}
+
+		objects = append(objects, auth.ObjectStorageVolume(projectName, storagePoolName, storageVolumeTypeName, storageVolumeName, location))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return objects, nil
 }
 
 // Syslog listener.

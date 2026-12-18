@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -113,6 +114,9 @@ type Operation struct {
 	// Metadata entries that later replacements of the metadata keep.
 	keptMetadata map[string]any
 
+	// Objects the operation's permission is checked on, as resolved by its creator.
+	permissionObjects []auth.Object
+
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     func(*Operation) error
 	onCancel  func(*Operation) error
@@ -131,7 +135,7 @@ type Operation struct {
 
 // OperationCreate creates a new operation and returns it. If it cannot be
 // created, it returns an error.
-func OperationCreate(s *state.State, projectName string, opClass OperationClass, opType operationtype.Type, opResources map[string][]api.URL, opMetadata any, onRun func(*Operation) error, onCancel func(*Operation) error, onConnect func(*Operation, *http.Request, http.ResponseWriter) error, r *http.Request) (*Operation, error) {
+func OperationCreate(s *state.State, projectName string, opClass OperationClass, opType operationtype.Type, opResources map[string][]api.URL, opMetadata any, onRun func(*Operation) error, onCancel func(*Operation) error, onConnect func(*Operation, *http.Request, http.ResponseWriter) error, r *http.Request, permissionObjects ...auth.Object) (*Operation, error) {
 	// Don't allow new operations when Incus is shutting down.
 	if s != nil && errors.Is(s.ShutdownCtx.Err(), context.Canceled) {
 		return nil, errors.New("Incus is shutting down")
@@ -143,6 +147,7 @@ func OperationCreate(s *state.State, projectName string, opClass OperationClass,
 	op.id = uuid.New().String()
 	op.description = opType.Description()
 	op.objectType, op.entitlement = opType.Permission()
+	op.permissionObjects = slices.Clone(permissionObjects)
 	op.dbOpType = opType
 	op.class = opClass
 	op.createdAt = time.Now()
@@ -843,6 +848,11 @@ func (op *Operation) SetCanceler(canceler *cancel.HTTPRequestCanceller) {
 // Permission returns the operations auth.ObjectType and auth.Entitlement.
 func (op *Operation) Permission() (auth.ObjectType, auth.Entitlement) {
 	return op.objectType, op.entitlement
+}
+
+// PermissionObjects returns the objects the operation's permission is checked on, as given by its creator.
+func (op *Operation) PermissionObjects() []auth.Object {
+	return op.permissionObjects
 }
 
 // Project returns the operation project.

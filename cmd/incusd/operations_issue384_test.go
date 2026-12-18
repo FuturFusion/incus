@@ -267,6 +267,10 @@ func (s *issue384Suite) TestBucketRestore() {
 	s.Req.NoError(err)
 	s.Req.NoError(tw.Close())
 
+	// The restore loads its pool before creating the operation.
+	_, err = dbStoragePoolCreateAndUpdateCache(context.Background(), s.d.State(), "p", "", "mock", map[string]string{})
+	s.Req.NoError(err)
+
 	r := httptest.NewRequest(http.MethodPost, "/1.0/storage-pools/p/buckets", nil)
 	resp := createStoragePoolBucketFromBackup(s.d.State(), r, api.ProjectDefaultName, api.ProjectDefaultName, bytes.NewReader(buf.Bytes()), "p", "")
 	s.Req.Equal(http.StatusAccepted, resp.Code())

@@ -343,13 +343,8 @@ func storagePoolBucketsGet(d *Daemon, r *http.Request) response.Response {
 			location = bucket.Location
 		}
 
-		// In all-projects mode each bucket must be checked against its own project.
-		objectProjectName := requestProjectName
-		if allProjects {
-			objectProjectName = bucket.Project
-		}
-
-		if !userHasPermission(auth.ObjectStorageBucket(objectProjectName, poolName, bucket.Name, location)) {
+		// Each bucket is checked against its own project, the one it is registered in.
+		if !userHasPermission(auth.ObjectStorageBucket(bucket.Project, poolName, bucket.Name, location)) {
 			continue
 		}
 
@@ -405,12 +400,7 @@ func storagePoolBucketsGet(d *Daemon, r *http.Request) response.Response {
 					location = filteredDBBuckets[i].Location
 				}
 
-				objectProjectName := requestProjectName
-				if allProjects {
-					objectProjectName = filteredDBBuckets[i].Project
-				}
-
-				canEdit := userHasEditPermission(auth.ObjectStorageBucket(objectProjectName, poolName, bucket.Name, location))
+				canEdit := userHasEditPermission(auth.ObjectStorageBucket(filteredDBBuckets[i].Project, poolName, bucket.Name, location))
 
 				fullBucket, err := getBucketFull(r.Context(), s, pool, filteredDBBuckets[i].ID, *bucket, canEdit)
 				if err != nil {
@@ -610,7 +600,7 @@ func storagePoolBucketGet(d *Daemon, r *http.Request) response.Response {
 
 		// S3 keys are only returned to callers allowed to edit the bucket.
 		var canEdit bool
-		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageBucket(request.ProjectParam(r), poolName, bucketName, location), auth.EntitlementCanEdit)
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageBucket(bucketProjectName, poolName, bucketName, location), auth.EntitlementCanEdit)
 		if err == nil {
 			canEdit = true
 		} else if !api.StatusErrorCheck(err, http.StatusForbidden) {
@@ -1781,18 +1771,18 @@ func createStoragePoolBucketFromBackup(s *state.State, r *http.Request, requestP
 		"pool":    bInfo.Pool,
 	})
 
+	targetPool, err := storagePools.LoadByName(s, bInfo.Pool)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	runRevert := reverter.Clone()
 
 	run := func(op *operations.Operation) error {
 		defer logger.WarnOnError(backupFile.Close, "Failed to close backup file")
 		defer runRevert.Fail()
 
-		pool, err := storagePools.LoadByName(s, bInfo.Pool)
-		if err != nil {
-			return err
-		}
-
-		err = pool.CreateBucketFromBackup(*bInfo, backupFile, nil)
+		err := targetPool.CreateBucketFromBackup(*bInfo, backupFile, nil)
 		if err != nil {
 			return fmt.Errorf("Create storage bucket from backup: %w", err)
 		}
@@ -1804,7 +1794,10 @@ func createStoragePoolBucketFromBackup(s *state.State, r *http.Request, requestP
 	resources := map[string][]api.URL{}
 	resources["storage_buckets"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", bInfo.Pool, "buckets", bInfo.Name)}
 
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.BucketBackupRestore, resources, nil, run, nil, nil, r)
+	// The operation is authorized on the new bucket's own identity: its project and, on a member-local pool, its member.
+	bucketObject := auth.ObjectStorageBucket(bInfo.Project, bInfo.Pool, bInfo.Name, storagePools.AuthorizationLocation(s, targetPool))
+
+	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.BucketBackupRestore, resources, nil, run, nil, nil, r, bucketObject)
 	if err != nil {
 		return response.InternalError(err)
 	}

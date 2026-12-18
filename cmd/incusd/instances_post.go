@@ -1304,6 +1304,12 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		return response.InternalError(err)
 	}
 
+	// Refuse before unpacking a disk that would name a pool or volume other than where its data is restored.
+	err = validateBackupImportDevices(s, *bInfo)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	// Copy reverter so far so we can use it inside run after this function has finished.
 	runReverter := reverter.Clone()
 
@@ -1440,6 +1446,87 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 
 	reverter.Success()
 	return operations.OperationResponse(op)
+}
+
+// validateBackupImportDevices refuses an import whose root or dependent disks would name another pool or volume than their data.
+func validateBackupImportDevices(s *state.State, info backup.Info) error {
+	var profiles []api.Profile
+	err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		profiles, err = tx.GetProfiles(ctx, info.Project, info.Config.Container.Profiles)
+
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading profiles (%v) for instance: %w", strings.Join(info.Config.Container.Profiles, ", "), err)
+	}
+
+	devices := deviceConfig.NewDevices(info.Config.Container.Devices).CloneNative()
+	expandedDevices := deviceConfig.NewDevices(info.Config.Container.ExpandedDevices).CloneNative()
+	internalImportRootDevicePopulate(info.Pool, devices, expandedDevices, profiles)
+	internalImportDeviceOverrides(devices, expandedDevices, profiles, info.DeviceOverrides)
+	finalDevices := db.ExpandInstanceDevices(deviceConfig.NewDevices(devices), profiles)
+
+	rootName, rootDev, err := internalInstance.GetRootDiskDevice(finalDevices.CloneNative())
+	if err == nil && rootDev["pool"] != info.Pool {
+		return api.StatusErrorf(http.StatusBadRequest, "Root disk %q would use pool %q, but the instance is restored to pool %q; choose the pool with --storage instead of overriding the root disk's pool", rootName, rootDev["pool"], info.Pool)
+	}
+
+	// The storage side restores each dependent volume to its recorded pool and name, changed only by pool and source overrides.
+	devicesMap := map[backup.DependentVolumeRef]string{}
+	for devName, dev := range info.Config.Container.ExpandedDevices {
+		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
+			continue
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+		devicesMap[backup.DependentVolumeRef{Pool: dev["pool"], Name: volName}] = devName
+	}
+
+	for _, disk := range info.Config.DependentVolumes {
+		// Malformed and unattached entries are refused by the storage side.
+		if disk == nil || disk.Volume == nil || disk.Pool == nil {
+			continue
+		}
+
+		devName, ok := devicesMap[backup.DependentVolumeRef{Pool: disk.Pool.Name, Name: disk.Volume.Name}]
+		if !ok {
+			continue
+		}
+
+		// An override to another device type imports the instance without that disk on purpose.
+		override := info.DeviceOverrides[devName]
+		if override["type"] != "" && override["type"] != "disk" {
+			continue
+		}
+
+		target := backup.DependentVolumeRef{Pool: disk.Pool.Name, Name: disk.Volume.Name}
+		if override["pool"] != "" {
+			target.Pool = override["pool"]
+		}
+
+		if override["source"] != "" {
+			target.Name, _ = internalInstance.SplitVolumeSource(override["source"])
+		}
+
+		dev, ok := finalDevices[devName]
+		if !ok || dev["type"] != "disk" || dev["path"] == "/" {
+			binding := "no device"
+			if ok {
+				binding = fmt.Sprintf("a %q device", dev["type"])
+			}
+
+			return api.StatusErrorf(http.StatusBadRequest, "Dependent disk %q would get %s on this server, but its backup data would be restored to volume %q in pool %q; add a matching disk to the instance's profiles or with -d %s,type=disk -d %s,path=... -d %s,pool=%s -d %s,source=%s", devName, binding, target.Name, target.Pool, devName, devName, devName, target.Pool, devName, target.Name)
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+		if dev["pool"] != target.Pool || volName != target.Name {
+			return api.StatusErrorf(http.StatusBadRequest, "Dependent disk %q would use volume %q in pool %q, but its backup data would be restored to volume %q in pool %q; override the disk with -d %s,pool=%s -d %s,source=%s or use a profile that names that volume", devName, volName, dev["pool"], target.Name, target.Pool, devName, target.Pool, devName, target.Name)
+		}
+	}
+
+	return nil
 }
 
 // swagger:operation POST /1.0/instances instances instances_post
