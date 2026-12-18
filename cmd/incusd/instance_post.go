@@ -18,6 +18,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/db/warningtype"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
@@ -524,8 +525,11 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// Healing moves an instance away from an offline member even with stored backups, which stay on that member.
+	healRelocation := sourceMemberInfo != nil && sourceMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) && r.Context().Value(request.CtxProtocol) == "cluster" && isClusterNotification(r) && len(r.Header.Values(request.HeaderForwardedUsername)) == 0
+
 	// If the instance needs to move, make sure it doesn't have backups.
-	if req.Project != "" || (targetMemberInfo != nil && targetMemberInfo.Name != inst.Location()) {
+	if !healRelocation && (req.Project != "" || (targetMemberInfo != nil && targetMemberInfo.Name != inst.Location())) {
 		// Check if instance has backups.
 		var backups []string
 		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -552,7 +556,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		// Setup the instance move operation.
 		run := func(op *operations.Operation) error {
 			inst.SetOperation(op)
-			return migrateInstance(context.TODO(), s, inst, req, sourceMemberInfo, targetMemberInfo, targetGroupName, op, nil)
+			return migrateInstance(context.TODO(), s, inst, req, sourceMemberInfo, targetMemberInfo, targetGroupName, healRelocation, op, nil)
 		}
 
 		resources := map[string][]api.URL{}
@@ -608,7 +612,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 var errInstanceStorageInUse = errors.New("Instance storage may still be in use by another cluster member")
 
 // Perform the server-side migration.
-func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance, req api.InstancePost, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, targetGroupName string, op *operations.Operation, progressHandler func(newOp api.Operation)) error {
+func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance, req api.InstancePost, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, targetGroupName string, healRelocation bool, op *operations.Operation, progressHandler func(newOp api.Operation)) error {
 	if progressHandler == nil {
 		progressHandler = func(newOp api.Operation) {
 			_ = op.UpdateMetadata(newOp.Metadata)
@@ -626,8 +630,8 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		req.Live = false
 	}
 
-	// The stored backups stay on the source member, so the instance can't leave it.
-	if targetMemberInfo != nil && targetMemberInfo.Name != inst.Location() {
+	// The stored backups stay on the source member, so the instance can't leave it, unless healing moves it away.
+	if targetMemberInfo != nil && targetMemberInfo.Name != inst.Location() && !healRelocation {
 		err := checkMoveInstanceBackups(ctx, s, inst)
 		if err != nil {
 			return err
@@ -656,8 +660,18 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		return err
 	}
 
+	offlineRelocation := targetMemberInfo != nil && sourceMemberInfo != nil && sourceMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) && sourcePool.Driver().Info().Remote
+
+	// Healing only leaves stored backups behind when it moves the instance away from an offline member on shared storage.
+	if healRelocation && !offlineRelocation {
+		err = checkMoveInstanceBackups(ctx, s, inst)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Handle migration of an instance away from an offline server (on shared storage).
-	if targetMemberInfo != nil && sourceMemberInfo != nil && sourceMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) && sourcePool.Driver().Info().Remote {
+	if offlineRelocation {
 		// The offline member may still be running the instance.
 		locked, err := sourcePool.IsInstanceLocked(inst, nil)
 		if err != nil {
@@ -669,16 +683,38 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		}
 
 		// Update the database records.
+		var backups []string
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			err := tx.UpdateInstanceNode(ctx, inst.Project().Name, inst.Name(), inst.Name(), targetMemberInfo.Name, sourcePool.ID(), volDBType)
 			if err != nil {
 				return fmt.Errorf("Failed updating cluster member to %q for instance %q: %w", targetMemberInfo.Name, inst.Name(), err)
 			}
 
+			if !healRelocation {
+				return nil
+			}
+
+			backups, err = tx.GetInstanceBackups(ctx, inst.Project().Name, inst.Name())
+			if err != nil {
+				return fmt.Errorf("Failed listing stored backups of instance %q: %w", inst.Name(), err)
+			}
+
+			// A restore can't bring the instance back to its stored backups, so it stays where healing put it.
+			if len(backups) > 0 {
+				err = tx.DeleteInstanceConfigKey(ctx, int64(inst.ID()), "volatile.evacuate.origin")
+				if err != nil {
+					return fmt.Errorf("Failed removing evacuation origin of instance %q: %w", inst.Name(), err)
+				}
+			}
+
 			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("Failed to relink instance database data: %w", err)
+		}
+
+		if len(backups) > 0 {
+			warnStoredBackupsLeftBehind(s, inst, sourceMemberInfo.Name, targetMemberInfo.Name, backups)
 		}
 
 		// Import the instance into the storage.
@@ -1556,6 +1592,27 @@ func checkMoveInstanceBackups(ctx context.Context, s *state.State, inst instance
 	}
 
 	return nil
+}
+
+// warnStoredBackupsLeftBehind tells the operator that healing moved an instance away from its stored backups.
+func warnStoredBackupsLeftBehind(s *state.State, inst instance.Instance, sourceName string, targetName string, backups []string) {
+	names := make([]string, 0, len(backups))
+	for _, name := range backups {
+		_, backupName, _ := api.GetParentAndSnapshotName(name)
+		names = append(names, backupName)
+	}
+
+	logCtx := logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "source": sourceName, "target": targetName, "backups": strings.Join(names, ", ")}
+	logger.Warn("Moved instance away from its offline cluster member; its stored backups stay there", logCtx)
+
+	message := fmt.Sprintf("Moved from offline member %q; its stored backups (%s) stay on that member", sourceName, strings.Join(names, ", "))
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return tx.UpsertWarning(ctx, targetName, inst.Project().Name, dbCluster.TypeInstance, inst.ID(), warningtype.InstanceStoredBackupsLeftBehind, message)
+	})
+	if err != nil {
+		logCtx["err"] = err
+		logger.Warn("Failed to record the stored backups warning", logCtx)
+	}
 }
 
 // checkMoveDependentVolumeBackups refuses a move that would delete the stored backups of the instance's dependent volumes.

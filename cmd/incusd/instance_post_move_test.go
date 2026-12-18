@@ -214,7 +214,7 @@ func (s *instanceMoveTestSuite) TestMoveSameMemberRefusesSnapshotChanges() {
 	inst, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
 
-	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Fake copy refused")
 
 	result := <-results
@@ -273,7 +273,7 @@ func (s *instanceMoveTestSuite) TestMoveCopyUsesCurrentSourceConfig() {
 	bodies := make(chan []byte, 1)
 	s.startFakeMoveTarget(func(body []byte) { bodies <- body })
 
-	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Fake copy refused")
 
 	copyReq := api.InstancesPost{}
@@ -435,7 +435,7 @@ func (s *instanceMoveTestSuite) runSuccessfulMove(newName string) {
 	inst, tmpName, backups, req := s.prepareMove(newName)
 	st := s.d.State()
 
-	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.NoError(err)
 
 	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, newName)
@@ -480,7 +480,7 @@ func (s *instanceMoveTestSuite) TestMoveDeleteFailureRestoresBackups() {
 
 	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_source_delete BEFORE DELETE ON instances WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'Test source delete refused'); END", inst.ID()))
 
-	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Test source delete refused")
 	s.ErrorContains(err, "backup ownership restored")
 
@@ -506,7 +506,7 @@ func (s *instanceMoveTestSuite) TestMoveBackupRestoreFailureKeepsCopyOwnership()
 	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_source_delete BEFORE DELETE ON instances WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'Test source delete refused'); END", inst.ID()))
 	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_backup_restore BEFORE UPDATE OF instance_id ON instances_backups WHEN NEW.instance_id = %d AND OLD.instance_id != NEW.instance_id BEGIN SELECT RAISE(ABORT, 'Test backup restore refused'); END", inst.ID()))
 
-	moveErr := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	moveErr := migrateInstance(context.Background(), st, inst, req, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(moveErr, "Test source delete refused")
 	s.ErrorContains(moveErr, "Test backup restore refused")
 
@@ -531,7 +531,7 @@ func (s *instanceMoveTestSuite) TestMoveRenameFailureKeepsBackups() {
 
 	s.execSQL("CREATE TRIGGER refuse_final_rename BEFORE UPDATE OF name ON instances WHEN NEW.name = 'c1' BEGIN SELECT RAISE(ABORT, 'Test final rename refused'); END")
 
-	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Test final rename refused")
 
 	_, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
@@ -582,7 +582,7 @@ func (s *instanceMoveTestSuite) TestMoveSameMemberRefusesBackupCreation() {
 	inst, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
 
-	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Fake copy refused")
 
 	select {
@@ -681,14 +681,14 @@ func (s *instanceMoveTestSuite) TestMoveSameMemberRefusesActiveBackupCreation() 
 	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
 
-	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Instance is busy creating backups")
 	s.Empty(copied)
 
 	s.Req.NoError(finish())
 
 	// The finished creation released the source.
-	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Fake copy refused")
 	s.Len(copied, 1)
 }
@@ -741,7 +741,7 @@ func (s *instanceMoveTestSuite) TestMoveWithRenameRefusesStaleSnapshotChange() {
 	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
 
-	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Name: "c2", Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Name: "c2", Pool: "poolB", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.Req.ErrorContains(err, "Fake copy refused")
 
 	for _, err := range <-results {
@@ -781,7 +781,7 @@ func (s *instanceMoveTestSuite) TestMoveMemberRefusesStoredBackups() {
 
 	backups := s.seedMoveBackups(inst)
 	probe := &moveBackupStorageProbe{Instance: inst}
-	err = migrateInstance(context.Background(), st, probe, api.InstancePost{Migration: true}, nil, &db.NodeInfo{Name: "B"}, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), st, probe, api.InstancePost{Migration: true}, nil, &db.NodeInfo{Name: "B"}, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.requireStoredBackupsRefusal(err)
 	s.Zero(probe.calls)
 	s.requireMoveBackups(inst.Name(), inst.ID(), inst.Name(), backups)
@@ -804,7 +804,7 @@ func (s *instanceMoveTestSuite) TestMoveProjectRefusesStoredBackups() {
 	copied := make(chan struct{}, 1)
 	s.startFakeMoveTarget(func(_ []byte) { copied <- struct{}{} })
 
-	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Project: "p2", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Project: "p2", Migration: true}, nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 	s.requireStoredBackupsRefusal(err)
 	s.Empty(copied)
 	s.requireMoveBackups(inst.Name(), inst.ID(), inst.Name(), backups)
@@ -1108,7 +1108,7 @@ func (s *instanceMoveTestSuite) TestMoveRefusesDependentVolumeBackups() {
 			}
 
 			before := copyCount()
-			err := migrateInstance(ctx, st, inst, tc.req(volName), nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+			err := migrateInstance(ctx, st, inst, tc.req(volName), nil, nil, "", false, &operations.Operation{}, func(api.Operation) {})
 
 			if !tc.refused {
 				require.ErrorContains(err, "Fake copy refused")

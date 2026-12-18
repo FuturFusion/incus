@@ -60,6 +60,8 @@ const (
 	SELinuxNotAvailable
 	// InstanceForcedStop represents an instance that had to be forcefully stopped.
 	InstanceForcedStop
+	// InstanceStoredBackupsLeftBehind represents an instance that healing moved away from its stored backups.
+	InstanceStoredBackupsLeftBehind
 )
 
 // TypeNames associates a warning code to its name.
@@ -90,6 +92,7 @@ var TypeNames = map[Type]string{
 	UnableToUpdateClusterCertificate:  "Unable to update cluster certificate",
 	SELinuxNotAvailable:               "SELinux support has been disabled",
 	InstanceForcedStop:                "Instance forcefully stopped",
+	InstanceStoredBackupsLeftBehind:   "Instance moved away from its stored backups",
 }
 
 // Severity returns the severity of the warning type.
@@ -152,5 +155,5 @@ func (t Type) Severity() Severity {
 
 // SurvivesRestart returns whether the warning stays relevant across a daemon restart.
 func (t Type) SurvivesRestart() bool {
-	return t == InstanceForcedStop
+	return t == InstanceForcedStop || t == InstanceStoredBackupsLeftBehind
 }

@@ -102,7 +102,19 @@ Instances are automatically evacuated to other servers after the leader has mark
 Each healing run makes up to 5 attempts. If some instances can't be moved yet, for example because their storage is still in use,
 healing is retried every minute for as long as the server remains offline.
 
+Stored backups don't stop healing from relocating an instance on shared storage.
+An instance whose {config:option}`instance-miscellaneous:cluster.evacuate` setting doesn't let healing move it stays on the server, as before.
+The backups present when the instance is relocated remain in the offline server's local backup storage.
+They're lost if that server's disk is lost.
+These backups remain listed, but can't be exported or renamed through the API while the instance is located on another server, even after the old server returns.
+After the old server returns, recover the retained backups through direct access to its local backup storage.
+Healing logs a warning and records a persistent warning for each such instance, naming the server holding the retained backups.
+View these warnings with `incus warning list`, and the instance and the server holding its backups with `incus warning show <UUID>`.
+
 When the broken server is available again, you must manually restore it as if it had been manually evacuated.
+Restoring it doesn't move the instances with stored backups that healing relocated back.
+Later restores also leave them in place, even after their stored backups have been deleted.
+Move such an instance back explicitly if needed; that move is refused while it has stored backups.
 
 ```{note}
 This automatic cluster healing only applies to instances on shared storage and which don't use any local devices.

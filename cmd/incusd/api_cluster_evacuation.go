@@ -186,7 +186,7 @@ func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
 
 		progressHandler := evacuationProgressHandler(op, fmt.Sprintf("Migrating %q in project %q to %q", inst.Name(), inst.Project().Name, targetMemberInfo.Name))
 
-		err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", op, progressHandler)
+		err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", false, op, progressHandler)
 		if err != nil {
 			return fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
 		}
