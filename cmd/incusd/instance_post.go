@@ -1161,6 +1161,10 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			nearLiveRestart = true
 
 			nearLiveReverter.Add(func() {
+				// A failed restart's cleanup stop must not delete the instance the move gives back.
+				releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+				defer releaseStop()
+
 				err := inst.Start(false)
 				if err != nil {
 					logger.Error("Failed restarting instance after failed near-live migration", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
@@ -1340,7 +1344,10 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		if req.Project != "" {
 			// The instance runs on the target member now, so the source is only a left-over copy.
 			if inst.IsRunning() {
+				// Its delete below keeps the dependent volumes the target now uses, which an ephemeral instance's stop would not.
+				releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
 				err = inst.Stop(false)
+				releaseStop()
 				if err != nil {
 					return fmt.Errorf("Failed stopping instance on source member: %w", err)
 				}
@@ -1396,11 +1403,15 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// Start the target instance for a near-live migration onto shared storage.
 		if nearLiveRestart {
-			startOp, err := target.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
-			if err == nil {
-				err = startOp.Wait()
-			}
+			// The instance only lives on the target now, so a failed start must not delete it.
+			err := instanceKeepEphemeral(target, inst.Name(), func() error {
+				startOp, err := target.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
+				if err != nil {
+					return err
+				}
 
+				return startOp.Wait()
+			})
 			if err != nil {
 				return fmt.Errorf("Failed starting instance on target member: %w", err)
 			}

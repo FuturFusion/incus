@@ -980,6 +980,9 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	// Unlock on return
 	defer op.Done(nil)
 
+	// Decided now, as the caller marking the stop may return before the cleanup below completes.
+	migrationStop := d.isMigrationStop(op)
+
 	// Set operation if missing.
 	if d.op == nil {
 		d.op = op.GetOperation()
@@ -1118,6 +1121,8 @@ func (d *qemu) runStopHook(target string, reason string) error {
 		}
 
 		d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceRestarted.Event(d, nil))
+	} else if d.ephemeral && migrationStop {
+		d.logger.Info("Keeping stopped ephemeral instance, its stop is a step of a migration")
 	} else if d.ephemeral {
 		// Destroy ephemeral virtual machines.
 		err = d.delete(true, true)

@@ -25,6 +25,51 @@ func nearLiveMoveDeleteSnapshot(server incus.InstanceServer, instName string, sn
 	}
 }
 
+// nearLiveMoveKeepEphemeral runs fn, which may stop the instance, with its ephemeral flag cleared so that the stop keeps it.
+func nearLiveMoveKeepEphemeral(server incus.InstanceServer, instName string, fn func() error) error {
+	inst, etag, err := server.GetInstance(instName)
+	if err != nil {
+		return err
+	}
+
+	if !inst.Ephemeral {
+		return fn()
+	}
+
+	// Restore the flag even if clearing it seemed to fail, the update may still have been applied.
+	defer func() {
+		current, etag, err := server.GetInstance(instName)
+		if err == nil && !current.Ephemeral {
+			put := current.Writable()
+			put.Ephemeral = true
+
+			var op incus.Operation
+			op, err = server.UpdateInstance(instName, put, etag)
+			if err == nil {
+				err = op.Wait()
+			}
+		}
+
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "%s "+i18n.G("Failed to restore the ephemeral flag of instance %q: %s")+"\n", color.WarningPrefix, instName, err)
+		}
+	}()
+
+	put := inst.Writable()
+	put.Ephemeral = false
+
+	op, err := server.UpdateInstance(instName, put, etag)
+	if err == nil {
+		err = op.Wait()
+	}
+
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed to clear the ephemeral flag of instance %q: %w"), instName, err)
+	}
+
+	return fn()
+}
+
 // nearLiveMoveCopyRound performs a single copy of the instance onto the target server.
 func (c *cmdCopy) nearLiveMoveCopyRound(srcServer incus.InstanceServer, dstServer incus.InstanceServer, entry *api.Instance, args *incus.InstanceCopyArgs, format string) error {
 	op, err := dstServer.CopyInstance(srcServer, *entry, args)
@@ -113,29 +158,39 @@ func (c *cmdCopy) nearLiveMoveInstance(srcServer incus.InstanceServer, dstServer
 		}
 	}
 
-	// Stop the instance for the final transfer.
-	op, err := srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "stop", Timeout: -1}, "")
-	if err == nil {
-		err = op.Wait()
-	}
-
-	if err != nil {
-		op, err = srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "stop", Force: true}, "")
+	// Stop the instance for the final transfer, a stop that must not delete an ephemeral instance.
+	err := nearLiveMoveKeepEphemeral(srcServer, srcName, func() error {
+		op, err := srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "stop", Timeout: -1}, "")
 		if err == nil {
 			err = op.Wait()
 		}
 
 		if err != nil {
-			return fmt.Errorf(i18n.G("Failed to stop instance %q: %w"), srcName, err)
+			op, err = srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "stop", Force: true}, "")
+			if err == nil {
+				err = op.Wait()
+			}
+
+			if err != nil {
+				return fmt.Errorf(i18n.G("Failed to stop instance %q: %w"), srcName, err)
+			}
 		}
+
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	reverter.Add(func() {
-		op, err := srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "start"}, "")
-		if err == nil {
-			err = op.Wait()
-		}
+		err := nearLiveMoveKeepEphemeral(srcServer, srcName, func() error {
+			op, err := srcServer.UpdateInstanceState(srcName, api.InstanceStatePut{Action: "start"}, "")
+			if err != nil {
+				return err
+			}
 
+			return op.Wait()
+		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s "+i18n.G("Failed to restart instance %q after a failed move: %s")+"\n", color.WarningPrefix, srcName, err)
 		}
@@ -158,12 +213,15 @@ func (c *cmdCopy) nearLiveMoveInstance(srcServer incus.InstanceServer, dstServer
 		nearLiveMoveDeleteSnapshot(srcServer, srcName, snapName, false)
 	}
 
-	// Start the instance on the target server.
-	op, err = dstServer.UpdateInstanceState(dstName, api.InstanceStatePut{Action: "start"}, "")
-	if err == nil {
-		err = op.Wait()
-	}
+	// Start the instance on the target server, a failed start must not delete an ephemeral copy either.
+	err = nearLiveMoveKeepEphemeral(dstServer, dstName, func() error {
+		op, err := dstServer.UpdateInstanceState(dstName, api.InstanceStatePut{Action: "start"}, "")
+		if err != nil {
+			return err
+		}
 
+		return op.Wait()
+	})
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to start instance %q on the target server: %w"), dstName, err)
 	}

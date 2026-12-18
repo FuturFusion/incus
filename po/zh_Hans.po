@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: lxd\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-05 14:27+0000\n"
+"POT-Creation-Date: 2026-12-06 00:10+0000\n"
 "PO-Revision-Date: 2026-04-21 03:03+0000\n"
 "Last-Translator: meipeter <meipeter114514@outlook.com>\n"
 "Language-Team: Chinese (Simplified Han script) <https://hosted.weblate.org/"
@@ -3412,6 +3412,11 @@ msgstr "创建别名 %s 失败：%w"
 msgid "Failed to check if the daemon is ready (attempt %d): %v"
 msgstr "无法检查守护进程是否已就绪（第 %d 次尝试）：%v"
 
+#: cmd/incus/move_nearlive.go:67
+#, fuzzy, c-format
+msgid "Failed to clear the ephemeral flag of instance %q: %w"
+msgstr "刷新目标实例“%s”失败：%v"
+
 #: cmd/incus/export.go:207 cmd/incus/storage_bucket.go:1463
 #: cmd/incus/storage_volume.go:2452
 #, c-format
@@ -3468,7 +3473,7 @@ msgstr "创建备份失败：%v"
 msgid "Failed to create certificate: %w"
 msgstr "创建证书失败：%w"
 
-#: cmd/incus/move_nearlive.go:86
+#: cmd/incus/move_nearlive.go:131
 #, fuzzy, c-format
 msgid "Failed to create pre-copy snapshot %q: %w"
 msgstr "创建 %q 失败：%w"
@@ -3488,7 +3493,7 @@ msgstr "请求转储失败：%w"
 msgid "Failed to delete original instance after copying it: %w"
 msgstr "复制后删除原始实例失败：%w"
 
-#: cmd/incus/move_nearlive.go:110
+#: cmd/incus/move_nearlive.go:155
 #, fuzzy, c-format
 msgid "Failed to delete partial copy of instance %q on the target server: %s"
 msgstr "复制后删除原始实例失败：%w"
@@ -3640,10 +3645,15 @@ msgstr "转储实例内存失败：%w"
 msgid "Failed to request dump: %w"
 msgstr "请求转储失败：%w"
 
-#: cmd/incus/move_nearlive.go:140
+#: cmd/incus/move_nearlive.go:195
 #, fuzzy, c-format
 msgid "Failed to restart instance %q after a failed move: %s"
 msgstr "转储实例内存失败：%w"
+
+#: cmd/incus/move_nearlive.go:54
+#, fuzzy, c-format
+msgid "Failed to restore the ephemeral flag of instance %q: %s"
+msgstr "刷新目标实例“%s”失败：%v"
 
 #: cmd/incus/cluster.go:1849
 #, c-format
@@ -3693,12 +3703,12 @@ msgstr "转储实例内存失败：%w"
 msgid "Failed to setup trust relationship with cluster: %w"
 msgstr "无法与集群建立信任关系：%w"
 
-#: cmd/incus/move_nearlive.go:168
+#: cmd/incus/move_nearlive.go:226
 #, fuzzy, c-format
 msgid "Failed to start instance %q on the target server: %w"
 msgstr "解析 preseed 失败：%w"
 
-#: cmd/incus/move_nearlive.go:129
+#: cmd/incus/move_nearlive.go:175
 #, fuzzy, c-format
 msgid "Failed to stop instance %q: %w"
 msgstr "转储实例内存失败：%w"
@@ -7398,7 +7408,7 @@ msgstr ""
 msgid "Ports:"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:96
+#: cmd/incus/move_nearlive.go:141
 #, fuzzy, c-format
 msgid "Pre-copying instance: %s"
 msgstr "正在刷新实例: %s"
@@ -9651,7 +9661,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr ""
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:202
 #, c-format
 msgid "Transferring instance: %s"
 msgstr ""

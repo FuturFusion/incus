@@ -15,6 +15,7 @@ import (
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/response"
@@ -297,6 +298,10 @@ func nearLiveMigrationSupported(s *state.State, inst instance.Instance, req api.
 
 // nearLiveStopInstance stops the instance for the final transfer and keeps it marked as running for recovery.
 func nearLiveStopInstance(s *state.State, inst instance.Instance, during string) error {
+	// The instance only moves, so its stop must not delete it.
+	releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+	defer releaseStop()
+
 	err := instanceShutdownOrForceStop(s, inst, during)
 	if err != nil {
 		return err
@@ -531,6 +536,10 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	l.Debug("Instance stopped for the final near-live migration transfer")
 
 	reverter.Add(func() {
+		// A failed restart's cleanup stop must not delete the instance the move gives back.
+		releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+		defer releaseStop()
+
 		err := inst.Start(false)
 		if err != nil {
 			l.Error("Failed restarting instance after failed near-live migration", logger.Ctx{"err": err})
@@ -604,11 +613,15 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 
 	l.Debug("Starting instance on target member")
 
-	startOp, err := target.UpdateInstanceState(instName, api.InstanceStatePut{Action: "start"}, "")
-	if err == nil {
-		err = startOp.Wait()
-	}
+	// The copy is the only one left, so a failed start must not delete it.
+	err = instanceKeepEphemeral(target, instName, func() error {
+		startOp, err := target.UpdateInstanceState(instName, api.InstanceStatePut{Action: "start"}, "")
+		if err != nil {
+			return err
+		}
 
+		return startOp.Wait()
+	})
 	if err != nil {
 		return fmt.Errorf("Failed starting instance on target member: %w", err)
 	}

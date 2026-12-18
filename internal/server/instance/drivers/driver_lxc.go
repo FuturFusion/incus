@@ -3841,6 +3841,9 @@ func (d *lxc) onStop(args map[string]string) error {
 		return err
 	}
 
+	// Decided now, as the caller marking the stop may return before the cleanup below completes.
+	migrationStop := d.isMigrationStop(op)
+
 	// Make sure we can't call go-lxc functions by mistake
 	d.fromHook = true
 
@@ -3990,8 +3993,10 @@ func (d *lxc) onStop(args map[string]string) error {
 		// Trigger a rebalance
 		defer cgroup.TaskSchedulerTrigger("container", d.name, "stopped")
 
-		// Destroy ephemeral containers
-		if d.ephemeral {
+		// Destroy ephemeral containers, unless a move, migration or evacuation stopped them.
+		if d.ephemeral && migrationStop {
+			d.logger.Info("Keeping stopped ephemeral instance, its stop is a step of a migration")
+		} else if d.ephemeral {
 			err = d.delete(true, true)
 			if err != nil {
 				op.Done(fmt.Errorf("Failed deleting ephemeral instance: %w", err))

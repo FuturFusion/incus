@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/internal/server/auth"
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
@@ -860,6 +861,51 @@ func instanceShutdownOrForceStop(s *state.State, inst instance.Instance, during 
 	instanceForcedStopResolve(s, inst)
 
 	return nil
+}
+
+// instanceKeepEphemeral runs fn, which may stop the instance on another server, with its ephemeral flag cleared so that the stop keeps it.
+func instanceKeepEphemeral(server incus.InstanceServer, name string, fn func() error) error {
+	inst, etag, err := server.GetInstance(name)
+	if err != nil {
+		return err
+	}
+
+	if !inst.Ephemeral {
+		return fn()
+	}
+
+	// Restore the flag even if clearing it seemed to fail, the update may still have been applied.
+	defer func() {
+		current, etag, err := server.GetInstance(name)
+		if err == nil && !current.Ephemeral {
+			put := current.Writable()
+			put.Ephemeral = true
+
+			var op incus.Operation
+			op, err = server.UpdateInstance(name, put, etag)
+			if err == nil {
+				err = op.Wait()
+			}
+		}
+
+		if err != nil {
+			logger.Warn("Failed to restore the ephemeral flag of the instance", logger.Ctx{"instance": name, "err": err})
+		}
+	}()
+
+	put := inst.Writable()
+	put.Ephemeral = false
+
+	op, err := server.UpdateInstance(name, put, etag)
+	if err == nil {
+		err = op.Wait()
+	}
+
+	if err != nil {
+		return fmt.Errorf("Failed clearing the ephemeral flag of instance %q: %w", name, err)
+	}
+
+	return fn()
 }
 
 // instanceForcedStopWarn records that the instance had to be forcefully stopped.

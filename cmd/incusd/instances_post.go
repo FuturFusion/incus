@@ -436,6 +436,10 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 	runReverter := reverter.Clone()
 
 	run := func(op *operations.Operation) (retErr error) {
+		// A stop while receiving, including the cleanup of a failed start, must not delete the instance; released last.
+		releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+		defer releaseStop()
+
 		defer runReverter.Fail()
 
 		// Cleared once the migration itself is complete, a later start request has its own outcome.
@@ -459,8 +463,8 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 					retErr = fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, retErr)
 				}
 
-				// A failed migration must not leave its guest running here, but a stop would delete an ephemeral instance.
-				if stopOnFailure && !keepRunningOnFailure && !inst.IsEphemeral() && inst.IsRunning() {
+				// A failed migration must not leave its guest running here; the receive's stop scope keeps an ephemeral instance.
+				if stopOnFailure && !keepRunningOnFailure && inst.IsRunning() {
 					stopErr := inst.Stop(false)
 					if stopErr != nil {
 						logger.Warn("Failed stopping migration target after receive failure", logger.Ctx{

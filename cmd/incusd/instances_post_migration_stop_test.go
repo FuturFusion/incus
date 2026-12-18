@@ -35,6 +35,7 @@ func (s *containerTestSuite) TestIssue115CreateFromMigrationStopsRunningTarget()
 				runningAfterReceive: true,
 				ephemeral:           true,
 			},
+			stop: true,
 		},
 		{
 			row: bug110MigrationCase{
@@ -81,7 +82,7 @@ func (s *containerTestSuite) TestIssue115CreateFromMigrationStopsRunningTarget()
 				require.False(observed.stopStateful)
 				require.False(observed.running)
 			} else {
-				require.Zero(observed.stopCalls, "The ephemeral target was stopped, which deletes it")
+				require.Zero(observed.stopCalls, "The target was stopped")
 				require.True(observed.running)
 			}
 		})

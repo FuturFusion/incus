@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: incus\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-05 14:27+0000\n"
+"POT-Creation-Date: 2026-12-06 00:10+0000\n"
 "PO-Revision-Date: 2026-04-21 03:06+0000\n"
 "Last-Translator: Anonymous <noreply@weblate.org>\n"
 "Language-Team: Tamil <https://hosted.weblate.org/projects/incus/cli/ta/>\n"
@@ -3002,6 +3002,11 @@ msgstr ""
 msgid "Failed to check if the daemon is ready (attempt %d): %v"
 msgstr ""
 
+#: cmd/incus/move_nearlive.go:67
+#, c-format
+msgid "Failed to clear the ephemeral flag of instance %q: %w"
+msgstr ""
+
 #: cmd/incus/export.go:207 cmd/incus/storage_bucket.go:1463
 #: cmd/incus/storage_volume.go:2452
 #, c-format
@@ -3058,7 +3063,7 @@ msgstr ""
 msgid "Failed to create certificate: %w"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:86
+#: cmd/incus/move_nearlive.go:131
 #, c-format
 msgid "Failed to create pre-copy snapshot %q: %w"
 msgstr ""
@@ -3078,7 +3083,7 @@ msgstr ""
 msgid "Failed to delete original instance after copying it: %w"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:110
+#: cmd/incus/move_nearlive.go:155
 #, c-format
 msgid "Failed to delete partial copy of instance %q on the target server: %s"
 msgstr ""
@@ -3230,9 +3235,14 @@ msgstr ""
 msgid "Failed to request dump: %w"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:140
+#: cmd/incus/move_nearlive.go:195
 #, c-format
 msgid "Failed to restart instance %q after a failed move: %s"
+msgstr ""
+
+#: cmd/incus/move_nearlive.go:54
+#, c-format
+msgid "Failed to restore the ephemeral flag of instance %q: %s"
 msgstr ""
 
 #: cmd/incus/cluster.go:1849
@@ -3283,12 +3293,12 @@ msgstr ""
 msgid "Failed to setup trust relationship with cluster: %w"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:168
+#: cmd/incus/move_nearlive.go:226
 #, c-format
 msgid "Failed to start instance %q on the target server: %w"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:129
+#: cmd/incus/move_nearlive.go:175
 #, c-format
 msgid "Failed to stop instance %q: %w"
 msgstr ""
@@ -6616,7 +6626,7 @@ msgstr ""
 msgid "Ports:"
 msgstr ""
 
-#: cmd/incus/move_nearlive.go:96
+#: cmd/incus/move_nearlive.go:141
 #, c-format
 msgid "Pre-copying instance: %s"
 msgstr ""
@@ -8835,7 +8845,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr ""
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:202
 #, c-format
 msgid "Transferring instance: %s"
 msgstr ""

@@ -1080,6 +1080,11 @@ func (d *common) stopInheritableActions() []operationlock.Action {
 	return actions
 }
 
+// isMigrationStop returns whether the stop handled under op is a step of a move, migration or evacuation rather than the end of the instance.
+func (d *common) isMigrationStop(op *operationlock.InstanceOperation) bool {
+	return op.Action() == operationlock.ActionMigrate || operationlock.IsMigrationStop(d.Project().Name, d.Name())
+}
+
 // onStopOperationSetup creates or picks up the relevant operation. This is used in the stopns and stop hooks to
 // ensure that a lock on their activities is held before the instance process is stopped. This prevents a start
 // request run at the same time from overlapping with the stop process.

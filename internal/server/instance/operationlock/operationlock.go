@@ -67,6 +67,9 @@ var (
 
 	// backupCreations counts the stored backup creations in progress per instance, using the keys of instanceOperations.
 	backupCreations = make(map[string]int)
+
+	// migrationStops counts the moves, migrations and evacuations whose stops must keep the instance, using the keys of instanceOperations.
+	migrationStops = make(map[string]int)
 )
 
 // InstanceOperation operation locking.
@@ -157,6 +160,33 @@ func reserveChange(counts map[string]int, lockedErr error, projectName string, i
 	})
 
 	return release, nil
+}
+
+// ReserveMigrationStop marks stops of the instance as steps of a move, migration or evacuation until the returned release is called.
+func ReserveMigrationStop(projectName string, instanceName string) func() {
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	opKey := project.Instance(projectName, instanceName)
+	migrationStops[opKey]++
+
+	return sync.OnceFunc(func() {
+		instanceOperationsLock.Lock()
+		defer instanceOperationsLock.Unlock()
+
+		migrationStops[opKey]--
+		if migrationStops[opKey] <= 0 {
+			delete(migrationStops, opKey)
+		}
+	})
+}
+
+// IsMigrationStop returns whether a stop of the instance is currently a step of a move, migration or evacuation.
+func IsMigrationStop(projectName string, instanceName string) bool {
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	return migrationStops[project.Instance(projectName, instanceName)] > 0
 }
 
 // createLocked creates a new operation lock as described for Create; instanceOperationsLock must be held.
