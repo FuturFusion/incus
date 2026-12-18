@@ -948,6 +948,20 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 		volumeConfig = srcBackup.Config.Volume.Config
 	}
 
+	// A qcow2 backup holds the raw disk content, so drop the format on a pool that can't hold qcow2 volumes.
+	if volumeConfig["block.type"] == drivers.BlockVolumeTypeQcow2 {
+		probe := b.GetVolume(volType, contentType, volStorageName, map[string]string{"block.type": drivers.BlockVolumeTypeQcow2})
+
+		err = b.driver.ValidateVolume(probe, true)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Failed validating backup volume format for storage pool %q: %w", b.Name(), err)
+		}
+
+		if probe.Config()["block.type"] != drivers.BlockVolumeTypeQcow2 {
+			delete(volumeConfig, "block.type")
+		}
+	}
+
 	// Get instance root size information.
 	if srcBackup.Config != nil && srcBackup.Config.Container != nil {
 		_, rootConfig, err := internalInstance.GetRootDiskDevice(srcBackup.Config.Container.ExpandedDevices)
@@ -5479,6 +5493,13 @@ func (b *backend) CreateBucket(projectName string, bucket api.StorageBucketsPost
 	}
 
 	reverter.Success()
+
+	// Record new bucket with authorizer.
+	err = b.state.Authorizer.AddStorageBucket(b.state.ShutdownCtx, projectName, b.Name(), bucket.Name, AuthorizationLocation(b.state, b))
+	if err != nil {
+		logger.Error("Failed to add storage bucket to authorizer", logger.Ctx{"name": bucket.Name, "pool": b.Name(), "project": projectName, "error": err})
+	}
+
 	return nil
 }
 
@@ -5728,6 +5749,12 @@ func (b *backend) DeleteBucket(projectName string, bucketName string, op *operat
 	err = BucketDBDelete(context.TODO(), b, bucket.ID)
 	if err != nil {
 		return err
+	}
+
+	// Record bucket deletion with authorizer.
+	err = b.state.Authorizer.DeleteStorageBucket(b.state.ShutdownCtx, projectName, b.Name(), bucketName, AuthorizationLocation(b.state, b))
+	if err != nil {
+		logger.Error("Failed to remove storage bucket from authorizer", logger.Ctx{"name": bucketName, "pool": b.Name(), "project": projectName, "error": err})
 	}
 
 	return nil
@@ -9330,7 +9357,9 @@ func (b *backend) CreateCustomVolumeFromBackup(srcBackup backup.Info, srcData io
 	// Unpack the backup into the new storage volume(s).
 	var volPostHook drivers.VolumePostHook
 	var revertHook revert.Hook
-	if srcBackup.Config.Volume.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+
+	// Use the qcow2 unpacker only when both the source and target volume use qcow2.
+	if srcBackup.Config.Volume.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		volPostHook, revertHook, err = b.qcow2UnpackVolume(vol, srcBackup.Snapshots, srcData, basePrefix, op)
 		if err != nil {
 			return err

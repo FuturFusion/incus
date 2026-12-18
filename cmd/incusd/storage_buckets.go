@@ -732,6 +732,14 @@ func storagePoolBucketsPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Enforce the project's storage pool restrictions, for a restore too.
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowBucketCreation(tx, request.ProjectParam(r), poolName)
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	if r.Header.Get("Content-Type") == "application/octet-stream" {
 		return createStoragePoolBucketFromBackup(s, r, request.ProjectParam(r), bucketProjectName, r.Body, poolName, r.Header.Get("X-Incus-name"))
 	}
@@ -746,14 +754,6 @@ func storagePoolBucketsPost(d *Daemon, r *http.Request) response.Response {
 	pool, err := storagePools.LoadByName(s, poolName)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed loading storage pool: %w", err))
-	}
-
-	// Enforce the project's storage pool restrictions.
-	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowBucketCreation(tx, request.ProjectParam(r), poolName)
-	})
-	if err != nil {
-		return response.SmartError(err)
 	}
 
 	// Quick checks.
@@ -784,16 +784,6 @@ func storagePoolBucketsPost(d *Daemon, r *http.Request) response.Response {
 	adminKey, err := pool.CreateBucketKey(bucketProjectName, req.Name, adminKeyReq, nil)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed creating storage bucket admin key: %w", err))
-	}
-
-	var location string
-	if s.ServerClustered && !pool.Driver().Info().Remote {
-		location = s.ServerName
-	}
-
-	err = s.Authorizer.AddStorageBucket(r.Context(), bucketProjectName, poolName, req.Name, location)
-	if err != nil {
-		logger.Error("Failed to add storage bucket to authorizer", logger.Ctx{"name": req.Name, "pool": poolName, "project": bucketProjectName, "error": err})
 	}
 
 	s.Events.SendLifecycle(bucketProjectName, lifecycle.StorageBucketCreated.Event(pool, bucketProjectName, req.Name, request.CreateRequestor(r), nil))
