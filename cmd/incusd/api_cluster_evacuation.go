@@ -1116,6 +1116,26 @@ func evacuateClusterSelectTarget(ctx context.Context, s *state.State, inst insta
 	return sourceMemberInfo, targetMemberInfo, nil
 }
 
+// memberNeedsHealing returns whether the member is offline for longer than the healing threshold and also fails a ping.
+func memberNeedsHealing(member db.NodeInfo, healingThreshold time.Duration) bool {
+	// Ignore members which have been evacuated, and those which haven't exceeded the healing offline trigger threshold.
+	if member.State == db.ClusterMemberStateEvacuated || !member.IsOffline(healingThreshold) {
+		return false
+	}
+
+	// As an extra safety net, make sure the dead system doesn't still respond on the network.
+	hostAddress, _, err := net.SplitHostPort(member.Address)
+	if err == nil {
+		_, err := subprocess.RunCommand("ping", "-w1", "-c1", "-n", "-q", hostAddress)
+		if err == nil {
+			// Server isn't fully dead, not risking auto-healing.
+			return false
+		}
+	}
+
+	return true
+}
+
 // findMembersToHeal returns the members offline for longer than the healing threshold which also fail a ping.
 func findMembersToHeal(ctx context.Context, s *state.State, healingThreshold time.Duration) ([]db.NodeInfo, error) {
 	var members []db.NodeInfo
@@ -1134,23 +1154,9 @@ func findMembersToHeal(ctx context.Context, s *state.State, healingThreshold tim
 
 	var offlineMembers []db.NodeInfo
 	for _, member := range members {
-		// Ignore members which have been evacuated, and those which haven't exceeded the
-		// healing offline trigger threshold.
-		if member.State == db.ClusterMemberStateEvacuated || !member.IsOffline(healingThreshold) {
-			continue
+		if memberNeedsHealing(member, healingThreshold) {
+			offlineMembers = append(offlineMembers, member)
 		}
-
-		// As an extra safety net, make sure the dead system doesn't still respond on the network.
-		hostAddress, _, err := net.SplitHostPort(member.Address)
-		if err == nil {
-			_, err := subprocess.RunCommand("ping", "-w1", "-c1", "-n", "-q", hostAddress)
-			if err == nil {
-				// Server isn't fully dead, not risking auto-healing.
-				continue
-			}
-		}
-
-		offlineMembers = append(offlineMembers, member)
 	}
 
 	return offlineMembers, nil
@@ -1222,7 +1228,7 @@ func autoHealClusterTask(d *Daemon) (task.Func, task.Schedule) {
 			var firstErr error
 
 			for _, member := range offlineMembers {
-				err := healClusterMember(d, op, member.Name)
+				err := healClusterMember(d, op, member.Name, healingThreshold)
 				if err != nil {
 					// The error comes back from the target member over the API, so errors.Is can't match it.
 					if strings.Contains(err.Error(), errInstanceStorageInUse.Error()) {
@@ -1302,8 +1308,35 @@ func healStartInstance(ctx context.Context, dest incus.InstanceServer, name stri
 	}
 }
 
-func healClusterMember(d *Daemon, op *operations.Operation, name string) error {
+func healClusterMember(d *Daemon, op *operations.Operation, name string, healingThreshold time.Duration) error {
 	s := d.State()
+
+	// needsHealing re-reads the member, as it may have come back since the healing run started.
+	needsHealing := func() (bool, error) {
+		var member db.NodeInfo
+		err := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+			member, err = tx.GetNodeByName(ctx, name)
+
+			return err
+		})
+		if err != nil {
+			return false, fmt.Errorf("Failed checking cluster member %q: %w", name, err)
+		}
+
+		return memberNeedsHealing(member, healingThreshold), nil
+	}
+
+	heal, err := needsHealing()
+	if err != nil {
+		logger.Error("Failed to heal cluster member", logger.Ctx{"server": name, "err": err})
+		return err
+	}
+
+	if !heal {
+		logger.Info("Skipping cluster healing", logger.Ctx{"server": name})
+		return nil
+	}
 
 	logger.Info("Starting cluster healing", logger.Ctx{"server": name})
 	defer logger.Info("Completed cluster healing", logger.Ctx{"server": name})
@@ -1362,14 +1395,28 @@ func healClusterMember(d *Daemon, op *operations.Operation, name string) error {
 	}
 
 	// The member may have died in the middle of its own evacuation or restore.
-	err := evacuateReconcileState(s, name)
+	err = evacuateReconcileState(s, name)
 	if err != nil {
 		logger.Error("Failed to heal cluster member", logger.Ctx{"server": name, "err": err})
 		return err
 	}
 
 	// Attempt up to 5 evacuations.
-	for range 5 {
+	for attempt := range 5 {
+		if attempt > 0 {
+			// Stop retrying once the member no longer needs healing, still reporting the failed attempt.
+			retry, checkErr := needsHealing()
+			if checkErr != nil {
+				err = checkErr
+				break
+			}
+
+			if !retry {
+				logger.Info("Skipping cluster healing", logger.Ctx{"server": name})
+				break
+			}
+		}
+
 		err = evacuateClusterMember(context.Background(), s, op, name, "heal", nil, migrateFunc)
 		if err == nil {
 			s.Events.SendLifecycle(api.ProjectDefaultName, lifecycle.ClusterMemberHealed.Event(name, op.Requestor(), nil))
