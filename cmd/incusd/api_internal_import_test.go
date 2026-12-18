@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.yaml.in/yaml/v4"
 
+	"github.com/lxc/incus/v7/internal/server/backup"
 	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
@@ -220,6 +221,70 @@ func (s *importDeviceOverrideTestSuite) TestDeviceOverrides() {
 			storedProfileDevices, err := readProfileDevices()
 			require.NoError(err)
 			s.Equal(profileDevices, storedProfileDevices, "default profile devices")
+		})
+	}
+}
+
+// TestConfigOverrides checks that an import config override applies whether or not the backup has an expanded config.
+func (s *importDeviceOverrideTestSuite) TestConfigOverrides() {
+	ctx := context.Background()
+	st := s.d.State()
+
+	// A missing expanded_config also stands for an empty one: the storage import rewrites backup.yaml and drops it.
+	rows := []struct {
+		name     string
+		expanded map[string]string
+		value    string
+	}{
+		{name: "unset-missing", value: ""},
+		{name: "set-present", expanded: map[string]string{"user.a": "old", "user.keep": "keep"}, value: "1"},
+		{name: "set-missing", value: "1"},
+	}
+
+	for _, row := range rows {
+		s.Run(row.name, func() {
+			require := s.Require()
+			instName := "import-config-" + row.name
+
+			conf := backupConfig.Config{
+				Container: &api.Instance{
+					Name: instName,
+					Type: string(api.InstanceTypeContainer),
+					InstancePut: api.InstancePut{
+						Architecture: "x86_64",
+						Profiles:     []string{"default"},
+						Config:       map[string]string{"user.a": "old", "user.keep": "keep"},
+						Devices:      map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": daemonTestSuiteDefaultStoragePool}},
+					},
+					ExpandedConfig: row.expanded,
+				},
+				Pool:   &api.StoragePool{Name: daemonTestSuiteDefaultStoragePool, Driver: "mock"},
+				Volume: &api.StorageVolume{Name: instName, Type: "container"},
+			}
+
+			mountPath := storageDrivers.GetVolumeMountPath(daemonTestSuiteDefaultStoragePool, storageDrivers.VolumeTypeContainer, project.Instance(api.ProjectDefaultName, instName))
+			require.NoError(os.MkdirAll(mountPath, 0o711))
+
+			data, err := yaml.Dump(&conf, yaml.WithV2Defaults())
+			require.NoError(err)
+
+			backupPath := filepath.Join(mountPath, "backup.yaml")
+			require.NoError(os.WriteFile(backupPath, data, 0o600))
+
+			parsed, err := backup.ParseConfigYamlFile(backupPath)
+			require.NoError(err)
+			require.Equal(row.expanded == nil, parsed.Container.ExpandedConfig == nil, "parsed expanded config is nil")
+
+			err = internalImportFromBackup(ctx, st, api.ProjectDefaultName, instName, false, nil, map[string]string{"user.a": row.value})
+			require.NoError(err)
+
+			inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, instName)
+			require.NoError(err)
+
+			value, found := inst.LocalConfig()["user.a"]
+			s.Equal(row.value != "", found, "user.a present")
+			s.Equal(row.value, value, "user.a")
+			s.Equal("keep", inst.LocalConfig()["user.keep"], "user.keep")
 		})
 	}
 }
