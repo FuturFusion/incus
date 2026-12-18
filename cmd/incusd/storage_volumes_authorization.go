@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -81,7 +82,34 @@ func storageVolumeCopySourceCheck(s *state.State, r *http.Request, destinationPr
 
 	volumeName, _, _ := api.GetParentAndSnapshotName(source.Name)
 
-	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(sourceProject, sourcePool, db.StoragePoolVolumeTypeNameCustom, volumeName, source.Location), auth.EntitlementCanView)
+	// The source is authorized as it is registered: only a volume on a member-local pool in a cluster names its member.
+	var location string
+	if s.ServerClustered {
+		var remote bool
+		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			poolID, err := tx.GetStoragePoolID(ctx, sourcePool)
+			if err != nil {
+				return err
+			}
+
+			remote, err = tx.IsRemoteStorage(ctx, poolID)
+
+			return err
+		})
+		if err != nil {
+			return "", "", err
+		}
+
+		if !remote {
+			// A copy that names no member reads this member's volume.
+			location = source.Location
+			if location == "" {
+				location = s.ServerName
+			}
+		}
+	}
+
+	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(sourceProject, sourcePool, db.StoragePoolVolumeTypeNameCustom, volumeName, location), auth.EntitlementCanView)
 	if err != nil {
 		return "", "", err
 	}
