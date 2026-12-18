@@ -112,6 +112,13 @@ type bug107Action struct {
 			Node string `json:"node"`
 			Name string `json:"name"`
 		} `json:"bitmaps"`
+
+		// Copy-before-write backup jobs of NBD exports, parsed for issue 469.
+		Device         string `json:"device"`
+		Sync           string `json:"sync"`
+		JobID          string `json:"job-id"`
+		OnCbwError     string `json:"on-cbw-error"`
+		FilterNodeName string `json:"filter-node-name"`
 	} `json:"data"`
 }
 
@@ -134,9 +141,17 @@ type bug107Arguments struct {
 	DataFile map[string]any   `json:"data-file"`
 	Drive    string           `json:"drive"`
 
-	// Growth of temporary migration snapshots, parsed for issue 460.
-	File           map[string]any `json:"file"`
-	WriteThreshold uint64         `json:"write-threshold"`
+	// Growth of temporary migration snapshots, parsed for issue 460. A file given by node name is a string.
+	File           any    `json:"file"`
+	WriteThreshold uint64 `json:"write-threshold"`
+
+	// NBD export nodes and exports, parsed for issue 469.
+	Driver   string `json:"driver"`
+	Writable bool   `json:"writable"`
+	Bitmaps  []struct {
+		Node string `json:"node"`
+		Name string `json:"name"`
+	} `json:"bitmaps"`
 
 	// Migration setup, parsed for issue 159.
 	Capabilities []struct {
@@ -158,6 +173,8 @@ type bug107Job struct {
 	status string
 	ready  bool
 	err    string
+	backup bool   // A copy-before-write backup job, its target stays in use until it ends.
+	filter string // The node name of a backup job's copy-before-write filter.
 }
 
 // bug107Monitor models the supplied QEMU measurements M1 through M7.
@@ -173,6 +190,7 @@ type bug107Monitor struct {
 	readOnlyOnParameters string
 	reverseNodeOrder     bool
 	devices              map[string]string
+	cbwErrorRefused      string // The device whose backup action QEMU 10.0 refuses for its on-cbw-error (issue 469).
 	status               string
 	fail                 map[string]error
 	quit                 chan struct{}
@@ -493,7 +511,12 @@ func (m *bug107Monitor) normalize() {
 
 // clone returns a copy of the nodes and devices to try a transaction on.
 func (m *bug107Monitor) clone() *bug107Monitor {
-	trial := &bug107Monitor{nodes: map[string]*bug107Node{}, devices: maps.Clone(m.devices)}
+	trial := &bug107Monitor{nodes: map[string]*bug107Node{}, devices: maps.Clone(m.devices), jobs: map[string]*bug107Job{}}
+	for id, job := range m.jobs {
+		copied := *job
+		trial.jobs[id] = &copied
+	}
+
 	for name, node := range m.nodes {
 		copied := *node
 		copied.written = maps.Clone(node.written)
@@ -604,7 +627,17 @@ func (m *bug107Monitor) apply(actions []bug107Action) error {
 	for _, action := range actions {
 		switch action.Type {
 		case "blockdev-backup":
-			continue
+			_, exists := m.jobs[action.Data.JobID]
+			if exists {
+				return fmt.Errorf("Job ID '%s' already in use", action.Data.JobID)
+			}
+
+			if m.jobs == nil {
+				m.jobs = map[string]*bug107Job{}
+			}
+
+			// The job inserts its copy-before-write filter above the device and runs until cancelled.
+			m.jobs[action.Data.JobID] = &bug107Job{top: action.Data.Target, base: action.Data.Device, status: "running", backup: true, filter: action.Data.FilterNodeName}
 		case "blockdev-snapshot":
 			err := m.redirect(action.Data.Node, action.Data.Overlay)
 			if err != nil {
@@ -863,19 +896,33 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			return map[string]any{}, nil
 		}
 
-		fileName, ok := args.File["node-name"].(string)
+		// A snapshot-access node reads through a running backup job's copy-before-write filter.
+		if args.Driver == "snapshot-access" {
+			filter, ok := args.File.(string)
+			if !ok || !slices.ContainsFunc(slices.Collect(maps.Values(m.jobs)), func(job *bug107Job) bool { return job.filter != "" && job.filter == filter }) {
+				return nil, fmt.Errorf("Cannot find device='' nor node-name='%v'", args.File)
+			}
+
+			m.nodes[args.NodeName] = &bug107Node{name: args.NodeName, driver: "snapshot-access", file: filter}
+			return map[string]any{}, nil
+		}
+
+		file, ok := args.File.(map[string]any)
 		if ok {
-			_, exists = m.nodes[fileName]
-			_, existsFile := m.fileNodes[fileName]
-			if exists || existsFile || fileName == args.NodeName {
-				return nil, fmt.Errorf("Duplicate node name %q", fileName)
-			}
+			fileName, ok := file["node-name"].(string)
+			if ok {
+				_, exists = m.nodes[fileName]
+				_, existsFile := m.fileNodes[fileName]
+				if exists || existsFile || fileName == args.NodeName {
+					return nil, fmt.Errorf("Duplicate node name %q", fileName)
+				}
 
-			if m.fileNodes == nil {
-				m.fileNodes = map[string]string{}
-			}
+				if m.fileNodes == nil {
+					m.fileNodes = map[string]string{}
+				}
 
-			m.fileNodes[fileName] = args.NodeName
+				m.fileNodes[fileName] = args.NodeName
+			}
 		}
 
 		m.addDisk(args.NodeName, "file")
@@ -990,6 +1037,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		return result, nil
 	case "transaction":
+		// QEMU 10.0 refuses the backup jobs' on-cbw-error before applying anything.
+		for i, action := range args.Actions {
+			if m.cbwErrorRefused != "" && action.Type == "blockdev-backup" && action.Data.Device == m.cbwErrorRefused && action.Data.OnCbwError != "" {
+				return nil, fmt.Errorf("Parameter 'actions[%d].data.on-cbw-error' is unexpected", i)
+			}
+		}
+
 		// QEMU applies all actions or none, so try them on a copy first.
 		err := m.clone().apply(args.Actions)
 		if err != nil {
@@ -1108,6 +1162,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		for _, node := range m.devices {
 			if node == args.NodeName {
 				return nil, fmt.Errorf("Node %s is in use", node)
+			}
+		}
+
+		// A running backup job keeps its target in use.
+		for _, job := range m.jobs {
+			if job.backup && job.top == args.NodeName {
+				return nil, fmt.Errorf("Node %s is in use", args.NodeName)
 			}
 		}
 

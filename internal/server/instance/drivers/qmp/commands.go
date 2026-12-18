@@ -1517,10 +1517,12 @@ func (m *Monitor) BlockDevSnapshot(deviceNodeName string, snapshotNodeName strin
 
 // BlockDevBackupTarget describes a single blockdev-backup action.
 type BlockDevBackupTarget struct {
-	Device string `json:"device"`
-	Target string `json:"target"`
-	Sync   string `json:"sync"`
-	JobID  string `json:"job-id"`
+	Device         string `json:"device"`
+	Target         string `json:"target"`
+	Sync           string `json:"sync"`
+	JobID          string `json:"job-id"`
+	OnCbwError     string `json:"on-cbw-error,omitempty"`
+	FilterNodeName string `json:"filter-node-name,omitempty"`
 }
 
 // BlockDevBackupTransaction atomically starts the given blockdev-backup jobs in a single
@@ -1547,6 +1549,13 @@ func (m *Monitor) BlockDevBackupTransaction(backups []BlockDevBackupTarget) erro
 
 	err := m.Run("transaction", args, nil)
 	if err != nil {
+		// QEMU before 10.1 doesn't know the copy-before-write error policy of backup jobs.
+		for i, backup := range backups {
+			if backup.OnCbwError != "" && strings.Contains(err.Error(), fmt.Sprintf("Parameter 'actions[%d].data.on-cbw-error' is unexpected", i)) {
+				return fmt.Errorf("blockdev-backup with on-cbw-error requires QEMU 10.1 or newer: %w", err)
+			}
+		}
+
 		return err
 	}
 

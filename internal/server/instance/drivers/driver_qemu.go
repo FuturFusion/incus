@@ -10971,10 +10971,17 @@ func (d *qemu) refuseRetainedEphemeralSnapshots() error {
 	return nil
 }
 
-// removeEphemeralOverlay tears down a copy-before-write overlay, cancelling its backup job first.
+// removeEphemeralOverlay tears down a copy-before-write overlay, removing its export node and cancelling its backup job first.
 func (d *qemu) removeEphemeralOverlay(monitor *qmp.Monitor, overlayNode string) error {
+	// The export node reads through the backup job's filter, the job is cancelled either way.
+	accessNode := ephemeralSnapshotAccessName(overlayNode)
+	err := monitor.RemoveBlockDevice(accessNode)
+	if err != nil {
+		d.logger.Error("Failed removing temporary snapshot access node", logger.Ctx{"overlay": overlayNode, "access": accessNode, "err": err})
+	}
+
 	// Cancel the copy-before-write job if it is still running.
-	err := monitor.BlockJobCancelWait(overlayNode)
+	err = monitor.BlockJobCancelWait(overlayNode)
 	if err != nil {
 		d.logger.Debug("Failed cancelling overlay block job", logger.Ctx{"overlay": overlayNode, "err": err})
 	}
@@ -10985,6 +10992,37 @@ func (d *qemu) removeEphemeralOverlay(monitor *qmp.Monitor, overlayNode string) 
 	}
 
 	return nil
+}
+
+// prepareNBDOverlayDir creates the member-local directory of an export's overlays, its cleanup removes it once they are open.
+func (d *qemu) prepareNBDOverlayDir() (string, func(), error) {
+	metadataDir := d.localImageMetadataDir()
+	metadataDirExisted := util.PathExists(metadataDir)
+	overlayDir := filepath.Join(metadataDir, "nbd")
+
+	// A missing metadata directory tells about older QEMU processes, keep it that way.
+	cleanup := func() {
+		_ = os.Remove(overlayDir)
+
+		if !metadataDirExisted {
+			_ = os.Remove(metadataDir)
+		}
+	}
+
+	err := os.MkdirAll(overlayDir, 0o700)
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("Failed creating temporary NBD snapshot directory: %w", err)
+	}
+
+	// Label the directories for the confined QEMU process, the overlays inherit it.
+	err = d.selinuxLabelPath(metadataDir)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+
+	return overlayDir, cleanup, nil
 }
 
 // createEphemeralSnapshot creates a temporary snapshot of the disk that is intended for short-lived operations.
@@ -16337,19 +16375,46 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	if !writable {
 		// Expose a frozen view of the disk through a copy-before-write overlay
 		// (see ConnectNBDAllDisks).
-		snapNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, d.Path())
+		overlayDir, removeOverlayDir, err := d.prepareNBDOverlayDir()
+		if err != nil {
+			return nil, nil, err
+		}
+
+		defer removeOverlayDir()
+
+		snapNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, overlayDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
 		}
 
-		err = monitor.BlockDevBackupTransaction([]qmp.BlockDevBackupTarget{{Device: baseNode, Target: snapNode, Sync: "none", JobID: snapNode}})
+		// A full overlay breaks the snapshot, failing the export's reads rather than the guest's writes.
+		err = monitor.BlockDevBackupTransaction([]qmp.BlockDevBackupTarget{{
+			Device:         baseNode,
+			Target:         snapNode,
+			Sync:           "none",
+			JobID:          snapNode,
+			OnCbwError:     "break-snapshot",
+			FilterNodeName: ephemeralSnapshotFilterName(snapNode),
+		}})
 		if err != nil {
 			removeOverlay()
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
 		}
 
 		overlayNode = snapNode
-		exportNode = snapNode
+
+		// Read the frozen view through the job's filter, the overlay alone doesn't tell about a broken snapshot.
+		accessNode := ephemeralSnapshotAccessName(snapNode)
+		err = monitor.AddBlockDevice(map[string]any{
+			"driver":    "snapshot-access",
+			"node-name": accessNode,
+			"file":      ephemeralSnapshotFilterName(snapNode),
+		}, nil, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Failed adding temporary snapshot access node: %w", err)
+		}
+
+		exportNode = accessNode
 	}
 
 	err = monitor.NBDBlockExportAdd(exportNode, "", writable, blockExport, bitmapNames)
@@ -16543,11 +16608,18 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		_ = os.Remove(d.nbdPath())
 	})
 
+	overlayDir, removeOverlayDir, err := d.prepareNBDOverlayDir()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defer removeOverlayDir()
+
 	type exportTarget struct {
-		deviceName string
-		exportNode string
-		bitmapNode string
-		bitmaps    []string
+		deviceName  string
+		overlayNode string
+		bitmapNode  string
+		bitmaps     []string
 	}
 
 	targets := make([]exportTarget, 0, len(deviceNames))
@@ -16574,15 +16646,23 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			bitmapNames = append(bitmapNames, b.Name)
 		}
 
-		overlayNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, d.Path())
+		overlayNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, overlayDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot for %q: %w", devName, err)
 		}
 
 		reverter.Add(removeOverlay)
 
-		backups = append(backups, qmp.BlockDevBackupTarget{Device: baseNode, Target: overlayNode, Sync: "none", JobID: overlayNode})
-		targets = append(targets, exportTarget{deviceName: devName, exportNode: overlayNode, bitmapNode: baseNode, bitmaps: bitmapNames})
+		// A full overlay breaks the snapshot, failing the export's reads rather than the guest's writes.
+		backups = append(backups, qmp.BlockDevBackupTarget{
+			Device:         baseNode,
+			Target:         overlayNode,
+			Sync:           "none",
+			JobID:          overlayNode,
+			OnCbwError:     "break-snapshot",
+			FilterNodeName: ephemeralSnapshotFilterName(overlayNode),
+		})
+		targets = append(targets, exportTarget{deviceName: devName, overlayNode: overlayNode, bitmapNode: baseNode, bitmaps: bitmapNames})
 		overlays = append(overlays, overlayNode)
 	}
 
@@ -16617,7 +16697,19 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 
 	// Add an NBD export per disk, using the Incus device name as the export name.
 	for _, target := range targets {
-		err = monitor.NBDBlockExportAdd(target.exportNode, target.deviceName, false, target.bitmapNode, target.bitmaps)
+		// Read the frozen view through the job's filter, the overlay alone doesn't tell about a broken snapshot.
+		accessNode := ephemeralSnapshotAccessName(target.overlayNode)
+		err = monitor.AddBlockDevice(map[string]any{
+			"driver":    "snapshot-access",
+			"node-name": accessNode,
+			"file":      ephemeralSnapshotFilterName(target.overlayNode),
+		}, nil, false)
+		if err != nil {
+			stop()
+			return nil, nil, fmt.Errorf("Failed adding temporary snapshot access node for %q: %w", target.deviceName, err)
+		}
+
+		err = monitor.NBDBlockExportAdd(accessNode, target.deviceName, false, target.bitmapNode, target.bitmaps)
 		if err != nil {
 			stop()
 			return nil, nil, fmt.Errorf("Failed adding disk %q to NBD server: %w", target.deviceName, err)

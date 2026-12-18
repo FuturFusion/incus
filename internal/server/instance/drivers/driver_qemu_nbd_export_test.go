@@ -16,7 +16,7 @@ func newIssue160Fixture(t *testing.T) (*qemu, *bug107Monitor) {
 	d, model, _ := newIssue61Fixture(t)
 	d.expandedDevices["data"] = deviceConfig.Device{"type": "disk", "pool": "test", "source": "data", "dependent": "true"}
 
-	// The temporary export overlays are created in the instance's directory.
+	// The instance's directory, where the temporary export overlays were created before issue 469.
 	err := os.MkdirAll(d.Path(), 0o700)
 	if err != nil {
 		t.Fatal(err)
@@ -57,9 +57,26 @@ func issue160CheckExports(t *testing.T, d *qemu, model *bug107Monitor, boundary 
 	for _, command := range issue160Commands(model, boundary, "block-export-add") {
 		names = append(names, command.Arguments.Name)
 
+		// The export reads the overlay's frozen view through its backup job's filter (issue 469).
 		overlay := ephemeralSnapshotName(d.blockNodeName(command.Arguments.Name))
-		if command.Arguments.NodeName != overlay {
-			t.Errorf("Disk %q exported from node %q, want %q", command.Arguments.Name, command.Arguments.NodeName, overlay)
+		access := derivedBlockNodeName(overlay, "access")
+		if command.Arguments.NodeName != access {
+			t.Errorf("Disk %q exported from node %q, want %q", command.Arguments.Name, command.Arguments.NodeName, access)
+		}
+
+		filter := derivedBlockNodeName(overlay, "cbw")
+		accessAdds := 0
+		for _, add := range issue160Commands(model, boundary, "blockdev-add") {
+			if add.Arguments.NodeName == access {
+				accessAdds++
+				if add.Arguments.Driver != "snapshot-access" || add.Arguments.File != filter {
+					t.Errorf("Disk %q export node %q added as %+v, want a snapshot-access node over filter %q", command.Arguments.Name, access, add.Arguments, filter)
+				}
+			}
+		}
+
+		if accessAdds != 1 {
+			t.Errorf("Disk %q export node %q added %d times, want once", command.Arguments.Name, access, accessAdds)
 		}
 	}
 

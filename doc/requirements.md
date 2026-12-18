@@ -45,6 +45,9 @@ To run OCI containers, Incus currently relies on `skopeo` for registry interacti
 
 For virtual machines, QEMU 8.2 or higher is required.
 
+Read-only NBD exports of running virtual machines require QEMU 10.1 or higher, including exports through the instance and storage volume endpoints.
+Exports of stopped instances are unaffected.
+
 When using `virtiofsd`, only the [Rust rewrite](https://gitlab.com/virtio-fs/virtiofsd) of `virtiofsd` is supported.
 
 ## Network

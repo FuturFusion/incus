@@ -380,6 +380,16 @@ func ephemeralSnapshotName(nodeName string) string {
 	return derivedBlockNodeName(nodeName, "snap")
 }
 
+// ephemeralSnapshotFilterName returns the node name of the copy-before-write filter of a temporary snapshot's backup job.
+func ephemeralSnapshotFilterName(overlayNode string) string {
+	return derivedBlockNodeName(overlayNode, "cbw")
+}
+
+// ephemeralSnapshotAccessName returns the node name an export reads a temporary snapshot's frozen view through.
+func ephemeralSnapshotAccessName(overlayNode string) string {
+	return derivedBlockNodeName(overlayNode, "access")
+}
+
 // migrationNBDTarget returns the node name of the NBD client used to migrate a disk.
 func migrationNBDTarget(nodeName string) string {
 	return derivedBlockNodeName(nodeName, "nbd")
