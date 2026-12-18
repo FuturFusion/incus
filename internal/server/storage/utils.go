@@ -1778,7 +1778,7 @@ func InstanceByVolumeName(s *state.State, poolName string, projectName string, v
 			return fmt.Errorf("Volume is attached to a container")
 		}
 
-		if instanceArgs != nil && instanceArgs.Name != dbInst.Name {
+		if instanceArgs != nil {
 			return fmt.Errorf("Volume is attached to multiple instances")
 		}
 
