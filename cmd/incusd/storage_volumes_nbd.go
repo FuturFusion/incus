@@ -66,6 +66,8 @@ import (
 //	    $ref: "#/responses/Conflict"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
+//	  "503":
+//	    description: NBD preparation or socket readiness timed out; retry later
 func storagePoolVolumeTypeNBDHandler(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 

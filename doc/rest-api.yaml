@@ -22822,6 +22822,8 @@ paths:
                     $ref: '#/responses/Conflict'
                 "500":
                     $ref: '#/responses/InternalServerError'
+                "503":
+                    description: NBD preparation or socket readiness timed out; retry later
             summary: Get the storage volume NBD connection
             tags:
                 - storage

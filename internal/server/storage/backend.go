@@ -84,6 +84,14 @@ var BackupFileHolder func(s *state.State, probeURL string) (incus.InstanceServer
 // backupHandOffTimeout bounds each request to the member holding a stored backup's file.
 const backupHandOffTimeout = 30 * time.Second
 
+var (
+	// offlineNBDPrepareTimeout bounds the wait for volume preparation and qemu-nbd startup.
+	offlineNBDPrepareTimeout = 30 * time.Second
+
+	// offlineNBDSocketTimeout bounds the wait for the socket and errors delayed by driver cleanup.
+	offlineNBDSocketTimeout = 30 * time.Second
+)
+
 // instanceDiskVolumeEffectiveFields fields from the instance disks that are applied to the volume's effective
 // config (but not stored in the disk's volume database record).
 var instanceDiskVolumeEffectiveFields = []string{
@@ -12182,6 +12190,12 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 	// Buffered so the worker never blocks if the request gave up.
 	errCh := make(chan string, 1)
 
+	// Notify the caller once qemu-nbd has started.
+	startedCh := make(chan struct{})
+
+	// Bound preparation before starting the worker.
+	prepareTimeout := time.After(offlineNBDPrepareTimeout)
+
 	go func() {
 		err := b.Driver().ActivateTask(vol, func(devPath string, op *operations.Operation) error {
 			volDiskPath, err := b.Driver().GetVolumeDiskPath(vol)
@@ -12215,6 +12229,7 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 			}
 
 			proc = cmd.Process
+			close(startedCh)
 			procMu.Unlock()
 
 			err = cmd.Wait()
@@ -12243,8 +12258,18 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 		_ = os.Remove(socketPath)
 	}
 
-	// Wait for qemu-nbd.
-	timeout := time.After(2 * time.Second)
+	// Wait for volume preparation and qemu-nbd startup.
+	select {
+	case <-startedCh:
+	case <-prepareTimeout:
+		killNBD()
+		return nil, nil, api.StatusErrorf(http.StatusServiceUnavailable, "Timeout preparing volume for qemu-nbd")
+	case res := <-errCh:
+		return nil, nil, fmt.Errorf("qemu-nbd failed: %s", res)
+	}
+
+	// Wait for the qemu-nbd socket.
+	timeout := time.After(offlineNBDSocketTimeout)
 	tick := time.Tick(50 * time.Millisecond)
 	isReady := false
 
@@ -12252,7 +12277,7 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 		select {
 		case <-timeout:
 			killNBD()
-			return nil, nil, errors.New("Timeout waiting for qemu-nbd socket")
+			return nil, nil, api.StatusErrorf(http.StatusServiceUnavailable, "Timeout waiting for qemu-nbd socket")
 		case <-tick:
 			_, err := os.Stat(socketPath)
 			if err == nil {
