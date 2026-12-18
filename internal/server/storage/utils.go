@@ -1251,6 +1251,14 @@ func InstanceDiskBlockSize(pool Pool, inst instance.Instance, op *operations.Ope
 		return -1, err
 	}
 
+	// A snapshot without block.type inherits its parent's format.
+	if volType == drivers.VolumeTypeVM {
+		dbVol.Config, err = snapshotBlockFormatConfig(pool, inst.Project().Name, inst.Name(), volType, dbVol.Config)
+		if err != nil {
+			return -1, err
+		}
+	}
+
 	vol := pool.GetVolume(volType, InstanceContentType(inst), project.Instance(inst.Project().Name, inst.Name()), dbVol.Config)
 
 	blockDiskSize, err := drivers.VolumeBlockSizeBytes(vol, mountInfo.DiskPath)
@@ -1339,6 +1347,12 @@ func CalculateVolumeSnapshotSize(projectName string, pool Pool, contentType driv
 	}
 
 	dbSnapVol, err := VolumeDBGet(pool, projectName, snapVolumeName, volumeType)
+	if err != nil {
+		return 0, err
+	}
+
+	// A snapshot without block.type inherits its parent's format.
+	dbSnapVol.Config, err = snapshotBlockFormatConfig(pool, projectName, snapVolumeName, volumeType, dbSnapVol.Config)
 	if err != nil {
 		return 0, err
 	}

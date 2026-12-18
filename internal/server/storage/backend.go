@@ -1419,14 +1419,6 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		return fmt.Errorf("Failed generating instance copy config: %w", err)
 	}
 
-	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
-	if b.Name() == srcPool.Name() {
-		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, src.Project().Name, src.Name(), volType, srcConfig.Volume.Config)
-		if err != nil {
-			return err
-		}
-	}
-
 	// If we are copying snapshots, retrieve a list of snapshots from source volume.
 	var snapshotNames []string
 	if snapshots {
@@ -1774,14 +1766,6 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		return fmt.Errorf("Failed generating volume refresh config: %w", err)
 	}
 
-	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
-	if srcPool == b {
-		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, srcProjectName, srcVolName, drivers.VolumeTypeCustom, srcConfig.Volume.Config)
-		if err != nil {
-			return err
-		}
-	}
-
 	// Use the source volume's config if not supplied.
 	if config == nil {
 		config = srcConfig.Volume.Config
@@ -2110,14 +2094,6 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 	srcConfig, err := srcPool.GenerateInstanceBackupConfig(src, snapshots, true, op)
 	if err != nil {
 		return fmt.Errorf("Failed generating instance refresh config: %w", err)
-	}
-
-	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
-	if b.Name() == srcPool.Name() {
-		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, src.Project().Name, src.Name(), volType, srcConfig.Volume.Config)
-		if err != nil {
-			return err
-		}
 	}
 
 	// Ensure that only the requested snapshots are included in the source config.
@@ -3371,6 +3347,14 @@ func (b *backend) MigrateInstance(inst instance.Instance, conn io.ReadWriteClose
 	dbVol, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), volType)
 	if err != nil {
 		return err
+	}
+
+	// A snapshot without block.type inherits its parent's format.
+	if contentType == drivers.ContentTypeBlock {
+		dbVol.Config, err = snapshotBlockFormatConfig(b, inst.Project().Name, inst.Name(), volType, dbVol.Config)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Generate the effective root device volume for instance.
@@ -5009,6 +4993,14 @@ func (b *backend) MountInstanceSnapshot(inst instance.Instance, op *operations.O
 
 	contentType := InstanceContentType(inst)
 
+	// A snapshot without block.type inherits its parent's format.
+	if contentType == drivers.ContentTypeBlock {
+		dbVol.Config, err = snapshotBlockFormatConfig(b, inst.Project().Name, inst.Name(), volType, dbVol.Config)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Generate the effective root device volume for instance.
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
 	vol := b.GetVolume(volType, contentType, volStorageName, dbVol.Config)
@@ -5056,6 +5048,14 @@ func (b *backend) UnmountInstanceSnapshot(inst instance.Instance, op *operations
 	dbVol, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), volType)
 	if err != nil {
 		return err
+	}
+
+	// A snapshot without block.type inherits its parent's format.
+	if contentType == drivers.ContentTypeBlock {
+		dbVol.Config, err = snapshotBlockFormatConfig(b, inst.Project().Name, inst.Name(), volType, dbVol.Config)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Generate the effective root device volume for instance.
@@ -6439,14 +6439,6 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 	srcConfig, err := srcPool.GenerateCustomVolumeBackupConfig(srcProjectName, srcVolName, snapshots, op)
 	if err != nil {
 		return fmt.Errorf("Failed generating volume copy config: %w", err)
-	}
-
-	// Within the pool the data is copied as it is, so a snapshot source keeps its parent's format.
-	if srcPool == b {
-		srcConfig.Volume.Config, err = snapshotBlockFormatConfig(srcPool, srcProjectName, srcVolName, drivers.VolumeTypeCustom, srcConfig.Volume.Config)
-		if err != nil {
-			return err
-		}
 	}
 
 	// Use the source volume's config if not supplied.
@@ -8501,6 +8493,14 @@ func (b *backend) GenerateCustomVolumeBackupConfig(projectName string, volName s
 		return nil, fmt.Errorf("Unsupported volume type %q", vol.Type)
 	}
 
+	// A snapshot without block.type inherits its parent's format.
+	if vol.ContentType == string(drivers.ContentTypeBlock) {
+		vol.Config, err = snapshotBlockFormatConfig(b, projectName, volName, drivers.VolumeTypeCustom, vol.Config)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	config := &backupConfig.Config{
 		Volume: &vol.StorageVolume,
 	}
@@ -8550,6 +8550,14 @@ func (b *backend) GenerateInstanceBackupConfig(inst instance.Instance, snapshots
 	volume, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), volType)
 	if err != nil {
 		return nil, err
+	}
+
+	// A snapshot without block.type inherits its parent's format.
+	if volType == drivers.VolumeTypeVM {
+		volume.Config, err = snapshotBlockFormatConfig(b, inst.Project().Name, inst.Name(), volType, volume.Config)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	config := &backupConfig.Config{
