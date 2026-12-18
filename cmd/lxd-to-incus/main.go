@@ -838,7 +838,7 @@ Instead this tool will be providing specific commands for each of the servers.`)
 					continue
 				}
 
-				if member.Status == "Online" && member.Message == "Fully operational" {
+				if member.Status == "Online" && strings.HasPrefix(member.Message, "Fully operational") {
 					continue
 				}
 
