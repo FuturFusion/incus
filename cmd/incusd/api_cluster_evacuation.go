@@ -880,6 +880,12 @@ func restoreStartInstance(inst instance.Instance, op *operations.Operation) erro
 	// If configured for stateful stop, try restoring its state.
 	err := inst.Start(inst.CanMigrate() == "stateful-stop")
 	if err != nil {
+		// The stop of a failed start marks it stopped, so keep it marked running for a retried restore.
+		markErr := inst.VolatileSet(map[string]string{"volatile.last_state.power": instance.PowerStateRunning})
+		if markErr != nil {
+			logger.Warn("Failed to set instance state to RUNNING", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": markErr})
+		}
+
 		return fmt.Errorf("Failed to start instance %q: %w", inst.Name(), err)
 	}
 
@@ -1069,6 +1075,12 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 
 	err = inst.Start(false)
 	if err != nil {
+		// The stop of a failed start marks it stopped, so keep it marked running for a retried restore.
+		markErr := inst.VolatileSet(map[string]string{"volatile.last_state.power": instance.PowerStateRunning})
+		if markErr != nil {
+			l.Warn("Failed to set instance state to RUNNING", logger.Ctx{"err": markErr})
+		}
+
 		return fmt.Errorf("Failed to start instance %q: %w", inst.Name(), err)
 	}
 
