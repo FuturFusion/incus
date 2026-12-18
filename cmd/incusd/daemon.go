@@ -534,19 +534,27 @@ func allowPermissionWithFallbackAt(objectType auth.ObjectType, entitlement auth.
 			return nodes[0].Name
 		}
 
-		// Expansion function for bucket location.
-		expandBucketLocation := func(projectName string, poolName string, bucketName string) string {
+		// Expand the bucket's registered authorization location.
+		var expandBucketLocationErr error
+		expandBucketLocation := func(projectName string, poolName string, bucketName string, target string) string {
 			// The location field is only relevant in clusters.
 			if !d.serverClustered {
 				return ""
 			}
 
 			var bucket *db.StorageBucket
+			var remote bool
 
-			// Get the bucket record.
+			// Classify a targeted pool or get the bucket record.
 			err := d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 				poolID, err := tx.GetStoragePoolID(ctx, poolName)
 				if err != nil {
+					return err
+				}
+
+				if target != "" {
+					remote, err = tx.IsRemoteStorage(ctx, poolID)
+
 					return err
 				}
 
@@ -557,6 +565,21 @@ func allowPermissionWithFallbackAt(objectType auth.ObjectType, entitlement auth.
 
 				return nil
 			})
+
+			// A target names the member of a member-local bucket, a shared bucket has none.
+			if target != "" {
+				if err != nil {
+					expandBucketLocationErr = err
+					return ""
+				}
+
+				if remote {
+					return ""
+				}
+
+				return target
+			}
+
 			if err != nil {
 				return ""
 			}
@@ -576,6 +599,10 @@ func allowPermissionWithFallbackAt(objectType auth.ObjectType, entitlement auth.
 		// Refuse failed pool classification before checking any authorization object.
 		if expandVolumeLocationErr != nil {
 			return response.SmartError(expandVolumeLocationErr)
+		}
+
+		if expandBucketLocationErr != nil {
+			return response.SmartError(expandBucketLocationErr)
 		}
 
 		s := d.State()

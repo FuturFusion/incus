@@ -1583,7 +1583,8 @@ func (c *cmdStorageVolumeList) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Process the columns
-	columns, err := c.parseColumns(d.IsClustered())
+	clustered := d.IsClustered()
+	columns, err := c.parseColumns(clustered)
 	if err != nil {
 		return err
 	}
@@ -1594,7 +1595,13 @@ func (c *cmdStorageVolumeList) run(cmd *cobra.Command, args []string) error {
 		row := []string{}
 		for _, column := range columns {
 			if column.NeedsState && !instance.IsSnapshot(vol.Name) && vol.Type != "image" {
-				state, err := d.UseProject(vol.Project).GetStoragePoolVolumeState(poolName, vol.Type, vol.Name)
+				// Read the state on the member that holds the volume.
+				volumeClient := d.UseProject(vol.Project)
+				if clustered && vol.Location != "" {
+					volumeClient = volumeClient.UseTarget(vol.Location)
+				}
+
+				state, err := volumeClient.GetStoragePoolVolumeState(poolName, vol.Type, vol.Name)
 				if err != nil {
 					return err
 				}
