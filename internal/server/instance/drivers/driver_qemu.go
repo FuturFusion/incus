@@ -1181,7 +1181,7 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 
 	// The guest's poweroff would discard the guest writes a temporary migration snapshot still holds.
 	err = d.mergeRetainedEphemeralSnapshots(monitor)
-	if err != nil {
+	if err != nil && !errors.Is(err, qmp.ErrMonitorDisconnect) {
 		op.Done(err)
 		return err
 	}
@@ -1198,14 +1198,9 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 	// to the powerdown request.
 	op.SetInstanceInitiated(true)
 
-	// Send the system_powerdown command.
+	// Send the system_powerdown command, a monitor disconnect still has to wait for the stop hook below.
 	err = monitor.Powerdown()
-	if err != nil {
-		if errors.Is(err, qmp.ErrMonitorDisconnect) {
-			op.Done(nil)
-			return nil
-		}
-
+	if err != nil && !errors.Is(err, qmp.ErrMonitorDisconnect) {
 		op.Done(err)
 		return err
 	}
