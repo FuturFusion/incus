@@ -1849,49 +1849,20 @@ func volumeDetermineNextSnapshotName(ctx context.Context, s *state.State, volume
 	snapshotExists := false
 
 	var snapshots []db.StorageVolumeArgs
-	var projects []string
-	var pools []string
 
+	// Only the snapshots of this volume (its project, pool and name) can clash with the new snapshot.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		projects, err = dbCluster.GetProjectNames(ctx, tx.Tx())
+		poolID, err := tx.GetStoragePoolID(ctx, volume.PoolName)
 		if err != nil {
 			return err
 		}
 
-		pools, err = tx.GetStoragePoolNames(ctx)
-		if err != nil {
-			return err
-		}
+		snapshots, err = tx.GetLocalStoragePoolVolumeSnapshotsWithType(ctx, volume.ProjectName, volume.Name, db.StoragePoolVolumeTypeCustom, poolID)
 
-		return nil
+		return err
 	})
 	if err != nil {
 		return "", err
-	}
-
-	for _, pool := range pools {
-		var poolID int64
-
-		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			poolID, err = tx.GetStoragePoolID(ctx, pool)
-			if err != nil {
-				return err
-			}
-
-			for _, project := range projects {
-				snaps, err := tx.GetLocalStoragePoolVolumeSnapshotsWithType(ctx, project, volume.Name, db.StoragePoolVolumeTypeCustom, poolID)
-				if err != nil {
-					return err
-				}
-
-				snapshots = append(snapshots, snaps...)
-			}
-
-			return nil
-		})
-		if err != nil {
-			return "", err
-		}
 	}
 
 	for _, snap := range snapshots {

@@ -673,11 +673,13 @@ func instanceLoadNodeProjectAll(ctx context.Context, s *state.State, projectName
 }
 
 func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances []instance.Instance) error {
-	// Make the snapshots.
+	var failures []error
+
+	// Make the snapshots sequentially, a failing instance doesn't stop the others.
 	for _, inst := range instances {
 		err := ctx.Err()
 		if err != nil {
-			return err
+			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
 		l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
@@ -685,13 +687,15 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 		snapshotName, err := instance.NextSnapshotName(s, inst, "snap%d")
 		if err != nil {
 			l.Error("Error retrieving next snapshot name", logger.Ctx{"err": err})
-			return err
+			failures = append(failures, fmt.Errorf("Error retrieving next snapshot name for instance %q (project %q): %w", inst.Name(), inst.Project().Name, err))
+			continue
 		}
 
 		expiry, err := internalInstance.GetExpiry(time.Now(), inst.ExpandedConfig()["snapshots.expiry"])
 		if err != nil {
-			l.Error("Error getting snapshots.expiry date")
-			return err
+			l.Error("Error getting snapshots.expiry date", logger.Ctx{"err": err})
+			failures = append(failures, fmt.Errorf("Error getting snapshot expiry for instance %q (project %q): %w", inst.Name(), inst.Project().Name, err))
+			continue
 		}
 
 		err = inst.Snapshot(snapshotName, expiry, false)
@@ -703,11 +707,11 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 			}
 
 			l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
-			return err
+			failures = append(failures, fmt.Errorf("Error creating snapshot %q for instance %q (project %q): %w", snapshotName, inst.Name(), inst.Project().Name, err))
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 var instSnapshotsPruneRunning = sync.Map{}

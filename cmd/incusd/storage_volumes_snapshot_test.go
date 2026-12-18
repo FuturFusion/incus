@@ -712,3 +712,83 @@ func (s *storageVolumesSnapshotTestSuite) TestStoragePoolVolumeSnapshotsContentT
 		})
 	}
 }
+
+// TestAutoCreateCustomVolumeSnapshotsNameScope checks that a snapshot pattern without %d only clashes with the volume's own snapshots.
+func (s *storageVolumesSnapshotTestSuite) TestAutoCreateCustomVolumeSnapshotsNameScope() {
+	ctx := context.Background()
+	st := s.d.State()
+	pool2ID, err := dbStoragePoolCreateAndUpdateCache(ctx, st, "pool2", "", "mock", map[string]string{})
+	s.Require().NoError(err)
+
+	var volumes []db.StorageVolumeArgs
+	err = st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.StoragePoolCreated("pool2")
+		if err != nil {
+			return err
+		}
+
+		_, err = dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "p2"})
+		if err != nil {
+			return err
+		}
+
+		poolID, err := tx.GetStoragePoolID(ctx, daemonTestSuiteDefaultStoragePool)
+		if err != nil {
+			return err
+		}
+
+		for _, projectName := range []string{api.ProjectDefaultName, "p2"} {
+			for _, id := range []int64{poolID, pool2ID} {
+				_, err = tx.CreateStoragePoolVolume(ctx, projectName, "vol", "", db.StoragePoolVolumeTypeCustom, id, map[string]string{"snapshots.pattern": "fixed"}, db.StoragePoolVolumeContentTypeFS, time.Now())
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		_, err = tx.CreateStorageVolumeSnapshot(ctx, "p2", "vol/fixed", "", db.StoragePoolVolumeTypeCustom, poolID, nil, time.Now(), time.Time{})
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, "vol/other", "", db.StoragePoolVolumeTypeCustom, pool2ID, nil, time.Now(), time.Time{})
+		if err != nil {
+			return err
+		}
+
+		volumes, err = tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeCustom, true)
+
+		return err
+	})
+	s.Require().NoError(err)
+	s.Require().Len(volumes, 4)
+
+	type location struct {
+		project string
+		pool    string
+	}
+
+	expected := map[location]string{
+		{project: api.ProjectDefaultName, pool: daemonTestSuiteDefaultStoragePool}: "",
+		{project: "p2", pool: daemonTestSuiteDefaultStoragePool}:                   `Error retrieving next snapshot name for volume "vol" (project "p2", pool "testrunPool"): Snapshot with that name already exists`,
+		{project: api.ProjectDefaultName, pool: "pool2"}:                           "",
+		{project: "p2", pool: "pool2"}:                                             "",
+	}
+
+	// Check each volume separately because the mock backend creates no custom volume snapshot records.
+	for _, v := range volumes {
+		s.Run(v.ProjectName+"/"+v.PoolName, func() {
+			s.Require().Equal("vol", v.Name)
+			s.Require().Zero(v.PoolID)
+			expectedError, ok := expected[location{project: v.ProjectName, pool: v.PoolName}]
+			s.Require().True(ok)
+
+			err := autoCreateCustomVolumeSnapshots(ctx, st, []db.StorageVolumeArgs{v})
+			if expectedError == "" {
+				s.NoError(err)
+			} else {
+				s.EqualError(err, expectedError)
+			}
+		})
+	}
+}
