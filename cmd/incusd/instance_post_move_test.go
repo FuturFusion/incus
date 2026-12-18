@@ -32,6 +32,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/state"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -750,6 +751,125 @@ func (s *instanceMoveTestSuite) TestMoveWithRenameRefusesStaleSnapshotChange() {
 	s.requireSnapshotsUnchanged("c2")
 	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
 	s.Nil(operationlock.Get(api.ProjectDefaultName, "c2"))
+}
+
+// moveBackupStorageProbe records whether a refused move reaches storage.
+type moveBackupStorageProbe struct {
+	instance.Instance
+
+	calls int
+}
+
+// StoragePool stops the move before it can modify storage.
+func (i *moveBackupStorageProbe) StoragePool() (string, error) {
+	i.calls++
+	return "", errors.New("Migration reached storage")
+}
+
+// requireStoredBackupsRefusal checks the refusal to move "c1" with its stored backups "b1" and "b2".
+func (s *instanceMoveTestSuite) requireStoredBackupsRefusal(err error) {
+	s.Req.ErrorContains(err, `Can't move instance "c1" in project "default": it has stored backups (`)
+	s.True(strings.Contains(err.Error(), "(b1, b2)") || strings.Contains(err.Error(), "(b2, b1)"), err.Error())
+}
+
+// TestMoveMemberRefusesStoredBackups checks that a move to another member refuses an instance with stored backups before touching its storage.
+func (s *instanceMoveTestSuite) TestMoveMemberRefusesStoredBackups() {
+	s.setupMoveSource()
+	st := s.d.State()
+	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+
+	backups := s.seedMoveBackups(inst)
+	probe := &moveBackupStorageProbe{Instance: inst}
+	err = migrateInstance(context.Background(), st, probe, api.InstancePost{Migration: true}, nil, &db.NodeInfo{Name: "B"}, "", &operations.Operation{}, func(api.Operation) {})
+	s.requireStoredBackupsRefusal(err)
+	s.Zero(probe.calls)
+	s.requireMoveBackups(inst.Name(), inst.ID(), inst.Name(), backups)
+}
+
+// TestMoveProjectRefusesStoredBackups checks that a project move on the same member refuses an instance with stored backups before copying it.
+func (s *instanceMoveTestSuite) TestMoveProjectRefusesStoredBackups() {
+	s.setupMoveSource()
+	st := s.d.State()
+	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+
+	backups := s.seedMoveBackups(inst)
+	err = st.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "p2"})
+		return err
+	})
+	s.Req.NoError(err)
+
+	copied := make(chan struct{}, 1)
+	s.startFakeMoveTarget(func(_ []byte) { copied <- struct{}{} })
+
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Project: "p2", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.requireStoredBackupsRefusal(err)
+	s.Empty(copied)
+	s.requireMoveBackups(inst.Name(), inst.ID(), inst.Name(), backups)
+	s.Nil(operationlock.Get(api.ProjectDefaultName, inst.Name()))
+}
+
+// evacuateRunningInstance exercises the stop decision without starting a guest.
+type evacuateRunningInstance struct {
+	instance.Instance
+}
+
+// IsRunning makes evacuation plan a stop before a cold migration.
+func (i *evacuateRunningInstance) IsRunning() bool { return true }
+
+// TestEvacuateRefusesDependentVolumeBackupsBeforeStop checks that an evacuation leaves a running instance as it is when its move would delete the stored backups of a dependent volume.
+func (s *instanceMoveTestSuite) TestEvacuateRefusesDependentVolumeBackupsBeforeStop() {
+	st := s.d.State()
+	ctx := context.Background()
+	pool := daemonTestSuiteDefaultStoragePool
+	s.createDependentVolume(pool, "data", "b1")
+	inst := s.createDependentInstance("c1", pool, map[string]map[string]string{
+		"data": {"type": "disk", "path": "/mnt", "pool": pool, "source": "data", "dependent": "true"},
+	})
+	backups := s.dependentVolumeBackups(pool, "data")
+
+	err := st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.UpdateNodeStatus(1, db.ClusterMemberStateEvacuating)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.CreateNode("B", "10.0.0.2:8443")
+		if err != nil {
+			return err
+		}
+
+		return tx.SetNodeHeartbeat("10.0.0.2:8443", time.Now())
+	})
+	s.Req.NoError(err)
+
+	stops := 0
+	moves := 0
+	opts := evacuateOpts{
+		s:             st,
+		mode:          "migrate",
+		srcMemberName: inst.Location(),
+		stopInstance: func(_ *state.State, _ instance.Instance, _ string) error {
+			stops++
+			return nil
+		},
+		migrateInstance: func(_ context.Context, _ *state.State, _ instance.Instance, _ *db.NodeInfo, _ *db.NodeInfo, _ string, _ bool, _ *operations.Operation) error {
+			moves++
+			return nil
+		},
+		op: &operations.Operation{},
+	}
+
+	err = evacuateProjectInstances(ctx, newInstanceLimiter(1), []instance.Instance{&evacuateRunningInstance{Instance: inst}}, opts)
+	s.Req.ErrorContains(err, "which would delete their stored backups ("+pool+"/data: b1)")
+	s.ErrorContains(err, "instance \"c1\" in project \"default\"")
+	s.Zero(stops)
+	s.Zero(moves)
+	s.Empty(inst.LocalConfig()["volatile.evacuate.origin"])
+	s.True(s.dependentVolumeExists(pool, "data"))
+	s.Equal(backups, s.dependentVolumeBackups(pool, "data"))
 }
 
 // createDependentVolume adds the record of a dependent custom volume on the pool and, unless backup is empty, a stored backup of it.

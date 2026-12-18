@@ -73,6 +73,14 @@ The evacuated cluster member is then transitioned to an "evacuated" state, which
 You can control how each instance is moved through the {config:option}`instance-miscellaneous:cluster.evacuate` instance configuration key.
 Instances are shut down cleanly, respecting the `boot.host_shutdown_timeout` configuration key.
 
+An instance with stored backups can't be migrated, because its stored backups stay on the server.
+If the evacuation would migrate such an instance (`migrate`, `live-migrate` or `refresh-migrate`), it leaves the instance as it is, even if no other server could take it, processes the other instances and then fails, listing the instances it left.
+The server isn't marked as evacuated.
+If an instance's stored-backup state can't be read, its migration is also refused and the error is reported.
+The same applies to an instance whose move would delete the stored backups of its dependent volumes (see {ref}`move-instances`).
+Download the stored backups you want to keep and delete them, then evacuate the server again.
+You can also set `cluster.evacuate` to `stop` on the instance and evacuate without an explicit mode, which stops it on the server instead.
+
 Each project is evacuated independently of the others.
 If {config:option}`instance-boot:boot.stop.priority`, {config:option}`instance-boot:boot.autostart.priority` or {config:option}`instance-boot:boot.autostart.delay` is set on an instance of a project that gets stopped or started, the evacuation honors them for that project.
 Those instances are first all stopped following `boot.stop.priority`, then moved and started in the same order as when the server starts up.
@@ -82,6 +90,9 @@ Otherwise, all instances of the project are processed in parallel.
 When the evacuated server is available again, use the [`incus cluster restore`](incus_cluster_restore.md) command to move the server back into a normal running state.
 This command also moves the evacuated instances back from the servers that were temporarily holding them.
 Instances that get started follow the same order as when the server starts up, within their project.
+
+Restoring a server also refuses to move back an instance that has stored backups, such as backups created while it ran on another server, or whose stored-backup state can't be read.
+It leaves that instance as it is, and the server stays evacuated.
 
 (cluster-automatic-evacuation)=
 ### Cluster healing

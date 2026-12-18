@@ -412,10 +412,27 @@ func evacuateProjectInstances(ctx context.Context, limit *instanceLimiter, insta
 	// Decide on all actions first, only instances going through a stop or start get ordered.
 	plans := make(map[instance.Instance]evacuateInstancePlan, len(instances))
 	var ordered, unordered []instance.Instance
+	var refusedErrs []error
+
 	for _, inst := range instances {
 		action := evacuateInstanceAction(inst, opts.mode)
 		if action == "" {
 			continue
+		}
+
+		// Leave an instance that the move would refuse as it is, rather than stop it first.
+		if opts.mode != "heal" && !evacuateActionStays(action) {
+			err := checkMoveInstanceBackups(ctx, opts.s, inst)
+			if err != nil {
+				refusedErrs = append(refusedErrs, err)
+				continue
+			}
+
+			err = checkMoveDependentVolumeBackups(opts.s, inst, nil, "")
+			if err != nil {
+				refusedErrs = append(refusedErrs, fmt.Errorf("Can't evacuate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err))
+				continue
+			}
 		}
 
 		isRunning := inst.IsRunning()
@@ -447,7 +464,7 @@ func evacuateProjectInstances(ctx context.Context, limit *instanceLimiter, insta
 	}
 
 	if !slices.ContainsFunc(ordered, isConfigured) {
-		return concurrentInstanceActions(limit, append(ordered, unordered...), "Failed to evacuate instances", evacuate)
+		return errors.Join(append(refusedErrs, concurrentInstanceActions(limit, append(ordered, unordered...), "Failed to evacuate instances", evacuate))...)
 	}
 
 	// Instances outside of the order don't wait for it.
@@ -483,7 +500,7 @@ func evacuateProjectInstances(ctx context.Context, limit *instanceLimiter, insta
 
 	wg.Wait()
 
-	return errors.Join(stopErr, moveErr, unorderedErr)
+	return errors.Join(append(refusedErrs, stopErr, moveErr, unorderedErr)...)
 }
 
 // evacuateActionStays returns whether the action leaves the instance on its member.
@@ -813,6 +830,12 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 	var sourceNode db.NodeInfo
 
 	l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+
+	// The stored backups stay on the member holding the instance, so refuse its return before stopping it.
+	err = checkMoveInstanceBackups(context.Background(), s, inst)
+	if err != nil {
+		return err
+	}
 
 	// Check the action.
 	action := inst.CanMigrate()

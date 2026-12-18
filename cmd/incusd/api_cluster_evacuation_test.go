@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
@@ -235,6 +237,241 @@ func restoreTestMember(record *restoreTestRecord, cert *localtls.CertInfo) *http
 	return server
 }
 
+// evacuationBackupTestInstance records the actions taken while evacuating one instance.
+type evacuationBackupTestInstance struct {
+	instance.Instance
+
+	name      string
+	action    string
+	running   bool
+	hasBackup bool
+	config    map[string]string
+	stops     int
+	moves     int
+	target    string
+}
+
+// Name returns the instance name.
+func (i *evacuationBackupTestInstance) Name() string { return i.name }
+
+// Project returns the instance project.
+func (i *evacuationBackupTestInstance) Project() api.Project {
+	return api.Project{Name: api.ProjectDefaultName}
+}
+
+// Location returns the source member.
+func (i *evacuationBackupTestInstance) Location() string { return "none" }
+
+// IsRunning returns the recorded running state.
+func (i *evacuationBackupTestInstance) IsRunning() bool { return i.running }
+
+// Architecture returns an architecture supported by the target.
+func (i *evacuationBackupTestInstance) Architecture() int { return 1 }
+
+// CanMigrate returns the configured evacuation action.
+func (i *evacuationBackupTestInstance) CanMigrate() string { return i.action }
+
+// LocalConfig returns the instance configuration.
+func (i *evacuationBackupTestInstance) LocalConfig() map[string]string { return i.config }
+
+// ExpandedConfig returns the instance configuration.
+func (i *evacuationBackupTestInstance) ExpandedConfig() map[string]string { return i.config }
+
+// VolatileSet records volatile configuration changes.
+func (i *evacuationBackupTestInstance) VolatileSet(changes map[string]string) error {
+	maps.Copy(i.config, changes)
+	return nil
+}
+
+// ForEachDependentDiskType has no dependent volumes to visit.
+func (i *evacuationBackupTestInstance) ForEachDependentDiskType(_ func(deviceConfig.DeviceNamed) error) error {
+	return nil
+}
+
+// TestEvacuateProjectInstancesStoredBackups checks that an evacuation leaves the instances with stored backups as they are and still moves the others.
+func TestEvacuateProjectInstancesStoredBackups(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		mode     string
+		ordered  bool
+		queryErr bool
+	}{
+		{name: "concurrent"},
+		{name: "ordered", mode: "auto", ordered: true},
+		{name: "query_failure", queryErr: true},
+		{name: "heal", mode: "heal"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, cleanup := state.NewTestState(t)
+			defer cleanup()
+
+			candidates := []*evacuationBackupTestInstance{
+				{name: "stopped", action: "migrate", hasBackup: true},
+				{name: "cold", action: "migrate", running: true, hasBackup: true},
+				{name: "live", action: "live-migrate", running: true, hasBackup: true},
+				{name: "refresh", action: "refresh-migrate", running: true, hasBackup: true},
+				{name: "eligible", action: "migrate", running: true},
+				{name: "stop", action: "stop", running: true, hasBackup: true},
+			}
+
+			if tt.queryErr {
+				candidates = []*evacuationBackupTestInstance{candidates[1], candidates[5]}
+			} else if tt.mode == "heal" {
+				candidates = []*evacuationBackupTestInstance{candidates[1]}
+			} else if tt.ordered {
+				candidates = append(candidates, &evacuationBackupTestInstance{name: "failing", action: "migrate", running: true})
+			}
+
+			byName := make(map[string]*evacuationBackupTestInstance, len(candidates))
+			runningBefore := make(map[string]bool, len(candidates))
+			instances := make([]instance.Instance, 0, len(candidates))
+			for _, inst := range candidates {
+				inst.config = map[string]string{}
+				byName[inst.name] = inst
+				runningBefore[inst.name] = inst.running
+				instances = append(instances, inst)
+			}
+
+			if tt.ordered {
+				byName["eligible"].config["boot.stop.priority"] = "1"
+			}
+
+			err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+				s.GlobalConfig, err = clusterConfig.Load(ctx, tx)
+				if err != nil {
+					return err
+				}
+
+				err = tx.UpdateNodeStatus(1, db.ClusterMemberStateEvacuating)
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.CreateNode("B", "10.0.0.2:8443")
+				if err != nil {
+					return err
+				}
+
+				err = tx.SetNodeHeartbeat("10.0.0.2:8443", time.Now())
+				if err != nil {
+					return err
+				}
+
+				for _, inst := range candidates {
+					id, err := dbCluster.CreateInstance(ctx, tx.Tx(), dbCluster.Instance{Project: api.ProjectDefaultName, Name: inst.name, Node: "none", Type: instancetype.Container, Architecture: 1, CreationDate: time.Now()})
+					if err != nil {
+						return err
+					}
+
+					if inst.hasBackup {
+						err = tx.CreateInstanceBackup(ctx, db.InstanceBackup{Name: inst.name + "/b1", InstanceID: int(id), CreationDate: time.Now()})
+						if err != nil {
+							return err
+						}
+					}
+				}
+
+				if tt.queryErr {
+					_, err = tx.Tx().ExecContext(ctx, "DROP TABLE instances_backups")
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			load := instance.Load
+			instance.Load = func(_ *state.State, args db.InstanceArgs, _ api.Project) (instance.Instance, error) {
+				inst, ok := byName[args.Name]
+				if !ok {
+					return nil, fmt.Errorf("Unexpected instance reload %q", args.Name)
+				}
+
+				return inst, nil
+			}
+
+			defer func() { instance.Load = load }()
+
+			opts := evacuateOpts{
+				s:             s,
+				mode:          tt.mode,
+				srcMemberName: "none",
+				stopInstance: func(_ *state.State, inst instance.Instance, _ string) error {
+					current := byName[inst.Name()]
+					current.stops++
+					current.running = false
+					return nil
+				},
+				migrateInstance: func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, target *db.NodeInfo, _ string, _ bool, _ *operations.Operation) error {
+					current := byName[inst.Name()]
+					current.moves++
+					current.target = target.Name
+					if current.name == "failing" {
+						return errors.New("Injected migration failure")
+					}
+
+					return nil
+				},
+				op: &operations.Operation{},
+			}
+
+			if tt.mode == "heal" {
+				opts.stopInstance = nil
+			}
+
+			err = evacuateProjectInstances(ctx, newInstanceLimiter(2), instances, opts)
+			if tt.mode == "heal" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+
+			for _, inst := range candidates {
+				if inst.action == "stop" {
+					assert.Equal(t, 1, inst.stops, inst.name)
+					assert.Zero(t, inst.moves, inst.name)
+					assert.False(t, inst.running, inst.name)
+					assert.Empty(t, inst.config["volatile.evacuate.origin"], inst.name)
+					continue
+				}
+
+				if tt.mode != "heal" && (inst.hasBackup || tt.queryErr) {
+					assert.Zero(t, inst.stops, inst.name)
+					assert.Zero(t, inst.moves, inst.name)
+					assert.Equal(t, runningBefore[inst.name], inst.running, inst.name)
+					assert.Empty(t, inst.config["volatile.evacuate.origin"], inst.name)
+					assert.ErrorContains(t, err, fmt.Sprintf("instance %q in project %q", inst.name, api.ProjectDefaultName))
+					if tt.queryErr {
+						assert.ErrorContains(t, err, "failed listing its stored backups")
+					} else {
+						assert.ErrorContains(t, err, "it has stored backups (b1)")
+					}
+
+					continue
+				}
+
+				wantStops := 1
+				if tt.mode == "heal" {
+					wantStops = 0
+				}
+
+				assert.Equal(t, wantStops, inst.stops, inst.name)
+				assert.Equal(t, 1, inst.moves, inst.name)
+				assert.Equal(t, "B", inst.target, inst.name)
+				assert.Equal(t, "none", inst.config["volatile.evacuate.origin"], inst.name)
+			}
+
+			if tt.ordered {
+				assert.ErrorContains(t, err, "Injected migration failure")
+			}
+		})
+	}
+}
+
 // TestRestoreClusterMemberFunc checks which instances returned by a restore get started.
 func TestRestoreClusterMemberFunc(t *testing.T) {
 	tests := []struct {
@@ -246,6 +483,8 @@ func TestRestoreClusterMemberFunc(t *testing.T) {
 		volatileErr error
 		migrateErr  string
 		startErr    error
+		backups     bool
+		queryErr    bool
 
 		wantErr     string
 		wantStop    bool
@@ -267,6 +506,10 @@ func TestRestoreClusterMemberFunc(t *testing.T) {
 		{name: "running_cold_start_failure", status: api.Running, migration: "migrate", remote: instance.PowerStateRunning, startErr: errors.New("Injected start failure"), wantErr: "Injected start failure", wantStop: true, wantMigrate: true, wantStart: true, movePower: instance.PowerStateRunning, startPower: instance.PowerStateRunning, finalPower: instance.PowerStateRunning},
 		{name: "running_cold_marker_write_failure", status: api.Running, migration: "migrate", remote: instance.PowerStateRunning, volatileErr: errors.New("Injected write failure"), wantStop: true, wantMigrate: true, wantStart: true, movePower: instance.PowerStateStopped, startPower: instance.PowerStateStopped, finalPower: instance.PowerStateRunning},
 		{name: "error_status", status: api.Error, migration: "migrate", remote: instance.PowerStateRunning, wantErr: "is in error state", finalPower: instance.PowerStateRunning},
+		{name: "running_cold_backups", status: api.Running, migration: "migrate", remote: instance.PowerStateRunning, backups: true, wantErr: "it has stored backups (b1)", finalPower: instance.PowerStateRunning},
+		{name: "running_live_backups", status: api.Running, migration: "live-migrate", remote: instance.PowerStateRunning, backups: true, wantErr: "it has stored backups (b1)", finalPower: instance.PowerStateRunning},
+		{name: "stopped_backups", status: api.Stopped, migration: "migrate", remote: instance.PowerStateStopped, backups: true, wantErr: "it has stored backups (b1)", finalPower: instance.PowerStateStopped},
+		{name: "backup_query_failure", status: api.Running, migration: "migrate", remote: instance.PowerStateRunning, backups: true, queryErr: true, wantErr: "failed listing its stored backups", finalPower: instance.PowerStateRunning},
 	}
 
 	for _, tt := range tests {
@@ -293,7 +536,21 @@ func TestRestoreClusterMemberFunc(t *testing.T) {
 					return err
 				}
 
-				_, err = dbCluster.CreateInstance(ctx, tx.Tx(), dbCluster.Instance{Project: api.ProjectDefaultName, Name: "c1", Node: "none", Type: instancetype.Container, Architecture: 1, CreationDate: time.Now()})
+				id, err := dbCluster.CreateInstance(ctx, tx.Tx(), dbCluster.Instance{Project: api.ProjectDefaultName, Name: "c1", Node: "none", Type: instancetype.Container, Architecture: 1, CreationDate: time.Now()})
+				if err != nil {
+					return err
+				}
+
+				if tt.backups {
+					err = tx.CreateInstanceBackup(ctx, db.InstanceBackup{Name: "c1/b1", InstanceID: int(id), CreationDate: time.Now()})
+					if err != nil {
+						return err
+					}
+				}
+
+				if tt.queryErr {
+					_, err = tx.Tx().ExecContext(ctx, "DROP TABLE instances_backups")
+				}
 
 				return err
 			})
@@ -329,6 +586,11 @@ func TestRestoreClusterMemberFunc(t *testing.T) {
 			record.mu.Lock()
 			defer record.mu.Unlock()
 
+			if tt.backups {
+				assert.ErrorContains(t, err, "instance \"c1\" in project \"default\"")
+				assert.Equal(t, tt.status, record.status, "running state changed by a refused restore")
+			}
+
 			if tt.wantStop {
 				assert.Equal(t, 1, record.stops, "stopped on the holding member")
 			} else {
@@ -344,7 +606,7 @@ func TestRestoreClusterMemberFunc(t *testing.T) {
 				assert.Equal(t, 0, record.migrations, "migrations")
 			}
 
-			if tt.status == api.Running {
+			if tt.status == api.Running && tt.wantMigrate {
 				assert.Equal(t, tt.migration == "live-migrate", record.request.Live, "live migration requested")
 				assert.Equal(t, tt.migration == "refresh-migrate", record.request.Refresh, "refresh migration requested")
 			}

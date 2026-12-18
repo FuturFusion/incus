@@ -626,6 +626,14 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		req.Live = false
 	}
 
+	// The stored backups stay on the source member, so the instance can't leave it.
+	if targetMemberInfo != nil && targetMemberInfo.Name != inst.Location() {
+		err := checkMoveInstanceBackups(ctx, s, inst)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Load the instance storage pool.
 	sourcePool, err := storagePools.LoadByInstance(s, inst)
 	if err != nil {
@@ -716,6 +724,14 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		}
 
 		inst.SetOperation(op)
+	}
+
+	// A project move copies the instance and deletes the source with its stored backups.
+	if sameMember && req.Project != "" {
+		err = checkMoveInstanceBackups(ctx, s, inst)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Refuse the move if it would delete the stored backups of the instance's dependent volumes.
@@ -1503,6 +1519,32 @@ func dependentVolumeBackupNames(s *state.State, vol moveDependentVolume) ([]stri
 	}
 
 	return names, nil
+}
+
+// checkMoveInstanceBackups refuses to move an instance that has stored backups, as they can't move with it.
+func checkMoveInstanceBackups(ctx context.Context, s *state.State, inst instance.Instance) error {
+	var backups []string
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		backups, err = tx.GetInstanceBackups(ctx, inst.Project().Name, inst.Name())
+
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("Can't move instance %q in project %q: failed listing its stored backups: %w", inst.Name(), inst.Project().Name, err)
+	}
+
+	if len(backups) > 0 {
+		names := make([]string, 0, len(backups))
+		for _, name := range backups {
+			_, backupName, _ := api.GetParentAndSnapshotName(name)
+			names = append(names, backupName)
+		}
+
+		return fmt.Errorf("Can't move instance %q in project %q: it has stored backups (%s), which can't move with it. Download the backups you want to keep, then delete them and try again", inst.Name(), inst.Project().Name, strings.Join(names, ", "))
+	}
+
+	return nil
 }
 
 // checkMoveDependentVolumeBackups refuses a move that would delete the stored backups of the instance's dependent volumes.
