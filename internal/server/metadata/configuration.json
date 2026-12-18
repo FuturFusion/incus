@@ -277,7 +277,7 @@
 						"size.state": {
 							"longdesc": "",
 							"required": "no",
-							"shortdesc": "Same as `size`, but applies to the file-system volume used for saving runtime state in VMs",
+							"shortdesc": "Same as `size`, but applies to the file-system volume used for saving runtime state in VMs; also caps the aggregate temporary snapshot budget for live migrations that transfer the root disk",
 							"type": "string"
 						}
 					},

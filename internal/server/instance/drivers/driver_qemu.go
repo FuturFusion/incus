@@ -10688,7 +10688,7 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 
 	initialSize := max(snapStat.Size, snapStat.Blocks*512)
 
-	// Remove the snapshot file as we don't want to sync this to the target.
+	// Unlink the temporary snapshot so its directory can be removed while open file descriptors keep it alive.
 	err = os.Remove(snapshotFile)
 	if err != nil {
 		return "", "", 0, nil, err
@@ -12005,7 +12005,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return fmt.Errorf("Failed checking the free space for migration snapshots: %w", err)
 		}
 
-		budget, margin, err := qemuOverlayBudget(int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64)), limit)
+		available := int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64))
+		budget, margin, err := qemuOverlayBudget(available, limit)
 		if err != nil {
 			return fmt.Errorf("Live migration refused: %w in %q", err, snapshotDir)
 		}
@@ -12017,7 +12018,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		}
 
 		// Abort the migration rather than let its snapshots outgrow their room or fail guest writes.
-		overlayWatch = d.watchMigrationOverlays(monitor, budget, margin, hint, func(cause error) {
+		// Concurrent migrations and other writers share this file system; check headroom using the reserve fixed at admission.
+		overlayWatch = d.watchMigrationOverlays(monitor, budget, margin, qemuOverlayReserve(available), hint, func(cause error) {
 			if !overlayAbort.set(cause) {
 				return
 			}

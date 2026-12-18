@@ -79,13 +79,13 @@ For migrations that transfer the root disk, the effective `size.state` of the ro
 Available source storage can impose a lower budget.
 A move retaining a shared root disk uses the available-storage budget.
 
-When the budget is exhausted, the migration is aborted and the guest is paused while its writes are merged back.
+When the snapshot budget is exhausted, source-local free space falls below the required headroom for other writers such as concurrent migrations, or a free-space check fails, the migration is aborted and the guest is paused while its writes are merged back.
 A guest that was running resumes after successful recovery.
 If recovery fails, it remains paused with its writes retained, and the error identifies the affected snapshot.
 A failed guest disk request during the migration aborts it the same way, so a guest that saw a disk error isn't handed over.
 The source server logs a warning and records the first guest pause such an error causes in the metadata of the operation that sends the instance, as `live_migrate_instance_io_pause`, for as long as that operation exists.
 
-Increasing `size.state` can help when that cap is the limiting factor; sufficient source-local space is also required.
+Increasing `size.state` can help when that cap is the limiting factor; when source-local free space is short, free space on the source server or retry with fewer concurrent migrations.
 This protection requires that the source server's local storage for these snapshots has no quota of its own, as on HypervisorOS.
 Disks on the `nvme` bus can't be paused when such a snapshot fills up, so live migrations that copy them are refused: migrate such an instance while it is stopped.
 

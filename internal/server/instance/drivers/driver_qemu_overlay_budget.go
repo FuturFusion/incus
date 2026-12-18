@@ -24,8 +24,8 @@ const (
 	// qemuOverlayMarginMinimum is the least room left to the guest while a migration aborts for its snapshots.
 	qemuOverlayMarginMinimum = 4 * 1024 * 1024
 
-	// qemuNBDOverlayHeadroomInterval is how often a read-only NBD export checks the free space other writers need.
-	qemuNBDOverlayHeadroomInterval = 5 * time.Second
+	// qemuOverlayHeadroomInterval is how often a watch checks the free space other writers of its snapshots' file system need.
+	qemuOverlayHeadroomInterval = 5 * time.Second
 )
 
 var (
@@ -41,10 +41,15 @@ func ephemeralSnapshotFileName(nodeName string) string {
 	return derivedBlockNodeName(nodeName, "snapf")
 }
 
+// qemuOverlayReserve returns the free space temporary snapshots leave to other writers of their file system, out of its available bytes.
+func qemuOverlayReserve(available int64) int64 {
+	return max(available/10, qemuOverlayReserveMinimum)
+}
+
 // qemuOverlayBudget returns the room live migration snapshots get out of the available bytes of their file system,
 // at most limit bytes when limit is positive, and the room left to the guest when the migration starts to abort.
 func qemuOverlayBudget(available int64, limit int64) (int64, int64, error) {
-	reserve := max(available/10, qemuOverlayReserveMinimum)
+	reserve := qemuOverlayReserve(available)
 
 	budget := available - reserve
 	if limit > 0 && limit < budget {
@@ -122,19 +127,19 @@ type qemuWatchedOverlay struct {
 
 // qemuNBDOverlayPolicy sets the watch of a read-only NBD export's snapshots apart from a live migration's.
 type qemuNBDOverlayPolicy struct {
-	path    string        // A path on the snapshots' file system that outlives the export's setup.
-	reserve int64         // The free space kept for other writers of that file system.
-	ready   chan struct{} // Closed once the export is set up, the watch acts on its own from then on.
+	ready chan struct{} // Closed once the export is set up, the watch acts on its own from then on.
 
 	reclaimed map[string]bool // The snapshots the break removed, their names may be another operation's since.
 }
 
-// qemuOverlayWatch aborts a live migration whose snapshots outgrow their budget or fail a guest write, or breaks a read-only NBD export whose snapshots run out of room.
+// qemuOverlayWatch aborts a live migration whose snapshots outgrow their budget, leave other writers too little free space or fail a guest write, or breaks a read-only NBD export whose snapshots run out of room.
 type qemuOverlayWatch struct {
 	monitor *qmp.Monitor
 	logger  logger.Logger
 	budget  int64
 	margin  int64
+	path    string                // A path on the snapshots' file system that outlives their own directory.
+	reserve int64                 // The free space kept for other writers of that file system, fixed at admission.
 	hint    string                // What the operator can do when the budget runs out.
 	nbd     *qemuNBDOverlayPolicy // Set for a read-only NBD export, nil for a live migration.
 	abort   func(error)
@@ -149,13 +154,15 @@ type qemuOverlayWatch struct {
 	stopOnce sync.Once
 }
 
-// watchMigrationOverlays starts watching the snapshots added to it and the guest's disk requests, abort is called at most once with the cause.
-func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, budget int64, margin int64, hint string, abort func(error)) *qemuOverlayWatch {
+// watchMigrationOverlays watches snapshot growth, filesystem headroom and guest disk errors, calling abort at most once.
+func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, budget int64, margin int64, reserve int64, hint string, abort func(error)) *qemuOverlayWatch {
 	w := &qemuOverlayWatch{
 		monitor:  monitor,
 		logger:   d.logger,
 		budget:   budget,
 		margin:   margin,
+		path:     internalUtil.VarPath("virtual-machines-bitmaps"),
+		reserve:  reserve,
 		hint:     hint,
 		chDone:   make(chan struct{}),
 		finished: make(chan struct{}),
@@ -192,8 +199,10 @@ func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string) (*qemuO
 		logger:   d.logger,
 		budget:   budget,
 		margin:   margin,
+		path:     path,
+		reserve:  available - budget,
 		hint:     fmt.Sprintf("free space in %q on this member", path),
-		nbd:      &qemuNBDOverlayPolicy{path: path, reserve: available - budget, ready: make(chan struct{}), reclaimed: map[string]bool{}},
+		nbd:      &qemuNBDOverlayPolicy{ready: make(chan struct{}), reclaimed: map[string]bool{}},
 		chDone:   make(chan struct{}),
 		finished: make(chan struct{}),
 	}
@@ -244,20 +253,18 @@ func (w *qemuOverlayWatch) run(chThreshold <-chan map[string]any, chIOError <-ch
 		close(w.finished)
 	}()
 
-	// An NBD export's watch acts once the export is set up, and checks the free space of its file system from then on.
-	var chHeadroom <-chan time.Time
+	// An NBD export's watch acts once the export is set up.
 	if w.nbd != nil {
 		select {
 		case <-w.nbd.ready:
 		case <-w.chDone:
 			return
 		}
-
-		ticker := time.NewTicker(qemuNBDOverlayHeadroomInterval)
-		defer ticker.Stop()
-
-		chHeadroom = ticker.C
 	}
+
+	// The free space of the snapshots' file system is checked from then on, other writers use it too.
+	ticker := time.NewTicker(qemuOverlayHeadroomInterval)
+	defer ticker.Stop()
 
 	stopping := false
 	for {
@@ -280,8 +287,8 @@ func (w *qemuOverlayWatch) run(chThreshold <-chan map[string]any, chIOError <-ch
 			case <-chThreshold:
 				threshold = true
 			case data = <-chIOError:
-			case <-chHeadroom:
-				err := w.checkNBDHeadroom()
+			case <-ticker.C:
+				err := w.checkHeadroom()
 				if err != nil {
 					w.abort(err)
 				}
@@ -317,7 +324,7 @@ func (w *qemuOverlayWatch) add(overlay qemuWatchedOverlay) error {
 	return err
 }
 
-// rearm checks the snapshots' growth against the budget and spreads the remaining room over their write thresholds.
+// rearm checks the snapshots' growth against the budget and the free space of their file system, and spreads one margin over their write thresholds.
 func (w *qemuOverlayWatch) rearm() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -353,17 +360,13 @@ func (w *qemuOverlayWatch) rearm() error {
 		return fmt.Errorf("%w (%s in use, %s allowed); %s or retry when the guest writes less", w.exceeded(), units.GetByteSizeString(used, 2), units.GetByteSizeString(w.budget, 2), w.hint)
 	}
 
-	if w.nbd != nil {
-		err = w.nbdHeadroom()
-		if err != nil {
-			return err
-		}
-
-		// Both rooms hold a margin at least, the next check comes after one margin of growth: other writers share the file system.
-		remaining = w.margin
+	err = w.headroom()
+	if err != nil {
+		return err
 	}
 
-	share := remaining / int64(len(w.overlays))
+	// Space the thresholds over one margin of growth because other writers share the file system.
+	share := w.margin / int64(len(w.overlays))
 	for i, overlay := range w.overlays {
 		err = w.monitor.BlockSetWriteThreshold(overlay.file, uint64(sizes[i]+share))
 		if err != nil {
@@ -392,22 +395,27 @@ func (w *qemuOverlayWatch) exceeded() error {
 	return errOverlayBudgetExceeded
 }
 
-// nbdHeadroom fails once an NBD export's snapshots have less than a margin left before the free space falls to what other writers keep.
-func (w *qemuOverlayWatch) nbdHeadroom() error {
-	available, err := qemuOverlayAvailable(w.nbd.path)
+// headroom fails once the snapshots have less than a margin left before the free space falls to what other writers keep.
+// The caller holds the watch's lock.
+func (w *qemuOverlayWatch) headroom() error {
+	available, err := qemuOverlayAvailable(w.path)
 	if err != nil {
-		return fmt.Errorf("%s: failed checking free space in %q on this member: %w", w.failure(), w.nbd.path, err)
+		return fmt.Errorf("%s: failed checking free space in %q on this member: %w", w.failure(), w.path, err)
 	}
 
-	if available-w.nbd.reserve < w.margin {
-		return fmt.Errorf("%w (%s free, %s kept for other writers); %s and retry", errNBDOverlayBudgetExceeded, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.nbd.reserve, 2), w.hint)
+	if available-w.reserve < w.margin {
+		if w.nbd != nil {
+			return fmt.Errorf("%w (%s free, %s kept for other writers); %s and retry", errNBDOverlayBudgetExceeded, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.reserve, 2), w.hint)
+		}
+
+		return fmt.Errorf("%s: free space in %q on this member fell below what other writers need (%s free, %s kept for other writers such as concurrent migrations, %s safety margin); retry later or free space", w.failure(), w.path, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.reserve, 2), units.GetByteSizeString(w.margin, 2))
 	}
 
 	return nil
 }
 
-// checkNBDHeadroom fails once an NBD export's file system nears the free space kept for other writers.
-func (w *qemuOverlayWatch) checkNBDHeadroom() error {
+// checkHeadroom fails once the snapshots' file system nears the free space kept for other writers.
+func (w *qemuOverlayWatch) checkHeadroom() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -415,7 +423,7 @@ func (w *qemuOverlayWatch) checkNBDHeadroom() error {
 		return nil
 	}
 
-	return w.nbdHeadroom()
+	return w.headroom()
 }
 
 // startNBD lets the watch of a set up NBD export act on its own, after checking its snapshots once more.
@@ -463,7 +471,7 @@ func (w *qemuOverlayWatch) nodes() []string {
 
 // breakNBD cancels the backup jobs of an NBD export and frees their snapshots: the export's reads fail from now on, the guest writes on.
 func (w *qemuOverlayWatch) breakNBD(cause error) {
-	w.logger.Error("Breaking read-only NBD export to protect filesystem space", logger.Ctx{"err": cause, "path": w.nbd.path, "budget": w.budget, "reserve": w.nbd.reserve, "margin": w.margin})
+	w.logger.Error("Breaking read-only NBD export to protect filesystem space", logger.Ctx{"err": cause, "path": w.path, "budget": w.budget, "reserve": w.reserve, "margin": w.margin})
 
 	// Every job stops copying before any snapshot goes, a running job keeps its snapshot in use.
 	cancelled := []string{}

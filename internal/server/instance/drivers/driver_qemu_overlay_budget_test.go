@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/project"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/logger"
 )
 
@@ -74,6 +76,18 @@ func TestQemuOverlayBudget(t *testing.T) {
 	}
 }
 
+// TestQemuOverlayReserve checks the free space temporary snapshots leave to other writers of their file system.
+func TestQemuOverlayReserve(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	const gib = 1024 * mib
+
+	for available, reserve := range map[int64]int64{100 * gib: 10 * gib, 200 * mib: 32 * mib, 0: 32 * mib} {
+		if qemuOverlayReserve(available) != reserve {
+			t.Errorf("Reserve of %d available bytes is %d, want %d", available, qemuOverlayReserve(available), reserve)
+		}
+	}
+}
+
 // TestQemuOverlayAbort checks that only the first cause of an abort is kept and how its recovery is reported.
 func TestQemuOverlayAbort(t *testing.T) {
 	abort := &qemuOverlayAbort{}
@@ -122,8 +136,14 @@ func TestQemuOverlayRegistrationAbort(t *testing.T) {
 			model.fail = map[string]error{command: errors.New("Injected watch failure")}
 			model.mu.Unlock()
 
+			// The snapshots' file system has room, only the injected command fails.
+			err = os.MkdirAll(internalUtil.VarPath("virtual-machines-bitmaps"), 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
 			aborted := make(chan error, 1)
-			watch := d.watchMigrationOverlays(monitor, 1024*1024*1024, 64*1024*1024, "free space", func(cause error) {
+			watch := d.watchMigrationOverlays(monitor, 1024*1024*1024, 64*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
 				aborted <- cause
 			})
 			defer watch.stop()
@@ -157,6 +177,7 @@ func TestQemuOverlayWatchShutdown(t *testing.T) {
 	var cause error
 	watch := &qemuOverlayWatch{
 		logger: logger.AddContext(logger.Ctx{}),
+		path:   t.TempDir(),
 		abort: func(err error) {
 			cause = err
 		},
@@ -195,6 +216,13 @@ func TestQemuOverlayWatchShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("The stopped watcher accepted a late event: %v", err)
 	}
+
+	// A stopped watch no longer checks the free space, its file system may be gone.
+	watch.path = filepath.Join(t.TempDir(), "missing")
+	err = watch.checkHeadroom()
+	if err != nil {
+		t.Fatalf("The stopped watcher checked the free space: %v", err)
+	}
 }
 
 // TestQemuOverlayInitialSizeCharged checks that a snapshot file's own size counts before QEMU wrote to it.
@@ -210,8 +238,13 @@ func TestQemuOverlayInitialSizeCharged(t *testing.T) {
 	model.fileNodes = map[string]string{"incus_root-snapf": "incus_root-snap"}
 	model.mu.Unlock()
 
+	err = os.MkdirAll(internalUtil.VarPath("virtual-machines-bitmaps"), 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	aborted := make(chan error, 1)
-	watch := d.watchMigrationOverlays(monitor, 100*1024*1024, 10*1024*1024, "free space", func(cause error) {
+	watch := d.watchMigrationOverlays(monitor, 100*1024*1024, 10*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
 		aborted <- cause
 	})
 	defer watch.stop()
