@@ -364,13 +364,30 @@ func pruneExpiredBackupsTask(d *Daemon) (task.Func, task.Schedule) {
 	return f, schedule
 }
 
+// backupFilesAreLocal returns whether the server is standalone, so that every stored backup file is on it.
+func backupFilesAreLocal(ctx context.Context, tx *db.ClusterTx) (bool, error) {
+	members, err := tx.GetNodes(ctx)
+	if err != nil {
+		return false, fmt.Errorf("Failed getting cluster members: %w", err)
+	}
+
+	return len(members) == 1 && members[0].Address == "0.0.0.0", nil
+}
+
 func pruneExpiredInstanceBackups(ctx context.Context, s *state.State) error {
 	var backups []db.InstanceBackup
+	var filesAreLocal bool
 
 	// Get the list of expired backups.
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 		backups, err = tx.GetExpiredInstanceBackups(ctx)
+		if err != nil {
+			return err
+		}
+
+		filesAreLocal, err = backupFilesAreLocal(ctx, tx)
+
 		return err
 	})
 	if err != nil {
@@ -381,6 +398,11 @@ func pruneExpiredInstanceBackups(ctx context.Context, s *state.State) error {
 		inst, err := instance.LoadByID(s, b.InstanceID)
 		if err != nil {
 			return fmt.Errorf("Error loading instance for deleting backup %q: %w", b.Name, err)
+		}
+
+		// Only the member holding the backup file can delete it, so leave the record to that member.
+		if !filesAreLocal && !util.PathExists(internalUtil.VarPath("backups", "instances", project.Instance(inst.Project().Name, b.Name))) {
+			continue
 		}
 
 		instBackup := backup.NewInstanceBackup(s, inst, b.ID, b.Name, b.CreationDate, b.ExpiryDate, b.InstanceOnly, b.RootOnly, b.OptimizedStorage)
@@ -630,11 +652,23 @@ func volumeBackupWriteIndex(projectName string, volumeName string, pool storageP
 }
 
 func pruneExpiredStorageVolumeBackups(ctx context.Context, s *state.State) error {
-	var volumeBackups []*backup.VolumeBackup
+	// expiredVolumeBackup is an expired backup with its file and whether only the member holding that file may delete it.
+	type expiredVolumeBackup struct {
+		backup            *backup.VolumeBackup
+		path              string
+		requiresLocalFile bool
+	}
+
+	var volumeBackups []expiredVolumeBackup
 
 	// Get the list of expired backups.
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		nodeID := tx.GetNodeID()
+
+		filesAreLocal, err := backupFilesAreLocal(ctx, tx)
+		if err != nil {
+			return err
+		}
 
 		backups, err := tx.GetExpiredStorageVolumeBackups(ctx)
 		if err != nil {
@@ -655,7 +689,11 @@ func pruneExpiredStorageVolumeBackups(ctx context.Context, s *state.State) error
 
 			volBackup := backup.NewVolumeBackup(s, vol.ProjectName, vol.PoolName, vol.Name, b.ID, b.Name, b.CreationDate, b.ExpiryDate, b.VolumeOnly, b.OptimizedStorage)
 
-			volumeBackups = append(volumeBackups, volBackup)
+			volumeBackups = append(volumeBackups, expiredVolumeBackup{
+				backup:            volBackup,
+				path:              internalUtil.VarPath("backups", "custom", vol.PoolName, project.StorageVolume(vol.ProjectName, b.Name)),
+				requiresLocalFile: vol.NodeID == -1 && !filesAreLocal,
+			})
 		}
 
 		return nil
@@ -667,9 +705,14 @@ func pruneExpiredStorageVolumeBackups(ctx context.Context, s *state.State) error
 	// The deletion is done outside of the transaction to avoid any unnecessary IO while inside of
 	// the transaction.
 	for _, b := range volumeBackups {
-		err := b.Delete()
+		// A pool-wide volume's backup file is only on the member that created it, so leave the record to that member.
+		if b.requiresLocalFile && !util.PathExists(b.path) {
+			continue
+		}
+
+		err := b.backup.Delete()
 		if err != nil {
-			return fmt.Errorf("Error deleting storage volume backup %q: %w", b.Name(), err)
+			return fmt.Errorf("Error deleting storage volume backup %q: %w", b.backup.Name(), err)
 		}
 	}
 
@@ -867,10 +910,22 @@ func bucketBackupWriteIndex(projectName string, bucketName string, pool storageP
 }
 
 func pruneExpiredStorageBucketBackups(ctx context.Context, s *state.State) error {
-	var bucketBackups []*backup.BucketBackup
+	// expiredBucketBackup is an expired backup with its file and whether only the member holding that file may delete it.
+	type expiredBucketBackup struct {
+		backup            *backup.BucketBackup
+		path              string
+		requiresLocalFile bool
+	}
+
+	var bucketBackups []expiredBucketBackup
 
 	// Get the list of expired backups.
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		filesAreLocal, err := backupFilesAreLocal(ctx, tx)
+		if err != nil {
+			return err
+		}
+
 		backups, err := tx.GetExpiredStorageBucketBackups(ctx)
 		if err != nil {
 			return fmt.Errorf("Unable to retrieve the list of expired storage bucket backups: %w", err)
@@ -883,9 +938,18 @@ func pruneExpiredStorageBucketBackups(ctx context.Context, s *state.State) error
 				continue
 			}
 
+			// Ignore buckets on other members, but include buckets of remote pools (no location).
+			if bucket.Location != "" && bucket.Location != s.ServerName {
+				continue
+			}
+
 			bucketBackup := backup.NewBucketBackup(s, bucket.Project, bucket.PoolName, bucket.Name, b.ID, b.Name, b.CreationDate, b.ExpiryDate)
 
-			bucketBackups = append(bucketBackups, bucketBackup)
+			bucketBackups = append(bucketBackups, expiredBucketBackup{
+				backup:            bucketBackup,
+				path:              internalUtil.VarPath("backups", "buckets", bucket.PoolName, project.StorageBucket(bucket.Project, b.Name)),
+				requiresLocalFile: bucket.Location == "" && !filesAreLocal,
+			})
 		}
 
 		return nil
@@ -897,9 +961,14 @@ func pruneExpiredStorageBucketBackups(ctx context.Context, s *state.State) error
 	// The deletion is done outside of the transaction to avoid any unnecessary IO while inside of
 	// the transaction.
 	for _, b := range bucketBackups {
-		err := b.Delete()
+		// A pool-wide bucket's backup file is only on the member that created it, so leave the record to that member.
+		if b.requiresLocalFile && !util.PathExists(b.path) {
+			continue
+		}
+
+		err := b.backup.Delete()
 		if err != nil {
-			return fmt.Errorf("Error deleting storage volume backup %q: %w", b.Name(), err)
+			return fmt.Errorf("Error deleting storage volume backup %q: %w", b.backup.Name(), err)
 		}
 	}
 
