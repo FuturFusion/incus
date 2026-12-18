@@ -727,8 +727,11 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		}
 
 		// Only trigger application on related bridged networks that directly use the ACL.
+		// Bridge networks only exist in the default project, so their own ACLs are default project ACLs. In another
+		// project, a bridge here comes from a profile NIC on a bridge shared from the default project, whose
+		// instance NICs are updated below.
 		networkACLs := util.SplitNTrimSpace(aclNet.Config["security.acls"], ",", -1, true)
-		if slices.Contains(networkACLs, d.info.Name) {
+		if d.projectName == api.ProjectDefaultName && slices.Contains(networkACLs, d.info.Name) {
 			err = FirewallApplyACLRules(d.state, d.logger, d.projectName, aclNet)
 			if err != nil {
 				return err

@@ -296,6 +296,23 @@ func NetworkProjectForName(c *db.Cluster, projectName string, networkName string
 	return effectiveProjectName, p, nil
 }
 
+// NetworkProjectForNameFromTransaction returns the effective project name to use for the given network based on the
+// requested project, using the supplied transaction. Networks shared from the default project resolve to the default
+// project.
+func NetworkProjectForNameFromTransaction(ctx context.Context, tx *db.ClusterTx, projectName string, networkName string) (string, error) {
+	dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
+	if err != nil {
+		return "", fmt.Errorf("Failed loading project %q: %w", projectName, err)
+	}
+
+	p, err := dbProject.ToAPI(ctx, tx.Tx())
+	if err != nil {
+		return "", fmt.Errorf("Failed loading project %q: %w", projectName, err)
+	}
+
+	return NetworkProjectForNameFromRecord(p, networkName), nil
+}
+
 // NetworkAllowed returns whether access is allowed to a particular network based on projectConfig.
 func NetworkAllowed(reqProjectConfig map[string]string, networkName string, isManaged bool) bool {
 	// If project is not restricted, then access to network is allowed.

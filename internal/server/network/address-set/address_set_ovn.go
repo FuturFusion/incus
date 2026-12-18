@@ -12,6 +12,7 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
@@ -112,6 +113,7 @@ func ovnAddressSetIsUsed(s *state.State, projectName string, setName string, ign
 	used := false
 	err = ACLUsedBy(s, projectName, func(ctx context.Context, tx *db.ClusterTx, _ []string, usageType any, nicName string, nicConfig map[string]string) error {
 		var network *api.Network
+		var nicProjectName string
 		switch u := usageType.(type) {
 		case db.InstanceArgs:
 			ignoreInst, isIgnoreInst := ignoreUsageType.(instance.Instance)
@@ -119,8 +121,11 @@ func ovnAddressSetIsUsed(s *state.State, projectName string, setName string, ign
 				return nil
 			}
 
+			nicProjectName = u.Project
+
 		case dbCluster.Profile:
 			// Profile NIC usage always counts.
+			nicProjectName = u.Project
 
 		case *api.Network:
 			ignoreNet, isIgnoreNet := ignoreUsageType.(*api.Network)
@@ -138,7 +143,13 @@ func ovnAddressSetIsUsed(s *state.State, projectName string, setName string, ign
 		}
 
 		if network == nil {
-			_, nicNetwork, _, err := tx.GetNetworkInAnyState(ctx, projectName, nicConfig["network"])
+			// The NIC's network may be shared from the default project while its ACLs are its own project's.
+			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, nicProjectName, nicConfig["network"])
+			if err != nil {
+				return err
+			}
+
+			_, nicNetwork, _, err := tx.GetNetworkInAnyState(ctx, networkProjectName, nicConfig["network"])
 			if err != nil {
 				return fmt.Errorf("Failed to load network %q: %w", nicConfig["network"], err)
 			}

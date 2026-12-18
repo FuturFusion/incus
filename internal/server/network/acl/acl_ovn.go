@@ -1354,7 +1354,13 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 				return nil
 			}
 
-			netID, network, _, err := tx.GetNetworkInAnyState(ctx, aclProjectName, nicConfig["network"])
+			// The NIC's network may be shared from the default project while its ACLs are its own project's.
+			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, u.Project, nicConfig["network"])
+			if err != nil {
+				return err
+			}
+
+			netID, network, _, err := tx.GetNetworkInAnyState(ctx, networkProjectName, nicConfig["network"])
 			if err != nil {
 				return fmt.Errorf("Failed to load network %q: %w", nicConfig["network"], err)
 			}
@@ -1414,7 +1420,13 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 				return nil
 			}
 
-			netID, network, _, err := tx.GetNetworkInAnyState(ctx, aclProjectName, nicConfig["network"])
+			// The NIC's network may be shared from the default project while its ACLs are its own project's.
+			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, u.Project, nicConfig["network"])
+			if err != nil {
+				return err
+			}
+
+			netID, network, _, err := tx.GetNetworkInAnyState(ctx, networkProjectName, nicConfig["network"])
 			if err != nil {
 				return fmt.Errorf("Failed to load network %q: %w", nicConfig["network"], err)
 			}
