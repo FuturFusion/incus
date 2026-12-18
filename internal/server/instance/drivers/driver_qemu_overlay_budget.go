@@ -3,9 +3,13 @@ package drivers
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
+	"time"
 
+	"github.com/lxc/incus/v7/internal/linux"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/units"
 )
@@ -19,10 +23,18 @@ const (
 
 	// qemuOverlayMarginMinimum is the least room left to the guest while a migration aborts for its snapshots.
 	qemuOverlayMarginMinimum = 4 * 1024 * 1024
+
+	// qemuNBDOverlayHeadroomInterval is how often a read-only NBD export checks the free space other writers need.
+	qemuNBDOverlayHeadroomInterval = 5 * time.Second
 )
 
-// errOverlayBudgetExceeded marks a live migration aborted because its snapshots used up their room.
-var errOverlayBudgetExceeded = errors.New("Live migration aborted: the guest wrote more than its temporary migration snapshots have room for")
+var (
+	// errOverlayBudgetExceeded marks a live migration aborted because its snapshots used up their room.
+	errOverlayBudgetExceeded = errors.New("Live migration aborted: the guest wrote more than its temporary migration snapshots have room for")
+
+	// errNBDOverlayBudgetExceeded marks a read-only NBD export broken because its snapshots used up their room.
+	errNBDOverlayBudgetExceeded = errors.New("Temporary NBD backup snapshots exhausted their budget or filesystem headroom")
+)
 
 // ephemeralSnapshotFileName returns the node name of the file holding the temporary snapshot of a disk.
 func ephemeralSnapshotFileName(nodeName string) string {
@@ -45,6 +57,16 @@ func qemuOverlayBudget(available int64, limit int64) (int64, int64, error) {
 	}
 
 	return budget, margin, nil
+}
+
+// qemuOverlayAvailable returns the bytes unprivileged writers can still use on the file system holding path.
+func qemuOverlayAvailable(path string) (int64, error) {
+	fsStat, err := linux.StatVFS(path)
+	if err != nil {
+		return 0, err
+	}
+
+	return int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64)), nil
 }
 
 // qemuOverlayAbort records why a live migration was aborted for its snapshots and whether their writes got merged back.
@@ -98,13 +120,23 @@ type qemuWatchedOverlay struct {
 	initial int64  // The file's size before QEMU wrote to it.
 }
 
-// qemuOverlayWatch aborts a live migration whose snapshots outgrow their budget or fail a guest write.
+// qemuNBDOverlayPolicy sets the watch of a read-only NBD export's snapshots apart from a live migration's.
+type qemuNBDOverlayPolicy struct {
+	path    string        // A path on the snapshots' file system that outlives the export's setup.
+	reserve int64         // The free space kept for other writers of that file system.
+	ready   chan struct{} // Closed once the export is set up, the watch acts on its own from then on.
+
+	reclaimed map[string]bool // The snapshots the break removed, their names may be another operation's since.
+}
+
+// qemuOverlayWatch aborts a live migration whose snapshots outgrow their budget or fail a guest write, or breaks a read-only NBD export whose snapshots run out of room.
 type qemuOverlayWatch struct {
 	monitor *qmp.Monitor
 	logger  logger.Logger
 	budget  int64
 	margin  int64
-	hint    string // What the operator can do when the budget runs out.
+	hint    string                // What the operator can do when the budget runs out.
+	nbd     *qemuNBDOverlayPolicy // Set for a read-only NBD export, nil for a live migration.
 	abort   func(error)
 
 	mu       sync.Mutex
@@ -134,16 +166,71 @@ func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, budget int64, margin
 		once.Do(func() { abort(cause) })
 	}
 
-	chThreshold, unlistenThreshold := monitor.ListenForEvent(qmp.EventBlockWriteThreshold)
-	chIOError, unlistenIOError := monitor.ListenForEvent(qmp.EventBlockIOError)
+	w.listen()
+
+	return w
+}
+
+// watchNBDOverlays admits a read-only NBD export whose snapshots go to overlayDir, its watch breaks the export when they run out of room.
+func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string) (*qemuOverlayWatch, error) {
+	available, err := qemuOverlayAvailable(overlayDir)
+	if err != nil {
+		return nil, fmt.Errorf("Read-only NBD export refused: failed checking free space in %q on this member: %w", overlayDir, err)
+	}
+
+	// No size.state cap: ordinary backups of busy instances overwrite more than a state volume holds.
+	budget, margin, err := qemuOverlayBudget(available, 0)
+	if err != nil {
+		return nil, fmt.Errorf("Read-only NBD export refused: insufficient free space for temporary backup snapshots in %q on this member (at least %d MiB of snapshot budget is required); free space and retry", overlayDir, qemuOverlayBudgetMinimum/1024/1024)
+	}
+
+	// The snapshots' own directory goes once they are open, later checks look at the file system through its parent.
+	path := internalUtil.VarPath("virtual-machines-bitmaps")
+
+	w := &qemuOverlayWatch{
+		monitor:  monitor,
+		logger:   d.logger,
+		budget:   budget,
+		margin:   margin,
+		hint:     fmt.Sprintf("free space in %q on this member", path),
+		nbd:      &qemuNBDOverlayPolicy{path: path, reserve: available - budget, ready: make(chan struct{}), reclaimed: map[string]bool{}},
+		chDone:   make(chan struct{}),
+		finished: make(chan struct{}),
+	}
+
+	var once sync.Once
+	w.abort = func(cause error) {
+		once.Do(func() {
+			// Nothing acts on the snapshots after this, an export still being set up fails with the cause instead.
+			w.retire()
+			if w.started() {
+				w.breakNBD(cause)
+			}
+		})
+	}
+
+	w.listen()
+
+	return w, nil
+}
+
+// listen subscribes to the events the watch acts on and starts processing them.
+func (w *qemuOverlayWatch) listen() {
+	chThreshold, unlistenThreshold := w.monitor.ListenForEvent(qmp.EventBlockWriteThreshold)
+
+	// Failed guest disk requests only matter to a live migration, a guest that saw one mustn't be handed over.
+	var chIOError <-chan map[string]any
+	unlistenIOError := func() {}
+	if w.nbd == nil {
+		chIOError, unlistenIOError = w.monitor.ListenForEvent(qmp.EventBlockIOError)
+	}
+
 	w.unlisten = func() {
 		unlistenThreshold()
 		unlistenIOError()
 	}
 
 	go w.run(chThreshold, chIOError)
-
-	return w
 }
 
 // run processes events until shutdown, including events queued before the listeners were removed.
@@ -156,6 +243,21 @@ func (w *qemuOverlayWatch) run(chThreshold <-chan map[string]any, chIOError <-ch
 
 		close(w.finished)
 	}()
+
+	// An NBD export's watch acts once the export is set up, and checks the free space of its file system from then on.
+	var chHeadroom <-chan time.Time
+	if w.nbd != nil {
+		select {
+		case <-w.nbd.ready:
+		case <-w.chDone:
+			return
+		}
+
+		ticker := time.NewTicker(qemuNBDOverlayHeadroomInterval)
+		defer ticker.Stop()
+
+		chHeadroom = ticker.C
+	}
 
 	stopping := false
 	for {
@@ -178,6 +280,13 @@ func (w *qemuOverlayWatch) run(chThreshold <-chan map[string]any, chIOError <-ch
 			case <-chThreshold:
 				threshold = true
 			case data = <-chIOError:
+			case <-chHeadroom:
+				err := w.checkNBDHeadroom()
+				if err != nil {
+					w.abort(err)
+				}
+
+				continue
 			}
 		}
 
@@ -219,7 +328,7 @@ func (w *qemuOverlayWatch) rearm() error {
 
 	offsets, err := w.monitor.QueryNodeWriteOffsets()
 	if err != nil {
-		return fmt.Errorf("Live migration aborted: failed checking the growth of its temporary snapshots: %w", err)
+		return fmt.Errorf("%s: failed checking the growth of its temporary snapshots: %w", w.failure(), err)
 	}
 
 	sizes := make([]int64, 0, len(w.overlays))
@@ -227,7 +336,7 @@ func (w *qemuOverlayWatch) rearm() error {
 	for _, overlay := range w.overlays {
 		offset, ok := offsets[overlay.file]
 		if !ok {
-			return fmt.Errorf("Live migration aborted: no write statistics for temporary snapshot %q", overlay.node)
+			return fmt.Errorf("%s: no write statistics for temporary snapshot %q", w.failure(), overlay.node)
 		}
 
 		size := max(overlay.initial, int64(offset))
@@ -237,18 +346,157 @@ func (w *qemuOverlayWatch) rearm() error {
 
 	remaining := w.budget - used
 	if remaining < w.margin {
-		return fmt.Errorf("%w (%s in use, %s allowed); %s or retry when the guest writes less", errOverlayBudgetExceeded, units.GetByteSizeString(used, 2), units.GetByteSizeString(w.budget, 2), w.hint)
+		if w.nbd != nil {
+			return fmt.Errorf("%w (%s in use, %s allowed); %s and retry", w.exceeded(), units.GetByteSizeString(used, 2), units.GetByteSizeString(w.budget, 2), w.hint)
+		}
+
+		return fmt.Errorf("%w (%s in use, %s allowed); %s or retry when the guest writes less", w.exceeded(), units.GetByteSizeString(used, 2), units.GetByteSizeString(w.budget, 2), w.hint)
+	}
+
+	if w.nbd != nil {
+		err = w.nbdHeadroom()
+		if err != nil {
+			return err
+		}
+
+		// Both rooms hold a margin at least, the next check comes after one margin of growth: other writers share the file system.
+		remaining = w.margin
 	}
 
 	share := remaining / int64(len(w.overlays))
 	for i, overlay := range w.overlays {
 		err = w.monitor.BlockSetWriteThreshold(overlay.file, uint64(sizes[i]+share))
 		if err != nil {
-			return fmt.Errorf("Live migration aborted: failed watching the growth of its temporary snapshots: %w", err)
+			return fmt.Errorf("%s: failed watching the growth of its temporary snapshots: %w", w.failure(), err)
 		}
 	}
 
 	return nil
+}
+
+// failure returns how the watch's errors begin.
+func (w *qemuOverlayWatch) failure() string {
+	if w.nbd != nil {
+		return "Read-only NBD export broken"
+	}
+
+	return "Live migration aborted"
+}
+
+// exceeded returns the error the watch wraps once its snapshots run out of room.
+func (w *qemuOverlayWatch) exceeded() error {
+	if w.nbd != nil {
+		return errNBDOverlayBudgetExceeded
+	}
+
+	return errOverlayBudgetExceeded
+}
+
+// nbdHeadroom fails once an NBD export's snapshots have less than a margin left before the free space falls to what other writers keep.
+func (w *qemuOverlayWatch) nbdHeadroom() error {
+	available, err := qemuOverlayAvailable(w.nbd.path)
+	if err != nil {
+		return fmt.Errorf("%s: failed checking free space in %q on this member: %w", w.failure(), w.nbd.path, err)
+	}
+
+	if available-w.nbd.reserve < w.margin {
+		return fmt.Errorf("%w (%s free, %s kept for other writers); %s and retry", errNBDOverlayBudgetExceeded, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.nbd.reserve, 2), w.hint)
+	}
+
+	return nil
+}
+
+// checkNBDHeadroom fails once an NBD export's file system nears the free space kept for other writers.
+func (w *qemuOverlayWatch) checkNBDHeadroom() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.stopped || len(w.overlays) == 0 {
+		return nil
+	}
+
+	return w.nbdHeadroom()
+}
+
+// startNBD lets the watch of a set up NBD export act on its own, after checking its snapshots once more.
+func (w *qemuOverlayWatch) startNBD() error {
+	err := w.rearm()
+	if err != nil {
+		w.abort(err)
+		return err
+	}
+
+	close(w.nbd.ready)
+	return nil
+}
+
+// started returns whether the watch of an NBD export acts on its own.
+func (w *qemuOverlayWatch) started() bool {
+	select {
+	case <-w.nbd.ready:
+		return true
+	default:
+		return false
+	}
+}
+
+// retire makes the watch ignore its events and checks from now on, waiting for one in progress.
+func (w *qemuOverlayWatch) retire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.stopped = true
+}
+
+// nodes returns the snapshots the watch counts.
+func (w *qemuOverlayWatch) nodes() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	nodes := make([]string, 0, len(w.overlays))
+	for _, overlay := range w.overlays {
+		nodes = append(nodes, overlay.node)
+	}
+
+	return nodes
+}
+
+// breakNBD cancels the backup jobs of an NBD export and frees their snapshots: the export's reads fail from now on, the guest writes on.
+func (w *qemuOverlayWatch) breakNBD(cause error) {
+	w.logger.Error("Breaking read-only NBD export to protect filesystem space", logger.Ctx{"err": cause, "path": w.nbd.path, "budget": w.budget, "reserve": w.nbd.reserve, "margin": w.margin})
+
+	// Every job stops copying before any snapshot goes, a running job keeps its snapshot in use.
+	cancelled := []string{}
+	for _, node := range w.nodes() {
+		err := w.monitor.BlockJobCancelWait(node)
+		if err != nil {
+			w.logger.Warn("Failed cancelling temporary NBD backup job", logger.Ctx{"overlay": node, "err": err})
+			continue
+		}
+
+		cancelled = append(cancelled, node)
+	}
+
+	// The export's own nodes stay until its teardown, which takes the snapshots being gone.
+	for _, node := range cancelled {
+		err := w.monitor.RemoveBlockDevice(node)
+		if err != nil {
+			w.logger.Warn("Failed reclaiming temporary NBD backup snapshot", logger.Ctx{"overlay": node, "err": err})
+			continue
+		}
+
+		w.mu.Lock()
+		w.nbd.reclaimed[node] = true
+		w.mu.Unlock()
+	}
+}
+
+// reclaimed returns whether the break removed the snapshot, the teardown then leaves its name alone.
+func (w *qemuOverlayWatch) reclaimed(node string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.nbd.reclaimed[node]
 }
 
 // ioError returns the abort cause for a failed guest disk request. Any such request aborts the migration: QEMU names

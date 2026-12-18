@@ -47,6 +47,7 @@ For virtual machines, QEMU 8.2 or higher is required.
 
 Read-only NBD exports of running virtual machines require QEMU 10.1 or higher, including exports through the instance and storage volume endpoints.
 Exports of stopped instances are unaffected.
+Read-only NBD exports of running virtual machines need free space on the `INCUS_DIR` file system for temporary snapshots: setup is refused when too little space is available, and low space caused by snapshot growth or other writers breaks the backup's reads and releases its snapshots without pausing the instance.
 
 When using `virtiofsd`, only the [Rust rewrite](https://gitlab.com/virtio-fs/virtiofsd) of `virtiofsd` is supported.
 

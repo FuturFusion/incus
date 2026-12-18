@@ -10994,6 +10994,16 @@ func (d *qemu) removeEphemeralOverlay(monitor *qmp.Monitor, overlayNode string) 
 	return nil
 }
 
+// removeNBDOverlay tears down an export's snapshot, only its export node once the export's break removed the snapshot itself.
+func (d *qemu) removeNBDOverlay(monitor *qmp.Monitor, overlayWatch *qemuOverlayWatch, overlayNode string) error {
+	if overlayWatch == nil || !overlayWatch.reclaimed(overlayNode) {
+		return d.removeEphemeralOverlay(monitor, overlayNode)
+	}
+
+	// The snapshot's name and job ID may be another operation's by now, a live migration's for one.
+	return monitor.RemoveBlockDevice(ephemeralSnapshotAccessName(overlayNode))
+}
+
 // prepareNBDOverlayDir creates the member-local directory of an export's overlays, its cleanup removes it once they are open.
 func (d *qemu) prepareNBDOverlayDir() (string, func(), error) {
 	metadataDir := d.localImageMetadataDir()
@@ -16331,14 +16341,20 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	defer reverter.Fail()
 
 	overlayNode := ""
+	var overlayWatch *qemuOverlayWatch
 
 	disconnect := func() {
+		// Nothing watches the snapshot once it goes.
+		if overlayWatch != nil {
+			overlayWatch.stop()
+		}
+
 		d.logger.Debug("User requested NBD server stopped")
 		_ = nbdConn.Close()
 		_ = monitor.NBDServerStop()
 
 		if overlayNode != "" {
-			err := d.removeEphemeralOverlay(monitor, overlayNode)
+			err := d.removeNBDOverlay(monitor, overlayWatch, overlayNode)
 			if err != nil {
 				d.logger.Error("Failed removing temporary snapshot overlay", logger.Ctx{"overlay": overlayNode, "err": err})
 			}
@@ -16382,9 +16398,23 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 
 		defer removeOverlayDir()
 
-		snapNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, overlayDir)
+		// Keep the snapshot from filling this member's file system.
+		overlayWatch, err = d.watchNBDOverlays(monitor, overlayDir)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		snapNode, baseNode, initialSize, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, overlayDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
+		}
+
+		// Count the snapshot against its room before it takes any copy.
+		err = overlayWatch.add(qemuWatchedOverlay{node: snapNode, file: ephemeralSnapshotFileName(blockExport), initial: initialSize})
+		if err != nil {
+			overlayWatch.stop()
+			removeOverlay()
+			return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
 		}
 
 		// A full overlay breaks the snapshot, failing the export's reads rather than the guest's writes.
@@ -16397,6 +16427,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 			FilterNodeName: ephemeralSnapshotFilterName(snapNode),
 		}})
 		if err != nil {
+			overlayWatch.stop()
 			removeOverlay()
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
 		}
@@ -16420,6 +16451,14 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	err = monitor.NBDBlockExportAdd(exportNode, "", writable, blockExport, bitmapNames)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed adding disk to NBD server: %w", err)
+	}
+
+	// The snapshot's watch acts on its own from now on.
+	if overlayWatch != nil {
+		err = overlayWatch.startNBD()
+		if err != nil {
+			return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
+		}
 	}
 
 	cleanup := reverter.Clone().Fail
@@ -16615,6 +16654,14 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 
 	defer removeOverlayDir()
 
+	// Keep the snapshots from filling this member's file system.
+	overlayWatch, err := d.watchNBDOverlays(monitor, overlayDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	reverter.Add(overlayWatch.stop)
+
 	type exportTarget struct {
 		deviceName  string
 		overlayNode string
@@ -16646,12 +16693,22 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			bitmapNames = append(bitmapNames, b.Name)
 		}
 
-		overlayNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, overlayDir)
+		overlayNode, baseNode, initialSize, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, overlayDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot for %q: %w", devName, err)
 		}
 
-		reverter.Add(removeOverlay)
+		// Nothing watches the snapshots once any of them goes.
+		reverter.Add(func() {
+			overlayWatch.stop()
+			removeOverlay()
+		})
+
+		// Count the snapshot against the export's room before it takes any copy.
+		err = overlayWatch.add(qemuWatchedOverlay{node: overlayNode, file: ephemeralSnapshotFileName(nodeName), initial: initialSize})
+		if err != nil {
+			return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
+		}
 
 		// A full overlay breaks the snapshot, failing the export's reads rather than the guest's writes.
 		backups = append(backups, qmp.BlockDevBackupTarget{
@@ -16677,6 +16734,9 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 	reverter.Success()
 
 	stop := func() {
+		// Nothing watches the snapshots once they go.
+		overlayWatch.stop()
+
 		d.logger.Debug("User requested NBD server stopped")
 		_ = nbdConn.Close()
 
@@ -16688,7 +16748,7 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		_ = os.Remove(d.nbdPath())
 
 		for _, overlayNode := range overlays {
-			err := d.removeEphemeralOverlay(monitor, overlayNode)
+			err := d.removeNBDOverlay(monitor, overlayWatch, overlayNode)
 			if err != nil {
 				d.logger.Error("Failed removing temporary snapshot overlay", logger.Ctx{"overlay": overlayNode, "err": err})
 			}
@@ -16714,6 +16774,13 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			stop()
 			return nil, nil, fmt.Errorf("Failed adding disk %q to NBD server: %w", target.deviceName, err)
 		}
+	}
+
+	// The snapshots' watch acts on its own from now on.
+	err = overlayWatch.startNBD()
+	if err != nil {
+		stop()
+		return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
 	}
 
 	// Register the session, it's stopped once its last connection is released.
