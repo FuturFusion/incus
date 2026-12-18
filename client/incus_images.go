@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -631,9 +632,10 @@ func (r *ProtocolIncus) CreateImage(image api.ImagesPost, args *ImageCreateArgs)
 
 	// Setup an Operation wrapper
 	op := operation{
-		Operation: *respOperation,
-		r:         r,
-		chActive:  make(chan bool),
+		Operation:    *respOperation,
+		r:            r,
+		skipListener: r.getSkipEvents(),
+		chActive:     make(chan bool),
 	}
 
 	return &op, nil
@@ -742,6 +744,94 @@ func (r *ProtocolIncus) tryCopyImage(req api.ImagesPost, urls []string) (RemoteO
 	return &rop, nil
 }
 
+// cleanupImageCopyTempFiles closes and removes the temporary files of a relay image copy.
+func cleanupImageCopyTempFiles(metaFile *os.File, rootfsFile *os.File) {
+	for _, file := range []*os.File{rootfsFile, metaFile} {
+		if file == nil {
+			continue
+		}
+
+		name := file.Name()
+		logger.WarnOnErrorExcept(file.Close, []error{os.ErrClosed}, "Failed to close temporary file")
+		logger.WarnOnError(func() error { return os.Remove(name) }, "Failed to remove temporary file")
+	}
+}
+
+// finishImageRelay applies what a relay upload can't carry: alias descriptions, legacy aliases and source metadata.
+func (r *ProtocolIncus) finishImageRelay(op Operation, image api.Image, aliases []api.ImageAlias, serverCreatesAliases bool) error {
+	needsFingerprint := image.Properties != nil || !image.ExpiresAt.IsZero()
+	for _, alias := range aliases {
+		if !serverCreatesAliases || alias.Description != "" {
+			needsFingerprint = true
+		}
+	}
+
+	if !needsFingerprint {
+		return nil
+	}
+
+	fingerprint, ok := op.Get().Metadata["fingerprint"].(string)
+	if !ok || fingerprint == "" {
+		return fmt.Errorf("Failed to copy image: %w", errors.New("Bad fingerprint"))
+	}
+
+	// The upload creates the aliases on current servers, but without their descriptions.
+	for _, entry := range aliases {
+		if serverCreatesAliases {
+			if entry.Description == "" {
+				continue
+			}
+
+			err := r.UpdateImageAlias(entry.Name, api.ImageAliasesEntryPut{Description: entry.Description, Target: fingerprint}, "")
+			if err != nil {
+				return fmt.Errorf("Failed to update alias: %w", err)
+			}
+
+			continue
+		}
+
+		alias := api.ImageAliasesPost{}
+		alias.Name = entry.Name
+		alias.Description = entry.Description
+		alias.Target = fingerprint
+
+		err := r.CreateImageAlias(alias)
+		if err != nil {
+			return fmt.Errorf("Failed to add alias: %w", err)
+		}
+	}
+
+	// Nil properties and a zero expiry mean that the source values weren't provided.
+	if image.Properties == nil && image.ExpiresAt.IsZero() {
+		return nil
+	}
+
+	current, etag, err := r.GetImage(fingerprint)
+	if err != nil {
+		return fmt.Errorf("Failed to get copied image: %w", err)
+	}
+
+	put := current.Writable()
+	if image.Properties != nil {
+		put.Properties = image.Properties
+	}
+
+	if !image.ExpiresAt.IsZero() {
+		put.ExpiresAt = image.ExpiresAt
+	}
+
+	if maps.Equal(put.Properties, current.Properties) && put.ExpiresAt.Equal(current.ExpiresAt) {
+		return nil
+	}
+
+	err = r.UpdateImage(fingerprint, put, etag)
+	if err != nil {
+		return fmt.Errorf("Failed to update copied image: %w", err)
+	}
+
+	return nil
+}
+
 // CopyImage copies an image from a remote server. Additional options can be passed using ImageCopyArgs.
 func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *ImageCopyArgs) (RemoteOperation, error) {
 	// Quick checks.
@@ -845,14 +935,19 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 			return nil, err
 		}
 
-		defer logger.WarnOnError(func() error { return os.Remove(metaFile.Name()) }, "Failed to remove temporary file")
+		// The temporary files are released here unless the upload goroutine takes them over.
+		var rootfsFile *os.File
+		cleanupOnReturn := true
+		defer func() {
+			if cleanupOnReturn {
+				cleanupImageCopyTempFiles(metaFile, rootfsFile)
+			}
+		}()
 
-		rootfsFile, err := os.CreateTemp(r.tempPath, "incus_image_")
+		rootfsFile, err = os.CreateTemp(r.tempPath, "incus_image_")
 		if err != nil {
 			return nil, err
 		}
-
-		defer logger.WarnOnError(func() error { return os.Remove(rootfsFile.Name()) }, "Failed to remove temporary file")
 
 		// Import image
 		req := ImageFileRequest{
@@ -907,10 +1002,20 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 			chDone: make(chan bool),
 		}
 
+		// The upload goroutine takes over the temporary files.
+		cleanupOnReturn = false
+
 		go func() {
 			defer close(rop.chDone)
 
-			op, err := r.CreateImage(imagePost, createArgs)
+			upload := func() (Operation, error) {
+				// Release the temporary files when the upload attempt returns.
+				defer cleanupImageCopyTempFiles(metaFile, rootfsFile)
+
+				return r.CreateImage(imagePost, createArgs)
+			}
+
+			op, err := upload()
 			if err != nil {
 				rop.err = fmt.Errorf("Failed to copy image: %w", err)
 				return
@@ -931,21 +1036,9 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 				return
 			}
 
-			if serverCreatesAliases {
-				return
-			}
-
-			// Apply the aliases.
-			for _, entry := range imagePost.Aliases {
-				alias := api.ImageAliasesPost{}
-				alias.Name = entry.Name
-				alias.Target = image.Fingerprint
-
-				err := r.CreateImageAlias(alias)
-				if err != nil {
-					rop.err = fmt.Errorf("Failed to add alias: %w", err)
-					return
-				}
+			err = r.finishImageRelay(op, image, imagePost.Aliases, serverCreatesAliases)
+			if err != nil {
+				rop.err = err
 			}
 		}()
 
