@@ -1088,6 +1088,9 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 		}
 	}
 
+	// The device overrides also decide which pool and name each dependent volume is imported as.
+	bInfo.DeviceOverrides = deviceMap
+
 	logger.Debug("Backup file info loaded", logger.Ctx{
 		"type":      bInfo.Type,
 		"name":      bInfo.Name,
@@ -1175,8 +1178,8 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 			return fmt.Errorf("Failed loading instance: %w", err)
 		}
 
-		// Clean up created instance if the post hook fails below.
-		runReverter.Add(func() { _ = inst.Delete(true, true) })
+		// Clean up created instance if the post hook fails below, the storage revert hook removes the dependent volumes it created.
+		runReverter.Add(func() { _ = inst.Delete(true, false) })
 
 		// Run a late project restriction check on the instance.
 		instState, _, err := inst.Render()

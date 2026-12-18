@@ -868,16 +868,18 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 		}
 	}
 
+	importRevert := revert.New()
+	defer importRevert.Fail()
+
 	// Import dependent disks
-	err = b.createDependentVolumesFromBackup(srcBackup, srcData, op)
+	dependentVolumes, dependentRevert, err := b.createDependentVolumesFromBackup(srcBackup, srcData, op)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	vol := b.GetVolume(volType, contentType, volStorageName, volumeConfig)
+	importRevert.Add(dependentRevert)
 
-	importRevert := revert.New()
-	defer importRevert.Fail()
+	vol := b.GetVolume(volType, contentType, volStorageName, volumeConfig)
 
 	// Unpack the backup into the new storage volume(s).
 	var volPostHook drivers.VolumePostHook
@@ -944,7 +946,7 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 			}
 		}
 
-		return backup.UpdateInstanceConfig(b.state.DB.Cluster, srcBackup, mountPath)
+		return backup.UpdateInstanceConfig(b.state.DB.Cluster, srcBackup, mountPath, dependentVolumes)
 	}, op)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Error updating backup file: %w", err)
@@ -1127,8 +1129,11 @@ func (b *backend) CreateInstanceFromBackup(srcBackup backup.Info, srcData io.Rea
 		return nil
 	}
 
+	// Hand everything created so far to the caller, the dependent volumes included.
+	cleanup := importRevert.Clone().Fail
 	importRevert.Success()
-	return postHook, revertHook, nil
+
+	return postHook, cleanup, nil
 }
 
 // CreateInstanceFromCopy copies an instance volume and optionally its snapshots to new volume(s).
@@ -10831,32 +10836,42 @@ func (b *backend) volumeUsedByRunningInstance(vol *db.StorageVolume, projectName
 	return inst, devName, nil
 }
 
-// createDependentVolumesFromBackup creates dependent volumes from a backup.
-func (b *backend) createDependentVolumesFromBackup(srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) error {
+// createDependentVolumesFromBackup creates dependent volumes from a backup, returning where each went and a hook removing them.
+func (b *backend) createDependentVolumesFromBackup(srcBackup backup.Info, srcData io.ReadSeeker, op *operations.Operation) (map[backup.DependentVolumeRef]backup.DependentVolumeRef, revert.Hook, error) {
 	// Dependent volumes always live in the instance's project, ignore the project stored in the backup.
 	volProject, err := project.StorageVolumeProject(b.state.DB.Cluster, srcBackup.Project, db.StoragePoolVolumeTypeCustom)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	devicesMap := map[string]string{}
+	devicesMap := map[backup.DependentVolumeRef]string{}
 	for devName, dev := range srcBackup.Config.Container.ExpandedDevices {
 		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
 			continue
 		}
 
 		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
-		devKey := fmt.Sprintf("%s/%s", dev["pool"], volName)
-		devicesMap[devKey] = devName
+		devicesMap[backup.DependentVolumeRef{Pool: dev["pool"], Name: volName}] = devName
 	}
 
+	type dependentVolumeImport struct {
+		pool    Pool
+		devName string
+		info    backup.Info
+	}
+
+	imports := make([]dependentVolumeImport, 0, len(srcBackup.Config.DependentVolumes))
+	targets := map[backup.DependentVolumeRef]backup.DependentVolumeRef{}
+	targetDevices := map[backup.DependentVolumeRef]string{}
+
+	// Check every volume and its target before creating any of them.
 	for _, disk := range srcBackup.Config.DependentVolumes {
 		if disk == nil {
-			return errors.New("Bad dependent volume definition found in index")
+			return nil, nil, errors.New("Bad dependent volume definition found in index")
 		}
 
 		if disk.Volume == nil || disk.Pool == nil {
-			return errors.New("Bad dependent volume definition found in index")
+			return nil, nil, errors.New("Bad dependent volume definition found in index")
 		}
 
 		optimizedStorage := srcBackup.OptimizedStorage
@@ -10865,61 +10880,118 @@ func (b *backend) createDependentVolumesFromBackup(srcBackup backup.Info, srcDat
 		// Validate the volume and snapshot names to avoid path traversal when used as path segments.
 		err = validate.IsAPIName(disk.Volume.Name, false)
 		if err != nil {
-			return fmt.Errorf("Invalid dependent volume name: %w", err)
+			return nil, nil, fmt.Errorf("Invalid dependent volume name: %w", err)
 		}
 
 		snapshots := []string{}
 		for _, snap := range disk.VolumeSnapshots {
 			if snap == nil {
-				return errors.New("Bad dependent volume snapshot definition found in index")
+				return nil, nil, errors.New("Bad dependent volume snapshot definition found in index")
 			}
 
 			err = validate.IsAPIName(snap.Name, false)
 			if err != nil {
-				return fmt.Errorf("Invalid dependent volume snapshot name: %w", err)
+				return nil, nil, fmt.Errorf("Invalid dependent volume snapshot name: %w", err)
 			}
 
 			snapshots = append(snapshots, snap.Name)
 		}
 
-		bInfo := backup.Info{
-			Project:          volProject,
-			Name:             disk.Volume.Name,
-			Backend:          disk.Pool.Driver,
-			Pool:             disk.Pool.Name,
-			OptimizedStorage: optimizedStorage,
-			OptimizedHeader:  optimizedHeader,
-			Snapshots:        snapshots,
-			Type:             backup.TypeCustom,
-			Config:           disk,
+		source := backup.DependentVolumeRef{Pool: disk.Pool.Name, Name: disk.Volume.Name}
+		devName, ok := devicesMap[source]
+		if !ok {
+			return nil, nil, fmt.Errorf("Requested volume %s on pool %s is not attached to the instance", disk.Volume.Name, disk.Pool.Name)
 		}
 
-		b.logger.Debug("Create dependent volume from backup", logger.Ctx{"name": bInfo.Name, "pool": bInfo.Pool})
+		// The request's device overrides decide which pool and name the volume is imported as.
+		target := source
+		override := srcBackup.DeviceOverrides[devName]
 
-		pool, err := LoadByName(b.state, bInfo.Pool)
+		for _, key := range []string{"pool", "source"} {
+			value, found := override[key]
+			if found && value == "" {
+				return nil, nil, fmt.Errorf("Dependent disk %q needs a non-empty %q override", devName, key)
+			}
+		}
+
+		if override["pool"] != "" {
+			target.Pool = override["pool"]
+		}
+
+		if override["source"] != "" {
+			target.Name, _ = internalInstance.SplitVolumeSource(override["source"])
+		}
+
+		err = validate.IsAPIName(target.Name, false)
 		if err != nil {
-			return err
+			return nil, nil, fmt.Errorf("Invalid dependent volume name: %w", err)
+		}
+
+		otherDevName, found := targetDevices[target]
+		if found {
+			return nil, nil, fmt.Errorf("Dependent disks %q and %q would both import volume %q in pool %q (project %q)", otherDevName, devName, target.Name, target.Pool, volProject)
+		}
+
+		pool, err := LoadByName(b.state, target.Pool)
+		if err != nil {
+			return nil, nil, err
 		}
 
 		// Check if the backup is optimized that the source pool driver matches the target pool driver.
-		if *bInfo.OptimizedStorage && pool.Driver().Info().Name != bInfo.Backend {
-			return fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", bInfo.Backend, pool.Driver().Info().Name)
+		if *optimizedStorage && pool.Driver().Info().Name != disk.Pool.Driver {
+			return nil, nil, fmt.Errorf("Optimized backup storage driver %q differs from the target storage pool driver %q", disk.Pool.Driver, pool.Driver().Info().Name)
 		}
 
-		// Dump tarball to storage.
-		devKey := fmt.Sprintf("%s/%s", disk.Pool.Name, disk.Volume.Name)
-		devName, ok := devicesMap[devKey]
-		if !ok {
-			return fmt.Errorf("Requested volume %s on pool %s is not attached to the instance", disk.Volume.Name, disk.Pool.Name)
+		_, err = VolumeDBGet(pool, volProject, target.Name, drivers.VolumeTypeCustom)
+		if err == nil {
+			return nil, nil, fmt.Errorf("Volume %q of dependent disk %q already exists in pool %q (project %q), override the device's source or pool to import it elsewhere", target.Name, devName, target.Pool, volProject)
 		}
 
-		err = pool.CreateCustomVolumeFromBackup(bInfo, srcData, filepath.Join(backup.DefaultBackupPrefix, devName), op)
-		if err != nil {
-			return fmt.Errorf("Create custom volume from backup: %w", err)
+		if !response.IsNotFoundError(err) {
+			return nil, nil, err
 		}
+
+		if target != source {
+			targets[source] = target
+		}
+
+		targetDevices[target] = devName
+		imports = append(imports, dependentVolumeImport{
+			pool:    pool,
+			devName: devName,
+			info: backup.Info{
+				Project:          volProject,
+				Name:             target.Name,
+				Backend:          disk.Pool.Driver,
+				Pool:             target.Pool,
+				OptimizedStorage: optimizedStorage,
+				OptimizedHeader:  optimizedHeader,
+				Snapshots:        snapshots,
+				Type:             backup.TypeCustom,
+				Config:           disk,
+			},
+		})
 	}
 
-	return nil
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	for _, depImport := range imports {
+		b.logger.Debug("Create dependent volume from backup", logger.Ctx{"name": depImport.info.Name, "pool": depImport.info.Pool})
+
+		// Dump tarball to storage.
+		err = depImport.pool.CreateCustomVolumeFromBackup(depImport.info, srcData, filepath.Join(backup.DefaultBackupPrefix, depImport.devName), op)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Create custom volume from backup: %w", err)
+		}
+
+		reverter.Add(func() { _ = depImport.pool.DeleteCustomVolume(volProject, depImport.info.Name, nil) })
+	}
+
+	cleanup := reverter.Clone().Fail
+	reverter.Success()
+
+	return targets, cleanup, nil
 }
 
 // migrateDependentVolumes migrates dependent volumes.

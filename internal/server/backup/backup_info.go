@@ -58,6 +58,9 @@ type Info struct {
 	OptimizedHeader  *bool          `json:"optimized_header,omitempty" yaml:"optimized_header,omitempty"` // Optional field to handle older optimized backups that don't have this field.
 	Type             Type           `json:"type,omitempty" yaml:"type,omitempty"`                         // Type of backup.
 	Config           *config.Config `json:"config,omitempty" yaml:"config,omitempty"`                     // Equivalent of backup.yaml but embedded in index for quick retrieval.
+
+	// DeviceOverrides is set during import from the request's device overrides.
+	DeviceOverrides map[string]map[string]string `json:"-" yaml:"-"`
 }
 
 // GetInfo extracts backup information from a given ReadSeeker.

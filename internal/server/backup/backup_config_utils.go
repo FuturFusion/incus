@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 
@@ -121,8 +122,35 @@ func updateRootDevicePool(devices map[string]map[string]string, poolName string)
 	return false
 }
 
+// DependentVolumeRef identifies a dependent volume by its pool and name.
+type DependentVolumeRef struct {
+	Pool string
+	Name string
+}
+
+// updateDependentDevices points the dependent disks of each renamed volume at the pool and name it was imported as.
+func updateDependentDevices(devices map[string]map[string]string, dependentVolumes map[DependentVolumeRef]DependentVolumeRef) {
+	for devName, dev := range devices {
+		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
+			continue
+		}
+
+		volName, _ := instance.SplitVolumeSource(dev["source"])
+		target, ok := dependentVolumes[DependentVolumeRef{Pool: dev["pool"], Name: volName}]
+		if !ok {
+			continue
+		}
+
+		// Replace rather than modify the device, another device list may share it.
+		updated := maps.Clone(dev)
+		updated["pool"] = target.Pool
+		updated["source"] = target.Name + dev["source"][len(volName):]
+		devices[devName] = updated
+	}
+}
+
 // UpdateInstanceConfig updates the instance's backup.yaml configuration file.
-func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
+func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string, dependentVolumes map[DependentVolumeRef]DependentVolumeRef) error {
 	backupFilePath := filepath.Join(mountPath, "backup.yaml")
 
 	// Read in the backup.yaml file, falling back to the config embedded in the index.
@@ -197,6 +225,8 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 
 		updateRootDevicePool(snapshot.Devices, pool.Name)
 		updateRootDevicePool(snapshot.ExpandedDevices, pool.Name)
+		updateDependentDevices(snapshot.Devices, dependentVolumes)
+		updateDependentDevices(snapshot.ExpandedDevices, dependentVolumes)
 	}
 
 	if !rootDiskDeviceFound {
