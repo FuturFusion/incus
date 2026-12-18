@@ -967,6 +967,24 @@ func (d *qemu) liveMigrationAbort() {
 	}
 }
 
+// liveMigrationRunning reports whether this process has a live send that has not handed over.
+func (d *qemu) liveMigrationRunning() bool {
+	qemuLiveMigrationsMu.Lock()
+	m := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
+	qemuLiveMigrationsMu.Unlock()
+
+	if m == nil {
+		return false
+	}
+
+	select {
+	case <-m.handedOver:
+		return false
+	default:
+		return true
+	}
+}
+
 // runStopHook performs the cleanup and restart handling of a stopped instance.
 func (d *qemu) runStopHook(target string, reason string) error {
 	d.logger.Debug("onStop hook started", logger.Ctx{"target": target, "reason": reason})
@@ -7938,6 +7956,15 @@ func (d *qemu) Stop(stateful bool) error {
 
 	// Handle stateful stop.
 	if stateful {
+		// A stop that can't record its state gives the guest back in the run state it has now.
+		var runStatus string
+		runStatus, err = monitor.Status()
+		if err != nil {
+			err = fmt.Errorf("Failed getting instance status before state save: %w", err)
+			op.Done(err)
+			return err
+		}
+
 		// Dump the state.
 		err = d.saveState(monitor)
 		if err != nil {
@@ -7945,14 +7972,26 @@ func (d *qemu) Stop(stateful bool) error {
 			return err
 		}
 
-		d.stateful = true
 		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			return tx.UpdateInstanceStatefulFlag(ctx, d.id, true)
 		})
 		if err != nil {
+			// Without the flag the saved state can't be used, so drop it and resume the guest.
+			errRemove := os.Remove(d.StatePath())
+			if errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+				d.logger.Warn("Failed removing state file after failed stateful stop", logger.Ctx{"path": d.StatePath(), "err": errRemove})
+			}
+
+			errRestore := d.restoreAfterStateSave(monitor, runStatus == "paused")
+			if errRestore != nil {
+				d.logger.Warn("Failed restoring instance run state after failed stateful stop", logger.Ctx{"err": errRestore})
+			}
+
 			op.Done(err)
 			return err
 		}
+
+		d.stateful = true
 	}
 
 	// Get the wait channel.
@@ -8046,6 +8085,7 @@ func (d *qemu) IsPrivileged() bool {
 func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 	var err error
 	var monitor *qmp.Monitor
+	var wasPaused bool
 
 	// The snapshot would miss the guest writes a temporary migration snapshot still holds.
 	if d.IsRunning() {
@@ -8089,6 +8129,15 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 			return err
 		}
 
+		// The guest goes back to the run state it has now once the snapshot is taken.
+		var runStatus string
+		runStatus, err = monitor.Status()
+		if err != nil {
+			return fmt.Errorf("Failed getting instance status before state save: %w", err)
+		}
+
+		wasPaused = runStatus == "paused"
+
 		// Dump the state.
 		err = d.saveState(monitor)
 		if err != nil {
@@ -8105,7 +8154,7 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 	// Create the snapshot.
 	err = d.snapshotCommon(d, name, expiry, stateful)
 
-	// Always resume after a completed local state save, even if snapshot creation or state-file removal failed.
+	// Always restore the run state after a completed local state save, even if snapshot creation or state-file removal failed.
 	if stateful {
 		// Remove the state from the main volume.
 		errRemove := os.Remove(d.StatePath())
@@ -8116,18 +8165,37 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 			}
 		}
 
-		errStart := monitor.Start()
+		errStart := d.restoreAfterStateSave(monitor, wasPaused)
 		if errStart != nil {
 			d.logger.Warn("Failed resuming instance after stateful snapshot", logger.Ctx{"snapshot": name, "err": errStart})
 			if err == nil {
 				err = errStart
 			}
-		} else {
-			d.resyncAgentClock()
 		}
 	}
 
 	return err
+}
+
+// restoreAfterStateSave restores running or paused state after a completed local state save.
+func (d *qemu) restoreAfterStateSave(monitor *qmp.Monitor, wasPaused bool) error {
+	// Only a cont leaves postmigrate, a guest left there would count as handed over to a migration target.
+	err := monitor.Start()
+	if err != nil {
+		return err
+	}
+
+	if wasPaused {
+		err = monitor.Pause()
+		if err != nil {
+			return fmt.Errorf("Failed restoring paused state after state save: %w", err)
+		}
+
+		return nil
+	}
+
+	d.resyncAgentClock()
+	return nil
 }
 
 // Snapshot takes a new snapshot.
@@ -10791,16 +10859,8 @@ func (d *qemu) recoverRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
 		return err
 	}
 
-	qemuLiveMigrationsMu.Lock()
-	liveMigration := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
-	qemuLiveMigrationsMu.Unlock()
-
-	if liveMigration != nil {
-		select {
-		case <-liveMigration.handedOver:
-		default:
-			return nil
-		}
+	if d.liveMigrationRunning() {
+		return nil
 	}
 
 	return d.mergeRetainedEphemeralSnapshots(monitor)
@@ -11070,19 +11130,17 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 	d.logger.Debug("Migration storage snapshot transfer finished")
 
 	finalizeFunc := func() error {
-		filesystemConn.Close()
-		_ = g.Wait()
-
-		// Complete the migration snapshot sync process (the guest OS will remain paused).
+		// Settle the mirror while its target is connected and the guest remains paused.
 		d.logger.Debug("Migration storage snapshot transfer commit started")
-		err = monitor.BlockJobCancel(snapshotDiskName)
+		err = monitor.BlockJobCancelWait(snapshotDiskName)
 		if err != nil {
-			return fmt.Errorf("Failed cancelling block job: %w", err)
+			return fmt.Errorf("Failed finalizing migration storage mirror: %w", err)
 		}
 
 		d.logger.Debug("Migration storage snapshot transfer commit finished")
 
-		time.Sleep(time.Second) // Wait for it to be released.
+		filesystemConn.Close()
+		_ = g.Wait()
 
 		// Remove the NBD client disk.
 		err = monitor.RemoveBlockDevice(targetDiskName)
@@ -16116,6 +16174,11 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			_, ok := nodeSet[overlayNode]
 			if !ok {
 				continue
+			}
+
+			// The temporary snapshots of a live migration in progress are its own, not leftovers.
+			if d.liveMigrationRunning() {
+				return nil, nil, api.StatusErrorf(http.StatusLocked, "Cannot export all disks while a live migration is in progress")
 			}
 
 			err = d.removeEphemeralOverlay(monitor, overlayNode)

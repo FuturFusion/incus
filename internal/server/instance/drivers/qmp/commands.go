@@ -1898,16 +1898,20 @@ func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) er
 // BlockDevMirror mirrors the top device to the target device.
 func (m *Monitor) BlockDevMirror(deviceNodeName string, targetNodeName string) error {
 	var args struct {
-		Device   string `json:"device"`
-		Target   string `json:"target"`
-		Sync     string `json:"sync"`
-		JobID    string `json:"job-id"`
-		CopyMode string `json:"copy-mode"`
+		Device      string `json:"device"`
+		Target      string `json:"target"`
+		Sync        string `json:"sync"`
+		JobID       string `json:"job-id"`
+		CopyMode    string `json:"copy-mode"`
+		AutoDismiss bool   `json:"auto-dismiss"`
 	}
 
 	args.Device = deviceNodeName
 	args.Target = targetNodeName
 	args.JobID = deviceNodeName
+
+	// Keep the mirror's terminal result until blockJobWait reads and dismisses it.
+	args.AutoDismiss = false
 
 	// Only synchronise the top level device (usually a snapshot).
 	args.Sync = "top"
@@ -1950,6 +1954,26 @@ func (m *Monitor) BlockJobCancel(deviceNodeName string) error {
 func (m *Monitor) BlockJobCancelWait(jobID string) error {
 	err := m.BlockJobCancel(jobID)
 	if err != nil {
+		var resp struct {
+			Return []struct {
+				Device string `json:"device"`
+				Status string `json:"status"`
+			} `json:"return"`
+		}
+
+		// A kept job that already concluded refuses the cancel, so collect its result instead.
+		errQuery := m.Run("query-block-jobs", nil, &resp)
+		if errQuery != nil {
+			return err
+		}
+
+		for _, job := range resp.Return {
+			if job.Device == jobID && job.Status == "concluded" {
+				_, err = m.blockJobWait(jobID, false, false)
+				return err
+			}
+		}
+
 		return err
 	}
 
