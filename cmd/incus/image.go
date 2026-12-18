@@ -245,10 +245,8 @@ func (c *cmdImageCopy) run(cmd *cobra.Command, args []string) error {
 
 	// Copy the image
 	var imgInfo *api.Image
-	if conf.Remotes[imgRemoteName].Protocol != "incus" && !c.flagCopyAliases && len(c.flagAliases) == 0 {
-		// All image servers outside of other Incus servers are always public, so unless we
-		// need the aliases list too or the real fingerprint, we can skip the otherwise very expensive
-		// alias resolution and image info retrieval step.
+	if c.flagMode != "relay" && conf.Remotes[imgRemoteName].Protocol != "incus" && !c.flagCopyAliases && len(c.flagAliases) == 0 {
+		// Non-Incus image servers are always public, so skip the costly lookup unless a relay or the aliases need the record.
 		imgInfo = &api.Image{}
 		imgInfo.Fingerprint = imageName
 		imgInfo.Public = true
@@ -261,8 +259,8 @@ func (c *cmdImageCopy) run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if imgInfo.Public && imgInfo.Fingerprint != imageName && !strings.HasPrefix(imgInfo.Fingerprint, imageName) {
-		// If dealing with an alias, set the imgInfo fingerprint to match the provided alias (needed for auto-update)
+	if c.flagMode != "push" && c.flagMode != "relay" && imgInfo.Public && imgInfo.Fingerprint != imageName && !strings.HasPrefix(imgInfo.Fingerprint, imageName) {
+		// A pull passes the alias on so that the target can track it (needed for auto-update)
 		imgInfo.Fingerprint = imageName
 	}
 
