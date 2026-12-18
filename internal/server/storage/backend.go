@@ -1746,10 +1746,29 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 	return nil
 }
 
+// customVolumeRefreshMode selects the part of a custom volume refresh that runs.
+type customVolumeRefreshMode int
+
+const (
+	// customVolumeRefreshFull checks, then refreshes.
+	customVolumeRefreshFull customVolumeRefreshMode = iota
+
+	// customVolumeRefreshCheck only runs the checks that precede any change.
+	customVolumeRefreshCheck
+
+	// customVolumeRefreshPrechecked refreshes after a passed check, without asking the volume's users again.
+	customVolumeRefreshPrechecked
+)
+
 // RefreshCustomVolume refreshes custom volumes (and optionally snapshots) during the custom volume copy operations.
 // Snapshots that are not present in the source but are in the destination are removed from the
 // destination if snapshots are included in the synchronization.
 func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, excludeOlder bool, op *operations.Operation) error {
+	return b.refreshCustomVolume(projectName, srcProjectName, volName, desc, config, srcPoolName, srcVolName, snapshots, excludeOlder, op, customVolumeRefreshFull)
+}
+
+// refreshCustomVolume runs the part of RefreshCustomVolume that the mode selects.
+func (b *backend) refreshCustomVolume(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, excludeOlder bool, op *operations.Operation, mode customVolumeRefreshMode) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "srcProjectName": srcProjectName, "volName": volName, "desc": desc, "config": config, "srcPoolName": srcPoolName, "srcVolName": srcVolName, "snapshots": snapshots})
 	l.Debug("RefreshCustomVolume started")
 	defer l.Debug("RefreshCustomVolume finished")
@@ -1765,7 +1784,7 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		return err
 	}
 
-	if dstVol != nil {
+	if dstVol != nil && mode != customVolumeRefreshPrechecked {
 		err = CheckCustomVolumeRefresh(b.state, b.name, projectName, &dstVol.StorageVolume)
 		if err != nil {
 			return err
@@ -1853,6 +1872,11 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		} else {
 			delete(config, "block.type")
 		}
+	}
+
+	// A check stops before anything changes.
+	if mode == customVolumeRefreshCheck {
+		return nil
 	}
 
 	reverter := revert.New()
@@ -2079,14 +2103,246 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 	return nil
 }
 
+// InstanceRefreshIncompleteError is returned by RefreshInstance when the refresh failed after every volume of it was
+// refreshed, keeping the snapshots it added and their records.
+type InstanceRefreshIncompleteError struct {
+	Err error
+}
+
+// Error returns the error message.
+func (e *InstanceRefreshIncompleteError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *InstanceRefreshIncompleteError) Unwrap() error {
+	return e.Err
+}
+
+// instanceRefreshDependent is a dependent volume that an instance refresh within one root pool refreshes.
+type instanceRefreshDependent struct {
+	pool           Pool   // Pool of the target volume.
+	projectName    string // Storage project of the target volume.
+	volName        string // Target volume.
+	srcProjectName string // Storage project of the source volume.
+	srcPoolName    string // Pool of the source volume.
+	srcVolName     string // Source volume, its snapshot when refreshing from an instance snapshot.
+}
+
+// refresh runs the part of the dependent volume's refresh that the mode selects.
+func (d instanceRefreshDependent) refresh(snapshots bool, op *operations.Operation, mode customVolumeRefreshMode) error {
+	diskBackend, ok := d.pool.(*backend)
+	if !ok {
+		// A pool that isn't a storage backend (the mock pool of tests) has nothing to check.
+		if mode == customVolumeRefreshCheck {
+			return nil
+		}
+
+		return d.pool.RefreshCustomVolume(d.projectName, d.srcProjectName, d.volName, "", nil, d.srcPoolName, d.srcVolName, snapshots, false, op)
+	}
+
+	return diskBackend.refreshCustomVolume(d.projectName, d.srcProjectName, d.volName, "", nil, d.srcPoolName, d.srcVolName, snapshots, false, op, mode)
+}
+
+// instanceRefreshDependents returns the dependent volumes that a refresh of inst from src within one root pool refreshes.
+func (b *backend) instanceRefreshDependents(inst instance.Instance, src instance.Instance) ([]instanceRefreshDependent, error) {
+	var dependents []instanceRefreshDependent
+
+	newDevices := inst.ExpandedDevices()
+	err := src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		// Load the pool for the disk.
+		diskPool, err := LoadByName(b.state, newDevices[dev.Name]["pool"])
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		storageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		srcStorageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, src.Project().Name, db.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		newVolName, _ := internalInstance.SplitVolumeSource(newDevices[dev.Name]["source"])
+		srcVolName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+
+		// Refreshing from an instance snapshot, use the matching volume snapshot.
+		if src.IsSnapshot() {
+			_, snapName, _ := api.GetParentAndSnapshotName(src.Name())
+			srcVolName = fmt.Sprintf("%s/%s", srcVolName, snapName)
+		}
+
+		dependents = append(dependents, instanceRefreshDependent{pool: diskPool, projectName: storageProjectName, volName: newVolName, srcProjectName: srcStorageProjectName, srcPoolName: dev.Config["pool"], srcVolName: srcVolName})
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return dependents, nil
+}
+
+// CheckInstanceRefreshDependents refuses, before anything changes, an instance refresh whose dependent volume refreshes
+// would be refused. snapshots is whether RefreshInstance gets snapshots to refresh.
+func CheckInstanceRefreshDependents(s *state.State, inst instance.Instance, src instance.Instance, snapshots bool) error {
+	pool, err := LoadByInstance(s, inst)
+	if err != nil {
+		return err
+	}
+
+	// A pool that isn't a storage backend (the mock pool of tests) keeps no volume records to check.
+	b, ok := pool.(*backend)
+	if !ok {
+		return nil
+	}
+
+	srcPool, err := LoadByInstance(s, src)
+	if err != nil {
+		return err
+	}
+
+	// Within one root pool each dependent volume gets the checks of its own refresh.
+	if pool.Name() == srcPool.Name() {
+		dependents, err := b.instanceRefreshDependents(inst, src)
+		if err != nil {
+			return err
+		}
+
+		for _, dependent := range dependents {
+			err = dependent.refresh(snapshots, nil, customVolumeRefreshCheck)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	// Between root pools the migration receives each dependent volume where the target's device puts it.
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	newDevices := inst.ExpandedDevices()
+
+	return src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		poolName := dev.Config["pool"]
+		if newDevices[dev.Name]["pool"] != "" {
+			poolName = newDevices[dev.Name]["pool"]
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		if newDevices[dev.Name]["source"] != "" {
+			volName, _ = internalInstance.SplitVolumeSource(newDevices[dev.Name]["source"])
+		}
+
+		diskPool, err := LoadByName(s, poolName)
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		// The migration creates a missing volume.
+		dbVol, err := VolumeDBGet(diskPool, storageProjectName, volName, drivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		return checkDependentVolumeRefreshOwner(s, poolName, storageProjectName, &dbVol.StorageVolume, inst)
+	})
+}
+
+// removeRefreshedSnapshots removes, data together with records, the snapshots of inst that a failed refresh added,
+// last transferred first. A snapshot that can't be removed safely is left, with a warning.
+func (b *backend) removeRefreshedSnapshots(inst instance.Instance, vol drivers.Volume, snapshotNames []string, op *operations.Operation) {
+	if len(snapshotNames) == 0 {
+		return
+	}
+
+	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+
+	snapInsts, err := inst.Snapshots()
+	if err != nil {
+		l.Warn("Failed loading the snapshots of a failed refresh", logger.Ctx{"err": err})
+		return
+	}
+
+	snapInstsByName := make(map[string]instance.Instance, len(snapInsts))
+	for _, snapInst := range snapInsts {
+		_, snapName, _ := api.GetParentAndSnapshotName(snapInst.Name())
+		snapInstsByName[snapName] = snapInst
+	}
+
+	// Deleting a qcow2 snapshot names its child after the next snapshot record, so only the last record is safe.
+	qcow2 := drivers.IsQcow2Block(vol)
+	var qcow2Records []string
+	if qcow2 {
+		dbSnaps, err := VolumeDBSnapshotsGet(b, inst.Project().Name, inst.Name(), vol.Type())
+		if err != nil {
+			l.Warn("Failed loading the snapshot records of a failed refresh", logger.Ctx{"err": err})
+			return
+		}
+
+		for _, dbSnap := range dbSnaps {
+			_, snapName, _ := api.GetParentAndSnapshotName(dbSnap.Name)
+			qcow2Records = append(qcow2Records, snapName)
+		}
+	}
+
+	for _, snapName := range slices.Backward(snapshotNames) {
+		snapInst, ok := snapInstsByName[snapName]
+		if !ok {
+			continue
+		}
+
+		index := slices.Index(qcow2Records, snapName)
+		if index >= 0 && index != len(qcow2Records)-1 {
+			l.Warn("Keeping the snapshots of a failed refresh from a qcow2 snapshot that isn't the last one", logger.Ctx{"snapshot": snapName})
+			return
+		}
+
+		err = b.DeleteInstanceSnapshot(snapInst, false, op)
+		if err != nil {
+			l.Warn("Failed removing a snapshot of a failed refresh", logger.Ctx{"snapshot": snapName, "err": err})
+			if qcow2 {
+				return
+			}
+
+			continue
+		}
+
+		if index >= 0 {
+			qcow2Records = qcow2Records[:index]
+		}
+	}
+}
+
 // RefreshInstance synchronises one instance's volume (and optionally snapshots) over another.
 // Snapshots that are not present in the source but are in the destination are removed from the
 // destination if snapshots are included in the synchronisation. An empty srcSnapshots argument
-// indicates a volume-only refresh.
-func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance, srcSnapshots []instance.Instance, allowInconsistent bool, op *operations.Operation) error {
+// indicates a volume-only refresh. Its caller checks the dependent volumes first with
+// CheckInstanceRefreshDependents. A failure before every volume was refreshed removes the snapshots
+// the refresh added; a later failure keeps them and returns an InstanceRefreshIncompleteError.
+func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance, srcSnapshots []instance.Instance, allowInconsistent bool, op *operations.Operation) (retErr error) {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "src": src.Name(), "srcSnapshots": len(srcSnapshots)})
 	l.Debug("RefreshInstance started")
 	defer l.Debug("RefreshInstance finished")
+
+	// Once every volume is refreshed, a failure keeps them and says so.
+	volumesRefreshed := false
+	defer func() {
+		if retErr != nil && volumesRefreshed {
+			retErr = &InstanceRefreshIncompleteError{Err: fmt.Errorf("Failed completing the refresh of instance %q after refreshing its volumes: %w", inst.Name(), retErr)}
+		}
+	}()
 
 	// Write any state held outside the source volume back to it.
 	err := mirror.Flush(src.RunPath())
@@ -2204,6 +2460,12 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			return err
 		}
 
+		var dependents []instanceRefreshDependent
+		dependents, err = b.instanceRefreshDependents(inst, src)
+		if err != nil {
+			return err
+		}
+
 		// A snapshot layer of an earlier release can hold raw data, so a head refreshed from it is checked once.
 		srcFormatConfig := srcConfig.Volume.Config
 		if src.IsSnapshot() && drivers.IsQcow2Block(vol) {
@@ -2248,54 +2510,39 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 		}
 
 		// Re-create any volume DB record missing for an existing instance snapshot.
-		err = b.createMissingInstanceSnapshotVolumes(inst, volType, contentType, vol.Config(), "", reverter)
+		// A record re-created for an existing snapshot stays, its data was there before.
+		err = b.createMissingInstanceSnapshotVolumes(inst, volType, contentType, vol.Config(), "", nil)
 		if err != nil {
 			return err
 		}
+
+		// Until every volume is refreshed, a failure removes the snapshots this refresh adds.
+		reverter.Add(func() { b.removeRefreshedSnapshots(inst, vol, snapshotNames, op) })
 
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, allowInconsistent, op)
 		if err != nil {
 			return err
 		}
 
-		// Refresh any dependent custom volumes attached to the instance.
-		newDevices := inst.ExpandedDevices()
-		err = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
-			// Load the pool for the disk.
-			diskPool, err := LoadByName(b.state, newDevices[dev.Name]["pool"])
+		// Refresh the dependent custom volumes, whose users the caller checked before anything changed.
+		refreshed := []string{}
+		for _, dependent := range dependents {
+			err = dependent.refresh(snapshots, op, customVolumeRefreshPrechecked)
 			if err != nil {
-				return fmt.Errorf("Failed loading storage pool: %w", err)
+				done := "the root volume"
+				if len(refreshed) > 0 {
+					done = "the root volume and dependent volumes " + strings.Join(refreshed, ", ")
+				}
+
+				return fmt.Errorf("Failed refreshing dependent volume %q of instance %q after refreshing %s, that volume may be partially refreshed: %w", dependent.volName, inst.Name(), done, err)
 			}
 
-			storageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
-			if err != nil {
-				return err
-			}
-
-			srcStorageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, src.Project().Name, db.StoragePoolVolumeTypeCustom)
-			if err != nil {
-				return err
-			}
-
-			newVolName, _ := internalInstance.SplitVolumeSource(newDevices[dev.Name]["source"])
-			srcVolName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
-
-			// Refreshing from an instance snapshot, use the matching volume snapshot.
-			if src.IsSnapshot() {
-				_, snapName, _ := api.GetParentAndSnapshotName(src.Name())
-				srcVolName = fmt.Sprintf("%s/%s", srcVolName, snapName)
-			}
-
-			err = diskPool.RefreshCustomVolume(storageProjectName, srcStorageProjectName, newVolName, "", nil, dev.Config["pool"], srcVolName, snapshots, false, op)
-			if err != nil {
-				return err
-			}
-
-			return nil
-		})
-		if err != nil {
-			return err
+			refreshed = append(refreshed, strconv.Quote(dependent.volName))
 		}
+
+		// Every volume is refreshed, so a later failure keeps the snapshots and their records.
+		reverter.Success()
+		volumesRefreshed = true
 	} else {
 		// We are copying volumes between storage pools so use migration system as it will
 		// be able to negotiate a common transfer method between pool types.
@@ -2353,6 +2600,9 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			return err
 		}
 
+		// Until every volume is refreshed, a failure removes the snapshots this refresh adds.
+		reverter.Add(func() { b.removeRefreshedSnapshots(inst, vol, snapshotNames, op) })
+
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -2380,8 +2630,9 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			}, op)
 		})
 
+		var receiveErr error
 		g.Go(func() error {
-			return b.CreateInstanceFromMigration(inst, bEnd, localMigration.VolumeTargetArgs{
+			receiveErr = b.CreateInstanceFromMigration(inst, bEnd, localMigration.VolumeTargetArgs{
 				IndexHeaderVersion: localMigration.IndexHeaderVersion,
 				Name:               inst.Name(),
 				Snapshots:          migrationSnapshots,
@@ -2393,10 +2644,26 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 				StoragePool:        srcPool.Name(),
 				DependentVolumes:   dstDependentVolumes,
 			}, op)
+
+			return receiveErr
 		})
 
 		err = g.Wait()
+		if receiveErr == nil {
+			// The receiver committed every volume, so a later failure keeps the snapshots and their records.
+			reverter.Success()
+			volumesRefreshed = true
+		}
+
 		if err != nil {
+			if volumesRefreshed {
+				return err
+			}
+
+			if len(dstDependentVolumes) > 0 {
+				return fmt.Errorf("Create instance volume from copy failed, dependent volumes may already be refreshed: %w", err)
+			}
+
 			return fmt.Errorf("Create instance volume from copy failed: %w", err)
 		}
 	}
@@ -2650,7 +2917,10 @@ func (b *backend) createMissingInstanceSnapshotVolumes(inst instance.Instance, v
 			return err
 		}
 
-		reverter.Add(func() { _ = VolumeDBDelete(b, snapProjectName, snapVolName, volType) })
+		// Without a reverter the record stays.
+		if reverter != nil {
+			reverter.Add(func() { _ = VolumeDBDelete(b, snapProjectName, snapVolName, volType) })
+		}
 	}
 
 	return nil
@@ -12066,6 +12336,26 @@ func (b *backend) migrateDependentVolumes(inst instance.Instance, conn io.ReadWr
 	return nil
 }
 
+// checkDependentVolumeRefreshOwner refuses a refresh into a dependent volume that an instance other than inst uses.
+func checkDependentVolumeRefreshOwner(s *state.State, poolName string, storageProjectName string, vol *api.StorageVolume, inst instance.Instance) error {
+	var consumers []db.InstanceArgs
+	err := VolumeUsedByInstanceDevices(s, poolName, storageProjectName, vol, true, func(consumer db.InstanceArgs, _ api.Project, _ []string) error {
+		consumers = append(consumers, consumer)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, consumer := range consumers {
+		if consumer.Project != inst.Project().Name || consumer.Name != inst.Name() {
+			return api.StatusErrorf(http.StatusConflict, "Cannot refresh dependent volume %q in project %q on pool %q for instance %q because it is used by instance %q in project %q", vol.Name, storageProjectName, poolName, inst.Name(), consumer.Name, consumer.Project)
+		}
+	}
+
+	return nil
+}
+
 // createDependentVolumesFromMigration creates dependent volumes from a migration.
 func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, conn io.ReadWriteCloser, args localMigration.VolumeTargetArgs, info *localMigration.Info, op *operations.Operation) (func(), error) {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "args": fmt.Sprintf("%+v", args)})
@@ -12170,19 +12460,9 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 
 		// A refresh must never write into a dependent volume that another instance uses, such as its source's.
 		if args.Refresh && volumeExists {
-			var consumers []db.InstanceArgs
-			err = VolumeUsedByInstanceDevices(b.state, dependentVol.Pool, storageProjectName, &dbVol.StorageVolume, true, func(consumer db.InstanceArgs, _ api.Project, _ []string) error {
-				consumers = append(consumers, consumer)
-				return nil
-			})
+			err = checkDependentVolumeRefreshOwner(b.state, dependentVol.Pool, storageProjectName, &dbVol.StorageVolume, inst)
 			if err != nil {
 				return nil, err
-			}
-
-			for _, consumer := range consumers {
-				if consumer.Project != inst.Project().Name || consumer.Name != inst.Name() {
-					return nil, api.StatusErrorf(http.StatusConflict, "Cannot refresh dependent volume %q in project %q on pool %q for instance %q because it is used by instance %q in project %q", dependentVol.Name, storageProjectName, dependentVol.Pool, inst.Name(), consumer.Name, consumer.Project)
-				}
 			}
 		}
 

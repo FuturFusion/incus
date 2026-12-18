@@ -396,7 +396,7 @@ type instanceCreateAsCopyOpts struct {
 }
 
 // instanceCreateAsCopy create a new instance by copying from an existing instance.
-func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *operations.Operation) (instance.Instance, error) {
+func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *operations.Operation) (_ instance.Instance, retErr error) {
 	var inst instance.Instance
 	var instOp *operationlock.InstanceOperation
 	var err error
@@ -436,6 +436,14 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 		err = storagePools.CheckInstanceRefreshBlockFormat(s, inst, opts.sourceInstance, !opts.instanceOnly && !opts.sourceInstance.IsSnapshot())
 		if err != nil {
 			return nil, err
+		}
+
+		// An instance-only refresh deletes no snapshot, so its dependent volumes are checked here.
+		if opts.instanceOnly {
+			err = storagePools.CheckInstanceRefreshDependents(s, inst, opts.sourceInstance, false)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -482,6 +490,12 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			}
 
 			syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, opts.refreshExcludeOlder)
+
+			// Refuse what the dependent volume refreshes would refuse before deleting anything.
+			err = storagePools.CheckInstanceRefreshDependents(s, inst, opts.sourceInstance, len(syncSourceSnapshotIndexes) > 0)
+			if err != nil {
+				return nil, err
+			}
 
 			// Delete extra snapshots first.
 			for _, deleteTargetSnapIndex := range deleteTargetSnapshotIndexes {
@@ -606,8 +620,22 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 	if opts.refresh {
 		err = pool.RefreshInstance(inst, opts.sourceInstance, snapshots, opts.allowInconsistent, op)
 		if err != nil {
+			// Storage kept every refreshed volume and the records of its snapshots, so the snapshot records stay too.
+			var incomplete *storagePools.InstanceRefreshIncompleteError
+			if errors.As(err, &incomplete) {
+				reverter.Success()
+			}
+
 			return nil, fmt.Errorf("Refresh instance: %w", err)
 		}
+
+		// Every volume is refreshed, so later failures keep the snapshot records and say so.
+		reverter.Success()
+		defer func(instName string) {
+			if retErr != nil {
+				retErr = fmt.Errorf("Failed completing the refresh of instance %q after refreshing its volumes: %w", instName, retErr)
+			}
+		}(inst.Name())
 
 		// Reconcile saved state before later refresh work can fail.
 		if inst.IsStateful() != opts.targetInstance.Stateful {
