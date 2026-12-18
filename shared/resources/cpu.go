@@ -19,6 +19,7 @@ import (
 
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 var sysDevicesCPU = "/sys/devices/system/cpu"
@@ -52,6 +53,7 @@ func GetCPUIsolated() []int64 {
 // The elements in the output slice are meant to represent hardware entity identifiers (e.g, either CPU or NUMA node IDs).
 func parseRangedListToInt64Slice(input string) ([]int64, error) {
 	res := []int64{}
+	rangeIDs := int64(0)
 	chunks := strings.SplitSeq(input, ",")
 	for chunk := range chunks {
 		if strings.Contains(chunk, "-") {
@@ -69,6 +71,21 @@ func parseRangedListToInt64Slice(input string) ([]int64, error) {
 			high, err := strconv.ParseInt(fields[1], 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("Invalid CPU/NUMA set value: %w", err)
+			}
+
+			// Refuse the range before expanding it.
+			if high > validate.MaxCPUSetID {
+				return nil, fmt.Errorf("Invalid CPU/NUMA range %q: end exceeds maximum ID %d", chunk, validate.MaxCPUSetID)
+			}
+
+			if low > high {
+				continue
+			}
+
+			// Bound the total expansion of repeated ranges, which a validated value never has.
+			rangeIDs += high - low + 1
+			if rangeIDs > validate.MaxCPUSetID+1 {
+				return nil, fmt.Errorf("Invalid CPU/NUMA range %q: total range expansion exceeds maximum of %d IDs", chunk, validate.MaxCPUSetID+1)
 			}
 
 			for i := low; i <= high; i++ {
