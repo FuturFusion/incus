@@ -380,12 +380,34 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 				return nil
 			}
 
+			// A disk from a profile gets a local device for the override.
+			if devs[dev.Name] == nil {
+				devs[dev.Name] = maps.Clone(dev.Config)
+			}
+
 			maps.Copy(devs[dev.Name], reqDevice)
 
 			return nil
 		})
 		if err != nil {
 			return response.InternalError(err)
+		}
+
+		// A refresh receives the dependent disks the target doesn't have yet where the request puts them.
+		if req.Source.Refresh && clusterMoveSourceName == "" {
+			targetDevices := inst.ExpandedDevices()
+			for devName, reqDevice := range req.Devices {
+				if reqDevice["type"] != "disk" || util.IsFalseOrEmpty(reqDevice["dependent"]) || reqDevice["path"] == "/" || reqDevice["pool"] == "" {
+					continue
+				}
+
+				_, ok := targetDevices[devName]
+				if ok {
+					continue
+				}
+
+				devs[devName] = maps.Clone(reqDevice)
+			}
 		}
 	}
 
@@ -540,6 +562,10 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 						return nil
 					}
 
+					if devs[dev.Name] == nil {
+						devs[dev.Name] = maps.Clone(dev.Config)
+					}
+
 					maps.Copy(devs[dev.Name], reqDevice)
 
 					return nil
@@ -648,7 +674,7 @@ func validateDependentVolumes(s *state.State, source instance.Instance, targetPr
 		return err
 	}
 
-	sourceDevices := source.LocalDevices()
+	sourceDevices := source.ExpandedDevices()
 	for _, key := range dependentVolumes {
 		newDevice, exists := req.Devices[key]
 		if !exists {
@@ -670,6 +696,45 @@ func validateDependentVolumes(s *state.State, source instance.Instance, targetPr
 		if oldVolName == newVolName {
 			return fmt.Errorf("Device source name should be different during copy for dependent disk: %s", key)
 		}
+	}
+
+	return nil
+}
+
+// validateRefreshNewDependentDisks checks the source's dependent disks that a local refresh target lacks.
+// Storage receives such a disk under the source's pool and volume name in the target's storage project, which is
+// where the request puts it only when it keeps that pool and name, the storage projects differ and the root pools
+// differ (a refresh within one root pool can't add a disk at all).
+func validateRefreshNewDependentDisks(s *state.State, source instance.Instance, target instance.Instance, req *api.InstancesPost, disks []deviceConfig.DeviceNamed) error {
+	srcVolProject, err := project.StorageVolumeProject(s.DB.Cluster, source.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	dstVolProject, err := project.StorageVolumeProject(s.DB.Cluster, target.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	srcPool, err := source.StoragePool()
+	if err != nil {
+		return err
+	}
+
+	dstPool, err := target.StoragePool()
+	if err != nil {
+		return err
+	}
+
+	for _, dev := range disks {
+		reqDevice := req.Devices[dev.Name]
+		srcVolName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		reqVolName, _ := internalInstance.SplitVolumeSource(reqDevice["source"])
+		if srcVolProject != dstVolProject && srcPool != dstPool && reqDevice["pool"] == dev.Config["pool"] && reqVolName == srcVolName {
+			continue
+		}
+
+		return api.StatusErrorf(http.StatusBadRequest, "Cannot refresh instance %q: dependent disk %q is missing on the target, add it to the target first or copy without --refresh", target.Name(), dev.Name)
 	}
 
 	return nil
@@ -773,6 +838,8 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	var (
 		refreshExisting bool
 		refreshDevices  map[string]map[string]string
+		refreshTarget   instance.Instance
+		refreshNewDisks []deviceConfig.DeviceNamed
 	)
 
 	// When refreshing, the target keeps its own dependent volumes unless the request overrides them.
@@ -780,12 +847,14 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		target, err := instance.LoadByProjectAndName(s, targetProject, req.Name)
 		if err == nil {
 			refreshExisting = true
-			sourceDevices := source.LocalDevices()
-			targetDevices := target.LocalDevices()
+			refreshTarget = target
+			sourceDevices := source.ExpandedDevices()
+			targetDevices := target.ExpandedDevices()
 
 			err = source.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 				targetDevice, ok := targetDevices[dev.Name]
 				if !ok {
+					refreshNewDisks = append(refreshNewDisks, dev)
 					return nil
 				}
 
@@ -935,6 +1004,14 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 					return clusterCopyContainerInternal(ctx, s, r, source, projectName, profiles, req)
 				}
 			}
+		}
+	}
+
+	// A local refresh can't put a dependent disk the target lacks where the request says, except in one case.
+	if len(refreshNewDisks) > 0 {
+		err = validateRefreshNewDependentDisks(s, source, refreshTarget, req, refreshNewDisks)
+		if err != nil {
+			return response.SmartError(err)
 		}
 	}
 

@@ -428,8 +428,8 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			}
 		}
 
-		// Ensure we don't change the target's dependent volumes unless overridden.
-		for devName, dstDev := range inst.Devices {
+		// Ensure we don't change the target's dependent volumes, those from its profiles included, unless overridden.
+		for devName, dstDev := range inst.ExpandedDevices {
 			if dstDev["type"] != "disk" || !util.IsTrue(dstDev["dependent"]) || dstDev["path"] == "/" || dstDev["pool"] == "" {
 				continue
 			}

@@ -1366,7 +1366,7 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 			return err
 		}
 
-		newDevices := inst.LocalDevices()
+		newDevices := inst.ExpandedDevices()
 		err = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 			// Load the pool for the disk.
 			diskPool, err := LoadByName(b.state, newDevices[dev.Name]["pool"])
@@ -1395,7 +1395,28 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 				depSnapshots = false
 			}
 
-			err = diskPool.CreateCustomVolumeFromCopy(storageProjectName, srcStorageProjectName, newVolName, "", nil, dev.Config["pool"], srcVolName, depSnapshots, op)
+			// Create the copy flagged, as a volume snapshot backfilled when the disk was attached isn't.
+			var config map[string]string
+			if util.IsTrue(newDevices[dev.Name]["dependent"]) {
+				srcDiskPool, err := LoadByName(b.state, dev.Config["pool"])
+				if err != nil {
+					return fmt.Errorf("Failed loading storage pool: %w", err)
+				}
+
+				srcDiskVol, err := VolumeDBGet(srcDiskPool, srcStorageProjectName, srcVolName, drivers.VolumeTypeCustom)
+				if err != nil {
+					return err
+				}
+
+				config = maps.Clone(srcDiskVol.Config)
+				if config == nil {
+					config = map[string]string{}
+				}
+
+				config["dependent"] = "true"
+			}
+
+			err = diskPool.CreateCustomVolumeFromCopy(storageProjectName, srcStorageProjectName, newVolName, "", config, dev.Config["pool"], srcVolName, depSnapshots, op)
 			if err != nil {
 				return err
 			}
@@ -1436,7 +1457,7 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 			}
 		}
 
-		newDevices := inst.LocalDevices().CloneNative()
+		newDevices := inst.ExpandedDevices().CloneNative()
 
 		// Copying from an instance snapshot, the matching volume snapshots are sent without snapshots of their own.
 		srcSnapName := ""
@@ -1998,7 +2019,7 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 		}
 
 		// Refresh any dependent custom volumes attached to the instance.
-		newDevices := inst.LocalDevices()
+		newDevices := inst.ExpandedDevices()
 		err = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 			// Load the pool for the disk.
 			diskPool, err := LoadByName(b.state, newDevices[dev.Name]["pool"])
@@ -2057,7 +2078,7 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			}
 		}
 
-		newDevices := inst.LocalDevices().CloneNative()
+		newDevices := inst.ExpandedDevices().CloneNative()
 		dependentVolumesOffer, err := GenerateDependentVolumesOffer(b.state, srcConfig, src.ExpandedDevices().CloneNative(), src.Project().Name, snapshots, newDevices, nil, false)
 		if err != nil {
 			err := fmt.Errorf("Failed generating instance depending volumes offer: %w", err)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -958,6 +959,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		req.Source.Type = "copy"
 	}
 
+	// A copy is a standalone volume, also when its source is a dependent volume and on every route below.
+	if req.Source.Type == "copy" || req.Source.Type == "migration" {
+		req.Config = standaloneVolumeConfig(req.Config)
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
@@ -1102,6 +1108,18 @@ func validateCreateConfig(config map[string]string) error {
 	return nil
 }
 
+// standaloneVolumeConfig returns the config without the dependent flag, which only an instance's disk sets.
+func standaloneVolumeConfig(config map[string]string) map[string]string {
+	if config == nil {
+		return nil
+	}
+
+	config = maps.Clone(config)
+	delete(config, "dependent")
+
+	return config
+}
+
 func clusterCopyCustomVolumeInternal(s *state.State, r *http.Request, sourceAddress string, projectName string, poolName string, req *api.StorageVolumesPost) response.Response {
 	websockets := map[string]string{}
 
@@ -1229,7 +1247,31 @@ func doVolumeCreateOrCopy(s *state.State, r *http.Request, requestProjectName st
 			return pool.CreateCustomVolume(projectName, req.Name, req.Description, req.Config, contentType, op)
 		}
 
-		return pool.CreateCustomVolumeFromCopy(projectName, srcProjectName, req.Name, req.Description, req.Config, req.Source.Pool, req.Source.Name, !req.Source.VolumeOnly, op)
+		// Without a config the copy would take its source's, including the dependent flag.
+		config := req.Config
+		if config == nil {
+			srcPool, err := storagePools.LoadByName(s, req.Source.Pool)
+			if err != nil {
+				return err
+			}
+
+			srcVolProjectName := srcProjectName
+			if srcVolProjectName == "" {
+				srcVolProjectName = projectName
+			}
+
+			srcVol, err := storagePools.VolumeDBGet(srcPool, srcVolProjectName, req.Source.Name, storageDrivers.VolumeTypeCustom)
+			if err != nil {
+				return err
+			}
+
+			config = standaloneVolumeConfig(srcVol.Config)
+			if config == nil {
+				config = map[string]string{}
+			}
+		}
+
+		return pool.CreateCustomVolumeFromCopy(projectName, srcProjectName, req.Name, req.Description, config, req.Source.Pool, req.Source.Name, !req.Source.VolumeOnly, op)
 	}
 
 	// If no source name supplied then this a volume create operation.

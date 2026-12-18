@@ -505,7 +505,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 		// The snapshots refer to the dependent volumes copied for the new instance, matched by volume as device names can change.
 		copiedVolumes := &instance.DiskVolumeMap{}
-		instDevices := inst.LocalDevices()
+		instDevices := inst.ExpandedDevices()
 		err = opts.sourceInstance.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 			instDev, ok := instDevices[dev.Name]
 			if !ok || instDev["pool"] == "" {
