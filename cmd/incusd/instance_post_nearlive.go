@@ -412,11 +412,27 @@ func runNearLiveCopyRound(ctx context.Context, s *state.State, inst instance.Ins
 // to carry the changes written since the last snapshot. Once the final transfer lands, the source
 // is deleted and the copy is renamed to the real name and started.
 func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.Instance, target incus.InstanceServer, targetInstInfo *api.Instance, sourceMemberInfo *db.NodeInfo, deviceOverrides api.DevicesMap, op *operations.Operation, progressHandler func(newOp api.Operation)) error {
-	reverter := revert.New()
-	defer reverter.Fail()
-
 	instName := inst.Name()
 	projectName := inst.Project().Name
+
+	// Keep the source's snapshots until it is deleted; the move's own snapshots, also those of a rollback restart, are allowed.
+	releaseMove, err := operationlock.ReserveCrossMemberMoveForOperation(projectName, instName, op)
+	if err != nil {
+		return fmt.Errorf("Failed reserving cross-member instance move: %w", err)
+	}
+
+	defer releaseMove()
+
+	inst.SetOperation(op)
+
+	// Stored backups would be deleted with the source, so check again now that none can be created.
+	err = checkMoveInstanceBackups(ctx, s, inst)
+	if err != nil {
+		return err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	sourcePool, err := storagePools.LoadByInstance(s, inst)
 	if err != nil {

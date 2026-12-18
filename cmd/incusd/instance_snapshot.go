@@ -352,6 +352,14 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	snapshot := func(op *operations.Operation) error {
+		// Refuse before a stateful snapshot saves the instance's state.
+		release, err := operationlock.ReserveSnapshotChange(inst.Project().Name, inst.Name())
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		inst.SetOperation(op)
 		return inst.Snapshot(req.Name, expiry, req.Stateful)
 	}

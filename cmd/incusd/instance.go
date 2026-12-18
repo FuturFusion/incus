@@ -679,6 +679,12 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 
 		err = inst.Snapshot(snapshotName, expiry, false)
 		if err != nil {
+			// The instance is being moved, migrated or deleted, so leave it to a later run and go on with the others, as the prune does.
+			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+				l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"snapshot": snapshotName, "err": err})
+				continue
+			}
+
 			l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
 			return err
 		}
@@ -707,7 +713,7 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 		if err != nil {
 			instSnapshotsPruneRunning.Delete(snapshot.ID())
 
-			// The instance is being moved to another member, a later run prunes the snapshot if it's still there.
+			// The instance is being moved to another member or live-migrated, a later run prunes the snapshot if it's still there.
 			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
 				continue
 			}

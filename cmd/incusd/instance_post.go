@@ -581,6 +581,17 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	resources := map[string][]api.URL{}
 	resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", name)}
 	run := func(op *operations.Operation) error {
+		// Keep snapshots and stored backups excluded throughout a live send.
+		if ws.live {
+			release, err := operationlock.ReserveLiveMigration(inst.Project().Name, inst.Name())
+			if err != nil {
+				_ = ws.Cancel(op)
+				return fmt.Errorf("Failed reserving live instance migration: %w", err)
+			}
+
+			defer release()
+		}
+
 		return ws.do(op)
 	}
 
@@ -762,10 +773,13 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		inst.SetOperation(op)
 	}
 
-	// Keep the snapshots of a stopped instance moved to another member until its source is cleaned up; the transfer takes its own lock.
-	crossMemberMove := !req.Live && !sameMember && !inst.IsRunning()
+	// A near-live migration on member-local storage reserves the instance itself, as it snapshots it.
+	nearLivePreCopy := req.Refresh && !req.Live && inst.IsRunning() && !sourcePool.Driver().Info().Remote
+
+	// Keep the snapshots of an instance moved to another member until its source is cleaned up; the transfer takes its own lock.
+	crossMemberMove := !sameMember && !nearLivePreCopy
 	if crossMemberMove {
-		releaseMove, err := operationlock.ReserveCrossMemberMove(inst.Project().Name, inst.Name())
+		releaseMove, err := operationlock.ReserveCrossMemberMoveForOperation(inst.Project().Name, inst.Name(), op)
 		if err != nil {
 			return fmt.Errorf("Failed reserving cross-member instance move: %w", err)
 		}
@@ -881,7 +895,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// A move to another member reserves the new name too; the old one stays reserved for snapshot requests loaded before the rename.
 		if crossMemberMove {
-			releaseRenamed, err := operationlock.ReserveCrossMemberMove(inst.Project().Name, req.Name)
+			releaseRenamed, err := operationlock.ReserveCrossMemberMoveForOperation(inst.Project().Name, req.Name, op)
 			if err != nil {
 				return fmt.Errorf("Failed reserving cross-member instance move: %w", err)
 			}
@@ -898,6 +912,8 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		if err != nil {
 			return err
 		}
+
+		inst.SetOperation(op)
 
 		// Go on under the new name; keep the old one locked for snapshot requests loaded before the rename.
 		if moveOp != nil {
@@ -1192,12 +1208,6 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			}
 		}
 
-		// Get the current instance snapshot list.
-		snapshots, err := inst.Snapshots()
-		if err != nil {
-			return fmt.Errorf("Failed getting source instance snapshots: %w", err)
-		}
-
 		// A requested stateless move of a running container is performed as a near-live migration.
 		nearLiveRestart := false
 		nearLiveReverter := revert.New()
@@ -1250,6 +1260,12 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 			// Keep the power marker out of the migration request.
 			delete(targetInstInfo.Config, "volatile.last_state.power")
+		}
+
+		// Get the current instance snapshot list, under the move's reservation.
+		snapshots, err := inst.Snapshots()
+		if err != nil {
+			return fmt.Errorf("Failed getting source instance snapshots: %w", err)
 		}
 
 		// Setup a new migration source.
