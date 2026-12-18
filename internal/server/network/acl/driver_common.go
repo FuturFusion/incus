@@ -641,6 +641,10 @@ func (d *common) validateFirewallUsage(config *api.NetworkACLPut) error {
 			continue
 		}
 
+		if aclNet.ProfileName != "" {
+			return fmt.Errorf("ACL is used by device %q of profile %q: %w", aclNet.DeviceName, aclNet.ProfileName, firewallErr)
+		}
+
 		if aclNet.DeviceName != "" {
 			return fmt.Errorf("ACL is used by device %q of instance %q: %w", aclNet.DeviceName, aclNet.InstanceName, firewallErr)
 		}
@@ -708,6 +712,12 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 	aclOVNNets := map[string]NetworkACLUsage{}
 	aclBridgeNICs := map[string]NetworkACLUsage{}
 	for k, v := range aclNets {
+		// Parent-style profile NICs only constrain the rules, their instances are updated through their own NICs.
+		if v.ProfileName != "" {
+			delete(aclNets, k)
+			continue
+		}
+
 		if v.Type == "ovn" {
 			delete(aclNets, k)
 			aclOVNNets[k] = v
@@ -716,6 +726,15 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 			aclBridgeNICs[k] = v
 		} else if v.Type != "bridge" {
 			return fmt.Errorf("Unsupported network ACL type %q", v.Type)
+		}
+	}
+
+	// Check that every member to update is reachable before anything is applied locally.
+	var notifier cluster.Notifier
+	if clientType == request.ClientTypeNormal && (len(aclNets) > 0 || len(aclBridgeNICs) > 0) {
+		notifier, err = cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -809,14 +828,8 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		}
 	}
 
-	// Apply ACL changes to non-OVN networks on cluster members.
-	if clientType == request.ClientTypeNormal && len(aclNets) > 0 {
-		// Notify all other nodes to update the network if no target specified.
-		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
-		if err != nil {
-			return err
-		}
-
+	// Apply ACL changes to non-OVN networks and bridged NICs on cluster members.
+	if notifier != nil {
 		err = notifier(func(client incus.InstanceServer) error {
 			return client.UseProject(d.projectName).UpdateNetworkACL(d.info.Name, d.info.NetworkACLPut, "")
 		})

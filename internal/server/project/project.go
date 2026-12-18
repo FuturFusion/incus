@@ -260,7 +260,7 @@ func NetworkProjectForNameFromRecord(p *api.Project, networkName string) string 
 // other NIC (such as a bridged NIC) the ACLs of the project's network project. An empty name is returned when the
 // shared network does not exist, so that callers skip such a stale reference.
 func NetworkACLProjectForNIC(ctx context.Context, tx *db.ClusterTx, p *api.Project, networkName string) (string, error) {
-	if !NetworkSharedFromDefault(p, networkName) {
+	if networkName == "" || !NetworkSharedFromDefault(p, networkName) {
 		return NetworkProjectFromRecord(p), nil
 	}
 

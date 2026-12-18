@@ -294,8 +294,8 @@ func GetAddressSetsForACLs(s *state.State, projectName string, ACLNames []string
 func ACLisInUseByDevice(d deviceConfig.Device, matchACLNames ...string) []string {
 	matchedACLNames := []string{}
 
-	// Only NICs linked to managed networks can use network ACLs.
-	if d["type"] != "nic" || d["network"] == "" {
+	// Only NICs linked to managed networks and bridged NICs on a parent bridge can use network ACLs.
+	if d["type"] != "nic" || (d["network"] == "" && d["nictype"] != "bridged") {
 		return matchedACLNames
 	}
 
@@ -534,6 +534,11 @@ func ACLNetworkUsage(s *state.State, aclProjectName string, aclNames []string, a
 	err := ACLUsedBy(s, aclProjectName, func(ctx context.Context, tx *db.ClusterTx, matchedACLNames []string, usageType any, devName string, nicConfig map[string]string) error {
 		switch u := usageType.(type) {
 		case dbCluster.Profile:
+			// A parent-style bridged NIC in a profile has nothing to apply, its instances are updated through their own NICs.
+			if nicConfig["network"] == "" {
+				return nil
+			}
+
 			// The NIC's network may be shared from the default project while its ACLs are its own project's.
 			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, u.Project, nicConfig["network"])
 			if err != nil {
@@ -558,6 +563,13 @@ func ACLNetworkUsage(s *state.State, aclProjectName string, aclNames []string, a
 			}
 
 		case db.InstanceArgs:
+			// A parent-style bridged NIC applies the ACLs to its own filter on its parent bridge.
+			if nicConfig["network"] == "" {
+				key := fmt.Sprintf("parent/instance/%s/%s/%s", u.Project, u.Name, devName)
+				aclNets[key] = NetworkACLUsage{Name: nicConfig["parent"], Type: "bridge", InstanceName: u.Name, DeviceName: devName}
+				return nil
+			}
+
 			// The NIC's network may be shared from the default project while its ACLs are its own project's.
 			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, u.Project, nicConfig["network"])
 			if err != nil {

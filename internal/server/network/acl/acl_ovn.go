@@ -1354,6 +1354,11 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 				return nil
 			}
 
+			// A parent-style bridged NIC never uses OVN.
+			if nicConfig["network"] == "" {
+				return nil
+			}
+
 			// The NIC's network may be shared from the default project while its ACLs are its own project's.
 			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, u.Project, nicConfig["network"])
 			if err != nil {
@@ -1417,6 +1422,11 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 			// from. In case DB record is not updated until the update process has completed otherwise
 			// we would still consider it using the ACL.
 			if isIgnoreProfile && ignoreProfile.Name == u.Name && ignoreProfile.Project == u.Project && ignoreUsageNicName == nicName {
+				return nil
+			}
+
+			// A parent-style bridged NIC never uses OVN.
+			if nicConfig["network"] == "" {
 				return nil
 			}
 

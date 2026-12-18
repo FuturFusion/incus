@@ -143,6 +143,11 @@ func ovnAddressSetIsUsed(s *state.State, projectName string, setName string, ign
 		}
 
 		if network == nil {
+			// A parent-style bridged NIC never uses OVN.
+			if nicConfig["network"] == "" {
+				return nil
+			}
+
 			// The NIC's network may be shared from the default project while its ACLs are its own project's.
 			networkProjectName, err := project.NetworkProjectForNameFromTransaction(ctx, tx, nicProjectName, nicConfig["network"])
 			if err != nil {
