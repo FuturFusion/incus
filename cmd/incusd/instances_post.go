@@ -692,10 +692,17 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		req.Config["volatile.apply_nvram"] = "true"
 	}
 
+	// An existing refresh target keeps its own devices, so the request's devices are put aside for it.
+	var (
+		refreshExisting bool
+		refreshDevices  map[string]map[string]string
+	)
+
 	// When refreshing, the target keeps its own dependent volumes unless the request overrides them.
 	if req.Source.Refresh {
 		target, err := instance.LoadByProjectAndName(s, targetProject, req.Name)
 		if err == nil {
+			refreshExisting = true
 			sourceDevices := source.LocalDevices()
 			targetDevices := target.LocalDevices()
 
@@ -721,12 +728,68 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 			if err != nil {
 				return response.SmartError(err)
 			}
+
+			refreshDevices = maps.Clone(req.Devices)
 		}
 	}
 
 	err = validateDependentVolumes(s, source, targetProject, req)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// Merge the source's config and devices before the cluster redirects below, so that a copy
+	// turned into a migration gets them too and the restriction check below covers every path.
+
+	// Config override
+	sourceConfig := source.LocalConfig()
+	if req.Config == nil {
+		req.Config = make(map[string]string)
+	}
+
+	for key, value := range sourceConfig {
+		if !internalInstance.InstanceIncludeWhenCopying(key, false, req.Stateful) {
+			logger.Debug("Skipping key from copy source", logger.Ctx{"key": key, "sourceProject": source.Project().Name, "sourceInstance": source.Name(), "project": targetProject, "instance": req.Name})
+			continue
+		}
+
+		_, exists := req.Config[key]
+		if exists {
+			continue
+		}
+
+		req.Config[key] = value
+	}
+
+	// Devices override
+	sourceDevices := source.LocalDevices()
+
+	if req.Devices == nil {
+		req.Devices = make(map[string]map[string]string)
+	}
+
+	for key, value := range sourceDevices {
+		_, exists := req.Devices[key]
+		if exists {
+			continue
+		}
+
+		// Store a copy, as the request's devices may be modified further on.
+		req.Devices[key] = maps.Clone(value)
+	}
+
+	// Re-check project restrictions against the fully merged config, as the source
+	// instance's config and devices (including restricted keys) are only merged in above.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceCreation(tx, targetProject, *req)
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// The source's devices were only merged in for the check above, they mustn't steer a refresh.
+	if refreshExisting {
+		req.Devices = refreshDevices
 	}
 
 	// When clustered, use the node name, otherwise use the hostname.
@@ -783,51 +846,6 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 				}
 			}
 		}
-	}
-
-	// Config override
-	sourceConfig := source.LocalConfig()
-	if req.Config == nil {
-		req.Config = make(map[string]string)
-	}
-
-	for key, value := range sourceConfig {
-		if !internalInstance.InstanceIncludeWhenCopying(key, false, req.Stateful) {
-			logger.Debug("Skipping key from copy source", logger.Ctx{"key": key, "sourceProject": source.Project().Name, "sourceInstance": source.Name(), "project": targetProject, "instance": req.Name})
-			continue
-		}
-
-		_, exists := req.Config[key]
-		if exists {
-			continue
-		}
-
-		req.Config[key] = value
-	}
-
-	// Devices override
-	sourceDevices := source.LocalDevices()
-
-	if req.Devices == nil {
-		req.Devices = make(map[string]map[string]string)
-	}
-
-	for key, value := range sourceDevices {
-		_, exists := req.Devices[key]
-		if exists {
-			continue
-		}
-
-		req.Devices[key] = value
-	}
-
-	// Re-check project restrictions against the fully merged config, as the source
-	// instance's config and devices (including restricted keys) are only merged in above.
-	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowInstanceCreation(tx, targetProject, *req)
-	})
-	if err != nil {
-		return response.SmartError(err)
 	}
 
 	if req.Stateful {
