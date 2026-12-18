@@ -636,6 +636,13 @@ func (d *qemu) getMonitorEventHandler() func(event string, data map[string]any) 
 
 			s.Events.SendLifecycle(instProject.Name, lifecycle.InstanceAgentStarted.Event(d, nil))
 
+			if err != nil {
+				monitor, errMonitor := d.qmpConnect()
+				if errMonitor == nil {
+					retryAgentAdvertise(s, instProject.Name, instanceName, monitor)
+				}
+			}
+
 		case qmp.EventAgentTemplated:
 			d.logger.Debug("Instance agent applied templates")
 
@@ -3242,8 +3249,61 @@ func (d *qemu) resyncAgentClock() {
 		err := d.advertiseVsockAddress()
 		if err != nil {
 			d.logger.Debug("Failed to advertise vsock address to instance agent", logger.Ctx{"err": err})
+
+			monitor, errMonitor := d.qmpConnect()
+			if errMonitor == nil {
+				retryAgentAdvertise(d.state, d.Project().Name, d.Name(), monitor)
+			}
 		}
 	}()
+}
+
+// retryAgentAdvertise retries the host address and time until this VM's agent accepts them.
+// It stops early when the instance is gone, its VM stopped or restarted, or its agent stopped.
+func retryAgentAdvertise(s *state.State, projectName string, instanceName string, started *qmp.Monitor) {
+	delay := time.Second
+	deadline := time.Now().Add(24 * time.Hour)
+	var lastErr error
+
+	for time.Now().Before(deadline) {
+		time.Sleep(delay)
+		delay = min(delay*2, 30*time.Second)
+
+		// Reload configuration while preserving the registered source during a same-name move.
+		inst := instanceRefGet(projectName, instanceName)
+		if inst == nil {
+			inst, lastErr = instance.LoadByProjectAndName(s, projectName, instanceName)
+			if lastErr != nil {
+				if response.IsNotFoundError(lastErr) {
+					return
+				}
+
+				continue
+			}
+		}
+
+		d, ok := inst.(*qemu)
+		if !ok {
+			return
+		}
+
+		// Only retry within the same QEMU process and while its agent runs; a new agent start advertises again.
+		monitor, errMonitor := d.qmpConnect()
+		if errMonitor != nil || monitor != started || !monitor.AgenStarted() {
+			return
+		}
+
+		err := d.advertiseVsockAddress()
+		if err == nil {
+			d.logger.Info("Advertised vsock address to instance agent after retrying")
+			return
+		}
+
+		lastErr = err
+		d.logger.Debug("Failed to advertise vsock address to instance agent, retrying", logger.Ctx{"err": err})
+	}
+
+	logger.Warn("Stopped retrying to advertise vsock address to instance agent", logger.Ctx{"project": projectName, "instance": instanceName, "err": lastErr})
 }
 
 // AgentCertificate returns the server certificate of the agent.

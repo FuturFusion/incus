@@ -107,12 +107,10 @@ func createCmd(restAPI *http.ServeMux, version string, c APIEndpoint, cert *x509
 }
 
 func authenticate(r *http.Request, cert *x509.Certificate) bool {
-	clientCerts := map[string]x509.Certificate{"0": *cert}
-
-	if len(r.TLS.PeerCertificates) == 0 {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return false
 	}
 
-	trusted, _ := localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], clientCerts, nil, false)
-	return trusted
+	// Allow the pinned host to repair a guest clock that predates its certificate.
+	return bytes.Equal(r.TLS.PeerCertificates[0].Raw, cert.Raw) && !time.Now().After(cert.NotAfter)
 }
