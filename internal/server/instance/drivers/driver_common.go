@@ -1455,6 +1455,31 @@ func (d *common) devicesRegister(inst instance.Instance) {
 	}
 }
 
+// diskVolumeReattached returns whether an added disk uses the custom volume of the removed disk.
+func diskVolumeReattached(removed deviceConfig.Device, added deviceConfig.Devices) bool {
+	if removed["type"] != "disk" || removed["pool"] == "" {
+		return false
+	}
+
+	volName, _ := internalInstance.SplitVolumeSource(removed["source"])
+	if volName == "" {
+		return false
+	}
+
+	for _, dev := range added {
+		if dev["type"] != "disk" || dev["pool"] != removed["pool"] {
+			continue
+		}
+
+		addedVolName, _ := internalInstance.SplitVolumeSource(dev["source"])
+		if addedVolName == volName {
+			return true
+		}
+	}
+
+	return false
+}
+
 // devicesUpdate applies device changes to an instance.
 func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) error {
 	reverter := revert.New()
@@ -1498,7 +1523,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 				}
 			}
 
-			err = d.deviceRemove(dev, instanceRunning, true)
+			// A disk whose volume is attached again keeps its dependent state until the add applies the requested one.
+			cleanupDependencies := !diskVolumeReattached(entry.Config, addDevices)
+
+			err = d.deviceRemove(dev, instanceRunning, cleanupDependencies)
 			if err != nil && !errors.Is(err, device.ErrUnsupportedDevType) {
 				return fmt.Errorf("Failed to remove device %q: %w", dev.Name(), err)
 			}
