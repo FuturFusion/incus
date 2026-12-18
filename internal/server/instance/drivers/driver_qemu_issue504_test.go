@@ -24,7 +24,6 @@ import (
 
 // issue504Options describe a live send whose snapshots' file system changes once the root snapshot takes guest writes.
 type issue504Options struct {
-	limit  string        // The root disk's size.state, the fixture's when empty.
 	swap   string        // "zero" redirects the bitmap parent to a file system without free space, "failed" to a missing one.
 	vacate bool          // Removes the empty migration scratch directory, the bitmap parent stays.
 	fill   int64         // Bytes of incompressible data another writer puts on the snapshots' file system.
@@ -110,9 +109,7 @@ func issue504Send(t *testing.T, opts issue504Options) issue504Run {
 
 	bug107FakeQemuImg(t)
 	d, model := newBug109Fixture(t)
-	if opts.limit != "" {
-		d.expandedDevices["root"]["size.state"] = opts.limit
-	}
+	delete(d.expandedDevices["root"], "size.state")
 
 	stable := internalUtil.VarPath("virtual-machines-bitmaps")
 	err := os.Symlink(t.TempDir(), stable)
@@ -337,12 +334,11 @@ func TestIssue504FreeSpace(t *testing.T) {
 			check: completed,
 		},
 		{
-			// Other writers took the free space, the snapshot's growth event finds it gone. The capped budget makes the
-			// reserve tell a tenth of the admission sample from all of it but the budget.
+			// The growth event finds that other writers took the free space.
 			name: "zero-event",
-			opts: issue504Options{limit: "64MiB", swap: "zero", offset: 4 * mib, event: true, wait: 4 * time.Second},
+			opts: issue504Options{swap: "zero", offset: 4 * mib, event: true, wait: 4 * time.Second},
 			check: func(t *testing.T, run issue504Run) {
-				aborted("fell below what other writers need")(t, run)
+				aborted("fell below what other writers and merging the snapshots back need")(t, run)
 
 				// The migration passes its watch a tenth of the free space it saw, rather than all of it but the budget
 				// or a fixed minimum; a band from a twentieth to half of the free space measured before the send
@@ -374,18 +370,18 @@ func TestIssue504FreeSpace(t *testing.T) {
 			// A guest writing nothing still notices other writers taking the free space.
 			name:  "zero-tick",
 			opts:  issue504Options{swap: "zero", wait: 8 * time.Second},
-			check: aborted("fell below what other writers need"),
+			check: aborted("fell below what other writers and merging the snapshots back need"),
 		},
 		{
-			// Another writer takes more than the snapshots' budget: the free space kept for other writers is a tenth
-			// of what was available at admission, not all of it but the budget. Writing four budgets leaves room for
-			// other activity on the file system.
-			name: "capped-other-writer",
-			opts: issue504Options{limit: "64MiB", fill: 256 * mib, offset: 4 * mib, event: true, wait: 4 * time.Second},
+			// Another writer consumes space while enough remains for the snapshots and their merge-back.
+			name: "other-writer",
+			opts: issue504Options{fill: 256 * mib, offset: 4 * mib, event: true, wait: 4 * time.Second},
 			check: func(t *testing.T, run issue504Run) {
-				// This row requires the other writer's data, measured consumption beyond the capped budget and
-				// sufficient remaining headroom.
-				if run.fillErr != nil || run.consumed <= 56*mib || run.left-max(run.available/10, 32*mib) < 8*mib {
+				// Require actual competing allocation and enough headroom for this snapshot.
+				reserve := max(run.available/10, 32*mib)
+				budget := (run.available - reserve) / 2
+				margin := min(max(reserve/2, 4*mib), budget/8)
+				if run.fillErr != nil || run.consumed <= 56*mib || run.left-reserve-4*mib < margin {
 					t.Skipf("Filesystem conditions invalidated the pressure fixture: %v, %d bytes consumed, %d left, %d available before the send", run.fillErr, run.consumed, run.left, run.available)
 				}
 
@@ -395,13 +391,18 @@ func TestIssue504FreeSpace(t *testing.T) {
 		{
 			// The scratch directory may go while the snapshot is open, and thresholds stay one margin beyond observed growth.
 			name: "margin-stable-parent",
-			opts: issue504Options{limit: "64MiB", vacate: true, offset: 4 * mib, event: true, wait: 4 * time.Second},
+			opts: issue504Options{vacate: true, offset: 4 * mib, event: true, wait: 4 * time.Second},
 			check: func(t *testing.T, run issue504Run) {
 				completed(t, run)
 
-				// A 64 MiB budget has an 8 MiB margin.
-				if len(run.thresholds) > 0 && run.thresholds[len(run.thresholds)-1] != 12*mib {
-					t.Errorf("Root snapshot rearmed at %v, want %d after 4 MiB of growth", run.thresholds, 12*mib)
+				// The margin follows admission free space; allow for activity between the samples.
+				if len(run.thresholds) > 0 {
+					threshold := run.thresholds[len(run.thresholds)-1]
+					lower := uint64(4*mib + run.available/40)
+					upper := uint64(4*mib + run.available/10)
+					if threshold < lower || threshold > upper {
+						t.Errorf("Root snapshot rearmed at %d, want between %d and %d after 4 MiB of growth", threshold, lower, upper)
+					}
 				}
 			},
 		},

@@ -52,10 +52,12 @@ var issue460FilterIOError = map[string]any{
 
 // issue460Options describe a cross-server live copy of the issue 460 fixture.
 type issue460Options struct {
-	setup   func(d *qemu, model *bug107Monitor) // Changes the fixture before the copy.
-	events  []map[string]any                    // Sent once the root snapshot takes guest writes.
-	grown   map[string]uint64                   // Write offsets reported from then on.
-	volumes *localMigration.VolumeSourceArgs    // The volumes to send, none when nil.
+	setup       func(d *qemu, model *bug107Monitor) // Changes the fixture before the copy.
+	events      []map[string]any                    // Sent once a snapshot takes guest writes.
+	grown       map[string]uint64                   // Write offsets reported from then on.
+	volumes     *localMigration.VolumeSourceArgs    // The volumes to send, none when nil.
+	rootSize    int64                               // The root disk's virtual size, 64 MiB when zero.
+	clusterMove string                              // The source member, empty for a copy.
 }
 
 // issue460Run is the outcome of a cross-server live copy of the issue 460 fixture.
@@ -152,9 +154,14 @@ func issue460Send(t *testing.T, opts issue460Options) issue460Run {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	rootSize := opts.rootSize
+	if rootSize == 0 {
+		rootSize = 64 * 1024 * 1024
+	}
+
 	committed := false
 	err = bug109Run(t, d, model, func() error {
-		return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, volumes, false, &committed)
+		return d.migrateSendLive(ctx, pool, opts.clusterMove, "", rootSize, source, bug109Discard{}, nil, volumes, false, &committed)
 	})
 
 	run := issue460Run{d: d, model: model, err: err}
@@ -293,12 +300,26 @@ func TestIssue460OverlayFailureAborts(t *testing.T) {
 
 // TestIssue460BudgetAborts checks that snapshots growing beyond their room abort the migration before they fill it.
 func TestIssue460BudgetAborts(t *testing.T) {
+	grown := map[string]uint64{}
 	run := issue460Send(t, issue460Options{
-		setup:  func(d *qemu, _ *bug107Monitor) { d.expandedDevices["root"]["size.state"] = "1GiB" },
+		setup: func(d *qemu, _ *bug107Monitor) {
+			delete(d.expandedDevices["root"], "size.state")
+			err := os.MkdirAll(d.localImageMetadataDir(), 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			available, err := qemuOverlayAvailable(d.localImageMetadataDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			grown[ephemeralSnapshotFileName(d.blockNodeName("root"))] = uint64(available)
+		},
 		events: []map[string]any{issue460Threshold},
-		grown:  map[string]uint64{"incus_root-snapf": 1000 * 1024 * 1024},
+		grown:  grown,
 	})
-	if run.err == nil || !strings.Contains(run.err.Error(), "size.state") {
+	if run.err == nil || !errors.Is(run.err, errOverlayBudgetExceeded) || !strings.Contains(run.err.Error(), "free space in") {
 		t.Fatalf("Expected the migration to abort for the snapshots' room, got: %v", run.err)
 	}
 
@@ -308,7 +329,7 @@ func TestIssue460BudgetAborts(t *testing.T) {
 // TestIssue460BudgetRearms checks that snapshots within their room keep migrating, their thresholds moved on.
 func TestIssue460BudgetRearms(t *testing.T) {
 	run := issue460Send(t, issue460Options{
-		setup:  func(d *qemu, _ *bug107Monitor) { d.expandedDevices["root"]["size.state"] = "1GiB" },
+		setup:  func(d *qemu, _ *bug107Monitor) { delete(d.expandedDevices["root"], "size.state") },
 		events: []map[string]any{issue460Threshold},
 		grown:  map[string]uint64{"incus_root-snapf": 100 * 1024 * 1024},
 	})
@@ -332,7 +353,13 @@ func TestIssue460BudgetRearms(t *testing.T) {
 // TestIssue460SmallBudgetRefused checks that a migration whose snapshots get too little room is refused before any snapshot.
 func TestIssue460SmallBudgetRefused(t *testing.T) {
 	run := issue460Send(t, issue460Options{setup: func(d *qemu, _ *bug107Monitor) {
-		d.expandedDevices["root"]["size.state"] = "60MiB"
+		delete(d.expandedDevices["root"], "size.state")
+		err := os.MkdirAll(d.localImageMetadataDir(), 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		issue477Proc(t, filepath.Join(d.localImageMetadataDir(), "migration"))
 	}})
 	if run.err == nil || !strings.Contains(run.err.Error(), "Not enough free space") {
 		t.Fatalf("Expected the migration to be refused for too little snapshot room, got: %v", run.err)

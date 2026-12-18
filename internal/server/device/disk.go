@@ -490,7 +490,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 		// ---
 		//  type: string
 		//  required: no
-		//  shortdesc: Same as `size`, but applies to the file-system volume used for saving runtime state in VMs; also caps the aggregate temporary snapshot budget for live migrations that transfer the root disk
+		//  shortdesc: Same as `size`, but applies to the file-system volume used for saving runtime state in VMs
 		"size.state": validate.Optional(validate.IsSize),
 
 		// gendoc:generate(entity=devices, group=disk, key=pool)

@@ -12039,40 +12039,20 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return err
 		}
 
-		// The snapshots of a root disk get no more room than its state volume used to give them.
-		limit := int64(0)
-		if !sameSharedStorage {
-			stateSize := rootDiskConfig["size.state"]
-			if stateSize == "" {
-				stateSize = pool.Driver().Info().DefaultVMBlockFilesystemSize
-			}
-
-			if stateSize == "" {
-				stateSize = deviceConfig.DefaultVMBlockFilesystemSize
-			}
-
-			limit, err = units.ParseByteSizeString(stateSize)
-			if err != nil {
-				return fmt.Errorf("Invalid root disk size.state %q: %w", stateSize, err)
-			}
-		}
-
 		fsStat, err := linux.StatVFS(snapshotDir)
 		if err != nil {
 			return fmt.Errorf("Failed checking the free space for migration snapshots: %w", err)
 		}
 
+		// The snapshots take the guest's writes for the whole transfer, so their room follows the free space rather than
+		// the root disk's state volume. Half of it stays free for merging them back into a source disk on this file system.
 		available := int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64))
-		budget, margin, err := qemuOverlayBudget(available, limit)
+		budget, margin, err := qemuOverlayBudget(available, true)
 		if err != nil {
 			return fmt.Errorf("Live migration refused: %w in %q", err, snapshotDir)
 		}
 
-		// Tell the operator which limit the snapshots ran into.
 		hint := "free space in " + snapshotDir
-		if limit > 0 && budget == limit {
-			hint = "raise size.state on the root disk"
-		}
 
 		// Abort the migration rather than let its snapshots outgrow their room or fail guest writes.
 		// Concurrent migrations and other writers share this file system; check headroom using the reserve fixed at admission.

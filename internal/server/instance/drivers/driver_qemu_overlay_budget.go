@@ -46,19 +46,20 @@ func qemuOverlayReserve(available int64) int64 {
 	return max(available/10, qemuOverlayReserveMinimum)
 }
 
-// qemuOverlayBudget returns the room live migration snapshots get out of the available bytes of their file system,
-// at most limit bytes when limit is positive, and the room left to the guest when the migration starts to abort.
-func qemuOverlayBudget(available int64, limit int64) (int64, int64, error) {
+// qemuOverlayBudget returns the room temporary snapshots get out of the available bytes of their file system, and the
+// room left to the guest when the migration starts to abort. With mergeBack, half of what other writers don't keep
+// stays free, so the snapshots can still be merged back into a source disk on that file system.
+func qemuOverlayBudget(available int64, mergeBack bool) (int64, int64, error) {
 	reserve := qemuOverlayReserve(available)
 
 	budget := available - reserve
-	if limit > 0 && limit < budget {
-		budget = limit
+	if mergeBack {
+		budget /= 2
 	}
 
 	margin := min(max(reserve/2, qemuOverlayMarginMinimum), budget/8)
 	if budget < qemuOverlayBudgetMinimum {
-		return 0, 0, fmt.Errorf("Not enough free space for the temporary live migration snapshots (%s budget, at least %s needed); raise size.state on the root disk or free space on this server", units.GetByteSizeString(max(budget, 0), 2), units.GetByteSizeString(qemuOverlayBudgetMinimum, 2))
+		return 0, 0, fmt.Errorf("Not enough free space for the temporary live migration snapshots (%s budget, at least %s needed); free space on this server", units.GetByteSizeString(max(budget, 0), 2), units.GetByteSizeString(qemuOverlayBudgetMinimum, 2))
 	}
 
 	return budget, margin, nil
@@ -146,6 +147,7 @@ type qemuOverlayWatch struct {
 
 	mu       sync.Mutex
 	overlays []qemuWatchedOverlay
+	used     int64 // Aggregate usage from the last complete rescan, guarded by mu.
 	stopped  bool
 
 	unlisten func()
@@ -185,8 +187,8 @@ func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string) (*qemuO
 		return nil, fmt.Errorf("Read-only NBD export refused: failed checking free space in %q on this member: %w", overlayDir, err)
 	}
 
-	// No size.state cap: ordinary backups of busy instances overwrite more than a state volume holds.
-	budget, margin, err := qemuOverlayBudget(available, 0)
+	// NBD backup snapshots are discarded, so no merge-back room is needed.
+	budget, margin, err := qemuOverlayBudget(available, false)
 	if err != nil {
 		return nil, fmt.Errorf("Read-only NBD export refused: insufficient free space for temporary backup snapshots in %q on this member (at least %d MiB of snapshot budget is required); free space and retry", overlayDir, qemuOverlayBudgetMinimum/1024/1024)
 	}
@@ -351,6 +353,8 @@ func (w *qemuOverlayWatch) rearm() error {
 		used += size
 	}
 
+	w.used = used
+
 	remaining := w.budget - used
 	if remaining < w.margin {
 		if w.nbd != nil {
@@ -395,26 +399,31 @@ func (w *qemuOverlayWatch) exceeded() error {
 	return errOverlayBudgetExceeded
 }
 
-// headroom fails once the snapshots have less than a margin left before the free space falls to what other writers keep.
-// The caller holds the watch's lock.
+// headroom fails once the snapshots have less than a margin left before the free space falls to what other writers keep,
+// plus for a live migration what merging its snapshots back needs. The caller holds the watch's lock.
 func (w *qemuOverlayWatch) headroom() error {
 	available, err := qemuOverlayAvailable(w.path)
 	if err != nil {
 		return fmt.Errorf("%s: failed checking free space in %q on this member: %w", w.failure(), w.path, err)
 	}
 
-	if available-w.reserve < w.margin {
+	kept := w.reserve
+	if w.nbd == nil {
+		kept += w.used
+	}
+
+	if available-kept < w.margin {
 		if w.nbd != nil {
 			return fmt.Errorf("%w (%s free, %s kept for other writers); %s and retry", errNBDOverlayBudgetExceeded, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.reserve, 2), w.hint)
 		}
 
-		return fmt.Errorf("%s: free space in %q on this member fell below what other writers need (%s free, %s kept for other writers such as concurrent migrations, %s safety margin); retry later or free space", w.failure(), w.path, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.reserve, 2), units.GetByteSizeString(w.margin, 2))
+		return fmt.Errorf("%s: free space in %q on this member fell below what other writers and merging the snapshots back need (%s free, %s kept for other writers such as concurrent migrations, %s for merging the snapshots back, %s safety margin); retry later or free space", w.failure(), w.path, units.GetByteSizeString(available, 2), units.GetByteSizeString(w.reserve, 2), units.GetByteSizeString(w.used, 2), units.GetByteSizeString(w.margin, 2))
 	}
 
 	return nil
 }
 
-// checkHeadroom fails once the snapshots' file system nears the free space kept for other writers.
+// checkHeadroom checks the free space kept for other writers and a possible merge-back.
 func (w *qemuOverlayWatch) checkHeadroom() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

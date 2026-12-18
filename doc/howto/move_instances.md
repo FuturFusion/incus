@@ -75,17 +75,24 @@ The length of that pause varies with the guest's activity during the migration.
 
 For disks copied using temporary migration snapshots, the guest's writes are redirected into snapshots on the source server.
 Those snapshots use local storage of the source server.
-For migrations that transfer the root disk, the effective `size.state` of the root {ref}`disk device <devices-disk>` also limits the aggregate snapshot budget.
-Available source storage can impose a lower budget.
-A move retaining a shared root disk uses the available-storage budget.
+The `size.state` of the root {ref}`disk device <devices-disk>` doesn't limit them: it only sets the size of the volume used for saving the virtual machine's runtime state.
+Their budget is based on the free space of that storage when the migration starts: the larger of 10% of it or 32 MiB is kept for other writers, and half of the rest is kept free so that the snapshots can always be merged back into source disks on the same storage.
+Free-space checks during the migration also keep room to merge the snapshots back at their current size.
+This space isn't reserved: other writers, including concurrent migrations, share it and can cause an earlier abort.
 
-When the snapshot budget is exhausted, source-local free space falls below the required headroom for other writers such as concurrent migrations, or a free-space check fails, the migration is aborted and the guest is paused while its writes are merged back.
+Without other writers, the migration aborts when the snapshots reach about 40% of the free space it started with.
+The snapshots grow with the new data the guest writes from their creation until the guest is paused for the switchover, through the storage and memory transfer; for a large disk that can take hours.
+If that growth averages `W` MB/s over `T` hours, allow about `9 * W * T` GB of free space on the source server, plus room for other activity.
+For example, copying 15 TB at 400 MB/s takes about 10.4 hours, so a sustained growth of 0.85 MB/s needs about 80 GB of free space.
+When the root disk is transferred, its snapshot is merged back into the source disk during the switchover pause, so more snapshot data lengthens that pause.
+
+When the snapshot budget is exhausted, source-local free space falls below what other writers such as concurrent migrations and merging the snapshots back need, or a free-space check fails, the migration is aborted and the guest is paused while its writes are merged back.
 A guest that was running resumes after successful recovery.
 If recovery fails, it remains paused with its writes retained, and the error identifies the affected snapshot.
 A failed guest disk request during the migration aborts it the same way, so a guest that saw a disk error isn't handed over.
 The source server logs a warning and records the first guest pause such an error causes in the metadata of the operation that sends the instance, as `live_migrate_instance_io_pause`, for as long as that operation exists.
 
-Increasing `size.state` can help when that cap is the limiting factor; when source-local free space is short, free space on the source server or retry with fewer concurrent migrations.
+When source-local free space is short, free space on the source server or retry with fewer concurrent migrations.
 This protection requires that the source server's local storage for these snapshots has no quota of its own, as on HypervisorOS.
 Disks on the `nvme` bus can't be paused when such a snapshot fills up, so live migrations that copy them are refused: migrate such an instance while it is stopped.
 

@@ -28,31 +28,26 @@ func TestQemuOverlayBudget(t *testing.T) {
 	cases := []struct {
 		name      string
 		available int64
-		limit     int64
+		mergeBack bool
 		budget    int64
 		margin    int64
 		refused   bool
 	}{
-		// Without a limit, a tenth of the free space stays free and the margin is half of that, at most an eighth of the budget.
-		{name: "no-limit", available: 100 * gib, budget: 90 * gib, margin: 5 * gib},
-		// The state size of the root disk caps the budget, the margin then follows the budget.
-		{name: "state-size-cap", available: 100 * gib, limit: 500 * mib, budget: 500 * mib, margin: 500 * mib / 8},
-		// A small file system keeps at least 32 MiB free.
-		{name: "small-file-system", available: 200 * mib, budget: 168 * mib, margin: 16 * mib},
-		// A zero limit means no cap.
-		{name: "zero-limit", available: 10 * gib, limit: 0, budget: 9 * gib, margin: 512 * mib},
-		// Budgets below 64 MiB are refused, and the boundary is admitted.
-		{name: "too-small", available: 95 * mib, refused: true},
-		{name: "tiny-limit", available: 100 * gib, limit: 63 * mib, refused: true},
-		{name: "minimum-limit", available: 100 * gib, limit: 64 * mib, budget: 64 * mib, margin: 8 * mib},
-		{name: "minimum-space", available: 96 * mib, budget: 64 * mib, margin: 8 * mib},
-		{name: "above-minimum", available: 100 * mib, budget: 68 * mib, margin: 68 * mib / 8},
-		{name: "nothing-free", available: 0, refused: true},
+		{name: "export", available: 100 * gib, budget: 90 * gib, margin: 5 * gib},
+		{name: "migration", available: 100 * gib, mergeBack: true, budget: 45 * gib, margin: 5 * gib},
+		{name: "small-export", available: 200 * mib, budget: 168 * mib, margin: 16 * mib},
+		{name: "small-migration", available: 200 * mib, mergeBack: true, budget: 84 * mib, margin: 21 * mib / 2},
+		{name: "export-refused", available: 95 * mib, refused: true},
+		{name: "minimum-export", available: 96 * mib, budget: 64 * mib, margin: 8 * mib},
+		{name: "migration-refused", available: 159 * mib, mergeBack: true, refused: true},
+		{name: "minimum-migration", available: 160 * mib, mergeBack: true, budget: 64 * mib, margin: 8 * mib},
+		{name: "empty-export", available: 0, refused: true},
+		{name: "empty-migration", available: 0, mergeBack: true, refused: true},
 	}
 
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			budget, margin, err := qemuOverlayBudget(test.available, test.limit)
+			budget, margin, err := qemuOverlayBudget(test.available, test.mergeBack)
 			if test.refused {
 				if err == nil {
 					t.Fatalf("Expected a refusal, got budget %d and margin %d", budget, margin)
