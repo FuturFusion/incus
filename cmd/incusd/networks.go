@@ -859,10 +859,13 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 
 	netConfig := n.Config()
 
-	// A re-run on a member that created the network earlier skips the driver create below.
-	reconcile := clientType == clusterRequest.ClientTypeNormal && n.LocalStatus() == api.NetworkStatusCreated
+	// A re-run may find what its earlier attempt created, shared by the members that completed it.
+	retry := clientType == clusterRequest.ClientTypeNormal && netInfo != nil && netInfo.Status == api.NetworkStatusErrored
 
-	err = doNetworksCreate(ctx, s, n, clientType)
+	// A re-run restores what other networks rebuilt without this one since its earlier attempt.
+	reconcile := retry || (clientType == clusterRequest.ClientTypeNormal && n.LocalStatus() == api.NetworkStatusCreated)
+
+	err = doNetworksCreateWithRecovery(ctx, s, n, clientType, retry)
 	if err != nil {
 		return err
 	}
@@ -933,6 +936,11 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 // Create the network on the system. The clusterNotification flag is used to indicate whether creation request
 // is coming from a cluster notification (and if so we should not delete the database record on error).
 func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, clientType clusterRequest.ClientType) error {
+	return doNetworksCreateWithRecovery(ctx, s, n, clientType, false)
+}
+
+// doNetworksCreateWithRecovery is doNetworksCreate for a re-run, which keeps the shared state of an earlier attempt.
+func doNetworksCreateWithRecovery(ctx context.Context, s *state.State, n network.Network, clientType clusterRequest.ClientType, retry bool) error {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -962,13 +970,25 @@ func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, cl
 		return nil
 	}
 
-	// Run initial creation setup for the network driver.
-	err = n.Create(clientType)
-	if err != nil {
-		return err
+	// Keep adopted shared state, but clean up a creation owned entirely by this attempt.
+	cleanup := true
+	recoverer, ok := n.(interface{ RecoverCreate() (bool, error) })
+	if retry && ok {
+		cleanup, err = recoverer.RecoverCreate()
+		if err != nil {
+			return err
+		}
+	} else {
+		// Run initial creation setup for the network driver.
+		err = n.Create(clientType)
+		if err != nil {
+			return err
+		}
 	}
 
-	reverter.Add(func() { _ = n.Delete(clientType) })
+	if cleanup {
+		reverter.Add(func() { _ = n.Delete(clientType) })
+	}
 
 	// Only start networks when not doing a cluster pre-join phase (this ensures that networks are only started
 	// once the node has fully joined the clustered database and has consistent config with rest of the nodes).
@@ -981,7 +1001,14 @@ func doNetworksCreate(ctx context.Context, s *state.State, n network.Network, cl
 
 	// Mark local as status as networkCreated.
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.NetworkNodeCreated(n.ID())
+		err := tx.NetworkNodeCreated(n.ID())
+
+		// A member that joined later has no entry for a network without member-specific config.
+		if clientType != clusterRequest.ClientTypeJoiner && api.StatusErrorCheck(err, http.StatusNotFound) && !n.Info().NodeSpecificConfig {
+			return tx.NetworkNodeJoin(n.ID(), tx.GetNodeID())
+		}
+
+		return err
 	})
 	if err != nil {
 		return err

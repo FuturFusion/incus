@@ -2933,6 +2933,17 @@ func (n *ovn) Create(clientType request.ClientType) error {
 	return nil
 }
 
+// RecoverCreate sets up a retried create and reports whether this attempt created all its shared objects.
+func (n *ovn) RecoverCreate() (bool, error) {
+	err := n.setup(false)
+	if errors.Is(err, networkOVN.ErrExists) {
+		// The earlier attempt created them, so bring them up to date instead.
+		return false, n.setup(true)
+	}
+
+	return err == nil, err
+}
+
 // ReconcileCreate re-applies what a child network shares with its parent's router and peers, which others rebuild without it until it is created.
 func (n *ovn) ReconcileCreate() error {
 	// Only a child network shares a logical router.
@@ -2948,6 +2959,12 @@ func (n *ovn) ReconcileCreate() error {
 
 	// Our subnets are routed by the peers of our parent.
 	err = n.peerRebuild()
+	if err != nil {
+		return err
+	}
+
+	// Our setup follows our parent, whose updates skip us until we are created.
+	err = n.setup(true)
 	if err != nil {
 		return err
 	}
