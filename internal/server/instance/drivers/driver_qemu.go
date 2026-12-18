@@ -1696,13 +1696,13 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 // saveStateHandle dumps the current VM state to a file handle.
 // Once started, the VM is in a paused state and it's up to the caller to wait for the transfer to complete and
 // resume or kill the VM guest.
-func (d *qemu) saveStateHandle(monitor *qmp.Monitor, f *os.File) error {
-	// Capabilities persist in QEMU, clear those left on by an incoming migration as they can't be used to write to a file.
+func (d *qemu) saveStateHandle(monitor *qmp.Monitor, f *os.File, dirtyBitmaps bool) error {
+	// Reset transport capabilities left by incoming migration, keeping the caller's dirty bitmap policy.
 	err := monitor.MigrateSetCapabilities(map[string]bool{
 		"multifd":        false,
 		"switchover-ack": false,
 		"return-path":    false,
-		"dirty-bitmaps":  false,
+		"dirty-bitmaps":  dirtyBitmaps,
 	})
 	if err != nil {
 		return fmt.Errorf("Failed setting migration capabilities: %w", err)
@@ -1892,7 +1892,7 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 		copyDone <- err
 	}()
 
-	err = d.saveStateHandle(monitor, pipeWrite)
+	err = d.saveStateHandle(monitor, pipeWrite, false)
 	if err != nil {
 		// A refused migration can retain QEMU's write end, so joining the copy here could block.
 		return fmt.Errorf("Failed initializing state save to %q: %w", stateFile.Name(), err)
@@ -11109,6 +11109,215 @@ func (d *qemu) repairPlannedBitmaps(monitor *qmp.Monitor, repairs map[string]map
 	return nil
 }
 
+// migrationTop is the top node of a disk and its dirty bitmaps, as sent in a live migration.
+type migrationTop struct {
+	disk    string
+	top     string
+	bitmaps []qmp.BlockDirtyInfo
+}
+
+// prepareMigrationBitmaps maps the dirty bitmaps of each disk's top to the disk's own node name, which the target gives that top, and returns them by top.
+func (d *qemu) prepareMigrationBitmaps(monitor *qmp.Monitor) (map[string][]qmp.BlockDirtyInfo, error) {
+	names, err := monitor.QueryNamedBlockNodes()
+	if err != nil {
+		return nil, fmt.Errorf("Failed fetching block nodes names: %w", err)
+	}
+
+	tops := []migrationTop{}
+	for _, diskNode := range d.diskBlockNodes() {
+		blockDevs := filterAndSortQcow2Blockdevs(names, diskNode)
+		if len(blockDevs) == 0 {
+			continue
+		}
+
+		top := blockDevs[len(blockDevs)-1]
+		info, err := monitor.GetBlockNodeInfo(top)
+		if err != nil {
+			return nil, fmt.Errorf("Failed fetching dirty bitmaps of %q: %w", top, err)
+		}
+
+		tops = append(tops, migrationTop{disk: diskNode, top: top, bitmaps: sortedBitmaps(info.DirtyBitmaps)})
+	}
+
+	// QEMU refuses to migrate a node holding a busy bitmap, so refuse before changing anything.
+	for _, entry := range tops {
+		for _, bitmap := range entry.bitmaps {
+			if bitmap.Busy {
+				return nil, fmt.Errorf("Dirty bitmap %q of %q is in use", bitmap.Name, entry.top)
+			}
+		}
+	}
+
+	// QEMU also refuses a node holding an inconsistent bitmap, whose content can't be used anyway.
+	removals := []qmp.TransactionAction{}
+	dropped := []logger.Ctx{}
+	for _, entry := range tops {
+		for _, bitmap := range entry.bitmaps {
+			if bitmap.Inconsistent {
+				removals = append(removals, bitmapAction("remove", entry.top, bitmap.Name))
+				dropped = append(dropped, logger.Ctx{"node": entry.top, "bitmap": bitmap.Name})
+			}
+		}
+	}
+
+	if len(removals) > 0 {
+		err = monitor.RunTransaction(removals)
+		if err != nil {
+			return nil, fmt.Errorf("Failed removing inconsistent dirty bitmaps: %w", err)
+		}
+
+		for _, ctx := range dropped {
+			d.logger.Warn("Dropped inconsistent dirty bitmap before migration; the next backup using this bitmap must be full", ctx)
+		}
+	}
+
+	// Only mapped nodes and their listed bitmaps get sent, so the bitmaps left below a top never land on the target's top.
+	mapping := []map[string]any{}
+	migrated := map[string][]qmp.BlockDirtyInfo{}
+	for _, entry := range tops {
+		aliases := []map[string]string{}
+		for _, bitmap := range entry.bitmaps {
+			if bitmap.Inconsistent {
+				continue
+			}
+
+			aliases = append(aliases, map[string]string{"name": bitmap.Name, "alias": bitmap.Name})
+			migrated[entry.top] = append(migrated[entry.top], bitmap)
+		}
+
+		mapping = append(mapping, map[string]any{"node-name": entry.top, "alias": entry.disk, "bitmaps": aliases})
+	}
+
+	err = monitor.MigrateSetParameters(map[string]any{"block-bitmap-mapping": mapping})
+	if err != nil {
+		return nil, fmt.Errorf("Failed setting dirty bitmap mapping: %w", err)
+	}
+
+	return migrated, nil
+}
+
+// restoreMigratedBitmaps re-creates the persistent dirty bitmaps a failed migration streamed, as QEMU no longer stores them in their images.
+func (d *qemu) restoreMigratedBitmaps(monitor *qmp.Monitor, migrated map[string][]qmp.BlockDirtyInfo) {
+	listed := map[string][]string{}
+	for top, bitmaps := range migrated {
+		for _, bitmap := range bitmaps {
+			if bitmap.Persistent {
+				listed[top] = append(listed[top], bitmap.Name)
+			}
+		}
+	}
+
+	if len(listed) == 0 {
+		return
+	}
+
+	warning := "Persistent dirty bitmaps may not be saved at the next stop after the failed migration; the next backup using them must be full"
+
+	// The streamed bitmaps stay in use until the cancelled transfer has ended.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		status, err := monitor.QueryMigrate()
+		if err == nil && status.Status == "completed" {
+			return
+		}
+
+		if err == nil && slices.Contains([]string{"cancelled", "failed"}, status.Status) {
+			break
+		}
+
+		if err != nil && !errors.Is(err, qmp.ErrMonitorTimeout) {
+			d.logger.Warn(warning, logger.Ctx{"bitmaps": fmt.Sprint(listed), "err": err})
+			return
+		}
+
+		if time.Now().After(deadline) {
+			d.logger.Warn(warning, logger.Ctx{"bitmaps": fmt.Sprint(listed), "err": "Timed out waiting for the migration to end"})
+			return
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	tops := slices.Sorted(maps.Keys(listed))
+	infos := map[string]*qmp.BlockNodeInfo{}
+	for _, top := range tops {
+		info, err := monitor.GetBlockNodeInfo(top)
+		if err != nil {
+			d.logger.Warn(warning, logger.Ctx{"node": top, "bitmaps": fmt.Sprint(listed), "err": err})
+			return
+		}
+
+		infos[top] = info
+	}
+
+	// A removed name is only free once its transaction completes, so park each bitmap in a scratch copy first.
+	park := []qmp.TransactionAction{}
+	restore := []qmp.TransactionAction{}
+	scratches := []string{}
+	for _, top := range tops {
+		info := infos[top]
+		current := map[string]qmp.BlockDirtyInfo{}
+		taken := map[string]bool{}
+		for _, bitmap := range info.DirtyBitmaps {
+			current[bitmap.Name] = bitmap
+			taken[bitmap.Name] = true
+		}
+
+		for _, name := range slices.Sorted(slices.Values(listed[top])) {
+			bitmap, exists := current[name]
+			reason := ""
+			switch {
+			case !exists:
+				reason = "Bitmap no longer exists"
+			case bitmap.Busy:
+				reason = "Bitmap is in use"
+			case bitmap.Inconsistent:
+				reason = "Bitmap is inconsistent"
+			}
+
+			if reason != "" {
+				d.logger.Warn(warning, logger.Ctx{"node": top, "bitmap": name, "err": reason})
+				continue
+			}
+
+			scratch := "migration-0"
+			for i := 1; taken[scratch]; i++ {
+				scratch = fmt.Sprintf("migration-%d", i)
+			}
+
+			taken[scratch] = true
+			scratches = append(scratches, scratch)
+
+			park = append(park,
+				qmp.TransactionAction{Type: "block-dirty-bitmap-add", Data: map[string]any{"node": top, "name": scratch, "granularity": bitmap.Granularity, "persistent": false, "disabled": !bitmap.Recording}},
+				qmp.TransactionAction{Type: "block-dirty-bitmap-merge", Data: map[string]any{"node": top, "target": scratch, "bitmaps": []map[string]string{{"node": top, "name": name}}}},
+				bitmapAction("remove", top, name),
+			)
+
+			restore = append(restore,
+				qmp.TransactionAction{Type: "block-dirty-bitmap-add", Data: map[string]any{"node": top, "name": name, "granularity": bitmap.Granularity, "persistent": true, "disabled": !bitmap.Recording}},
+				qmp.TransactionAction{Type: "block-dirty-bitmap-merge", Data: map[string]any{"node": top, "target": name, "bitmaps": []map[string]string{{"node": top, "name": scratch}}}},
+				bitmapAction("remove", top, scratch),
+			)
+		}
+	}
+
+	if len(park) == 0 {
+		return
+	}
+
+	err := monitor.RunTransaction(park)
+	if err != nil {
+		d.logger.Warn(warning, logger.Ctx{"bitmaps": fmt.Sprint(listed), "err": err})
+		return
+	}
+
+	err = monitor.RunTransaction(restore)
+	if err != nil {
+		d.logger.Warn(warning, logger.Ctx{"bitmaps": fmt.Sprint(listed), "scratch": fmt.Sprint(scratches), "err": err})
+	}
+}
+
 // migrateSendLive performs live migration send process.
 func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool) error {
 	monitor, err := d.qmpConnect()
@@ -11404,6 +11613,15 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		})
 	}
 
+	// Send each disk's dirty bitmaps to the node the target opens as that disk's top.
+	var migrated map[string][]qmp.BlockDirtyInfo
+	if dirtyBitmaps {
+		migrated, err = d.prepareMigrationBitmaps(monitor)
+		if err != nil {
+			return err
+		}
+	}
+
 	d.logger.Debug("Stateful migration checkpoint send starting")
 
 	var endStateStream func()
@@ -11434,10 +11652,15 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 		go func() { _, _ = util.SafeCopy(stateConn, pipeRead) }()
 
-		err = d.saveStateHandle(monitor, pipeWrite)
+		err = d.saveStateHandle(monitor, pipeWrite, dirtyBitmaps)
 		if err != nil {
 			return fmt.Errorf("Failed starting state transfer to target: %w", err)
 		}
+	}
+
+	// Once the failed transfer is cancelled and the guest resumed, QEMU must store the bitmaps it streamed again.
+	if dirtyBitmaps {
+		reverter.Add(func() { d.restoreMigratedBitmaps(monitor, migrated) })
 	}
 
 	// On failure, cancel the migration and resume the guest.

@@ -62,7 +62,27 @@ type bug107Bitmap struct {
 	busy         bool
 	inconsistent bool
 	removed      bool // Removed by the running transaction, its name stays taken until that completes.
+	notStored    bool // A cancelled migration streamed it, QEMU no longer stores it in its image.
 	blocks       map[int]bool
+}
+
+// issue159MappedBitmap is a bitmap entry of a block-bitmap-mapping node.
+type issue159MappedBitmap struct {
+	Name  string `json:"name"`
+	Alias string `json:"alias"`
+}
+
+// issue159MappedNode is a node entry of the block-bitmap-mapping migration parameter.
+type issue159MappedNode struct {
+	NodeName string                 `json:"node-name"`
+	Alias    string                 `json:"alias"`
+	Bitmaps  []issue159MappedBitmap `json:"bitmaps"`
+}
+
+// issue159Migration is the bitmap migration setup in force when a migration started.
+type issue159Migration struct {
+	capabilities map[string]bool
+	mapping      *[]issue159MappedNode
 }
 
 // bug107QMPError is an error reply of a given QMP error class.
@@ -109,6 +129,13 @@ type bug107Arguments struct {
 	Active   bool             `json:"active"`
 	Image    string           `json:"image-node-name"`
 	Backing  any              `json:"backing"`
+
+	// Migration setup, parsed for issue 159.
+	Capabilities []struct {
+		Capability string `json:"capability"`
+		State      bool   `json:"state"`
+	} `json:"capabilities"`
+	BitmapMapping *[]issue159MappedNode `json:"block-bitmap-mapping"`
 }
 
 type bug107Command struct {
@@ -148,6 +175,14 @@ type bug107Monitor struct {
 	migrationContinue string // Job status after migrate-continue, "completed" when empty.
 	migrationCancel   string // Job status after cancelling an unfinished job, "cancelled" when empty.
 	statusCancel      string // Run status after cancelling an unfinished job, "running" when empty.
+
+	// Dirty bitmap migration as QEMU 11.1.3 does it (issue 159).
+	capabilities  map[string]bool                    // Migration capabilities in force.
+	bitmapMapping *[]issue159MappedNode              // The block-bitmap-mapping in force, nil if never set.
+	migrations    []issue159Migration                // The setup in force at each migrate.
+	streamed      []*bug107Bitmap                    // Persistent bitmaps the running migration streams.
+	storeOnQuit   bool                               // Store the persistent bitmaps in stored at quit, as a clean stop does.
+	stored        map[string]map[string]bug107Bitmap // Bitmaps stored in each node's image at quit.
 }
 
 func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
@@ -616,6 +651,78 @@ func (m *bug107Monitor) finish(job *bug107Job) {
 	}
 }
 
+// streamBitmaps starts the dirty bitmap migration of the mapped nodes, every node without a mapping, and reports whether QEMU accepts it.
+func (m *bug107Monitor) streamBitmaps() bool {
+	selected := map[string][]string{}
+	if m.bitmapMapping != nil {
+		for _, entry := range *m.bitmapMapping {
+			names := []string{}
+			for _, bitmap := range entry.Bitmaps {
+				names = append(names, bitmap.Name)
+			}
+
+			selected[entry.NodeName] = names
+		}
+	} else {
+		for name, node := range m.nodes {
+			selected[name] = slices.Collect(maps.Keys(node.bitmaps))
+		}
+	}
+
+	// QEMU checks every bitmap of a selected node, listed or not.
+	for nodeName := range selected {
+		node, exists := m.nodes[nodeName]
+		if !exists {
+			continue
+		}
+
+		for _, bitmap := range node.bitmaps {
+			if bitmap.busy || bitmap.inconsistent {
+				return false
+			}
+		}
+	}
+
+	m.streamed = nil
+	for nodeName, names := range selected {
+		node, exists := m.nodes[nodeName]
+		if !exists {
+			continue
+		}
+
+		for _, name := range names {
+			bitmap, exists := node.bitmaps[name]
+			if exists && bitmap.persistent {
+				m.streamed = append(m.streamed, bitmap)
+			}
+		}
+	}
+
+	return true
+}
+
+// storeAtQuit keeps the persistent bitmaps QEMU stores in their images when it quits, then drops the running ones.
+func (m *bug107Monitor) storeAtQuit() {
+	m.stored = map[string]map[string]bug107Bitmap{}
+	for name, node := range m.nodes {
+		for bitmapName, bitmap := range node.bitmaps {
+			if !bitmap.persistent || bitmap.notStored || bitmap.inconsistent {
+				continue
+			}
+
+			if m.stored[name] == nil {
+				m.stored[name] = map[string]bug107Bitmap{}
+			}
+
+			stored := *bitmap
+			stored.blocks = maps.Clone(bitmap.blocks)
+			m.stored[name][bitmapName] = stored
+		}
+
+		clear(node.bitmaps)
+	}
+}
+
 func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 	m.normalize()
 	err := m.fail[command.Execute]
@@ -625,9 +732,25 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 	args := command.Arguments
 	switch command.Execute {
-	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "set-action":
+	case "qmp_capabilities", "query-version", "remove-fd", "set-action":
 		return map[string]any{}, nil
-	case "quit", "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
+	case "migrate-set-capabilities":
+		if m.capabilities == nil {
+			m.capabilities = map[string]bool{}
+		}
+
+		for _, capability := range args.Capabilities {
+			m.capabilities[capability.Capability] = capability.State
+		}
+
+		return map[string]any{}, nil
+	case "quit":
+		if m.storeOnQuit {
+			m.storeAtQuit()
+		}
+
+		return map[string]any{}, nil
+	case "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
 		return map[string]any{}, nil
 	case "cont":
 		for name := range m.nodes {
@@ -691,6 +814,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		return map[string]string{"status": "shutdown"}, nil
 	case "migrate":
+		m.migrations = append(m.migrations, issue159Migration{capabilities: maps.Clone(m.capabilities), mapping: m.bitmapMapping})
+		if m.capabilities["dirty-bitmaps"] && !m.streamBitmaps() {
+			// QEMU fails the migration right away and the guest keeps running.
+			m.migration = "failed"
+			return map[string]any{}, nil
+		}
+
 		m.migration = "pre-switchover"
 		m.status = "finish-migrate"
 		return map[string]any{}, nil
@@ -698,6 +828,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		m.migration = cmp.Or(m.migrationContinue, "completed")
 		if m.migration == "completed" {
 			m.status = "postmigrate"
+			m.streamed = nil
 		}
 
 		return map[string]any{}, nil
@@ -707,12 +838,25 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			m.status = cmp.Or(m.statusCancel, "running")
 		}
 
+		// A cancelled bitmap migration leaves the streamed bitmaps out of their images.
+		if m.migration == "cancelled" || m.migration == "failed" {
+			for _, bitmap := range m.streamed {
+				bitmap.notStored = true
+			}
+		}
+
+		m.streamed = nil
 		return map[string]any{}, nil
 	case "query-migrate":
 		return map[string]string{"status": cmp.Or(m.migration, "none")}, nil
 	case "migrate-set-parameters":
 		if m.readOnlyOnParameters != "" {
 			m.nodes[m.readOnlyOnParameters].readOnly = true
+		}
+
+		if args.BitmapMapping != nil {
+			mapping := slices.Clone(*args.BitmapMapping)
+			m.bitmapMapping = &mapping
 		}
 
 		return map[string]any{}, nil
