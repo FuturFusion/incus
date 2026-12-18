@@ -2918,6 +2918,12 @@ func (n *ovn) Create(clientType request.ClientType) error {
 			if err != nil {
 				return err
 			}
+
+			// The ACLs selecting the peers of our parent must match us too.
+			err = acl.OVNReapplyPeerACLs(n.state, n.logger, n.ovnnb, n.parentID, n.ID(), 0)
+			if err != nil {
+				n.logger.Warn("Failed re-applying ACLs selecting peers of the parent network", logger.Ctx{"parent": n.config["parent"], "err": err})
+			}
 		}
 	}
 
@@ -4606,6 +4612,14 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 			return err
 		}
 
+		// Remove the child from peer ACLs before deleting its route address sets.
+		if n.parentID != 0 {
+			err = acl.OVNReapplyPeerACLs(n.state, n.logger, n.ovnnb, n.parentID, 0, n.ID())
+			if err != nil {
+				n.logger.Warn("Failed re-applying ACLs selecting peers of the parent network", logger.Ctx{"parent": n.config["parent"], "err": err})
+			}
+		}
+
 		// Delete any related address sets.
 		err = n.ovnnb.DeleteAddressSet(context.TODO(), acl.OVNIntSwitchPortGroupAddressSetPrefix(n.ID()))
 		if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
@@ -5711,6 +5725,21 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 	}
 
 	reverter.Success()
+
+	// The ACLs selecting the peers of the parents we left and joined must follow our move.
+	if clientType == request.ClientTypeNormal && parentChanged && oldParent != newParent {
+		for _, owner := range []*ovn{parentOldNet, parentNewNet} {
+			if owner == nil {
+				continue
+			}
+
+			err = acl.OVNReapplyPeerACLs(n.state, n.logger, n.ovnnb, owner.ID(), 0, 0)
+			if err != nil {
+				n.logger.Warn("Failed re-applying ACLs selecting peers of a parent network", logger.Ctx{"parent": owner.Name(), "err": err})
+			}
+		}
+	}
+
 	return nil
 }
 

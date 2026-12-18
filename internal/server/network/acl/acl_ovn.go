@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -218,6 +219,18 @@ func PortGroupActionPriority(action string, reversed bool) int {
 // is checked for existence (it is created & applies network specific ACL rules if not).
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectName string, aclNameIDs map[string]int64, aclNets map[string]NetworkACLUsage, aclNames []string, reapplyRules bool) (revert.Hook, error) {
+	return ovnEnsureACLs(s, l, client, aclProjectName, aclNameIDs, aclNets, aclNames, reapplyRules, nil)
+}
+
+// ovnRouterMembers is a network joining or leaving a router owner's logical router before the database shows it.
+type ovnRouterMembers struct {
+	ownerID   int64 // Router owner network whose peer targets are adjusted.
+	includeID int64 // Network joining the owner's router (0 for none).
+	excludeID int64 // Network leaving the owner's router (0 for none).
+}
+
+// ovnEnsureACLs implements OVNEnsureACLs, optionally adjusting the networks behind peers targeting a router owner.
+func ovnEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectName string, aclNameIDs map[string]int64, aclNets map[string]NetworkACLUsage, aclNames []string, reapplyRules bool, members *ovnRouterMembers) (revert.Hook, error) {
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -292,6 +305,17 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 				for childNetID, childNetwork := range targetNetworks {
 					if childNetwork.Type == "ovn" && childNetwork.Config["parent"] == targetNetName {
 						peerTargetNetIDs[peerKey] = append(peerTargetNetIDs[peerKey], childNetID)
+					}
+				}
+
+				// Apply a router membership change that the database doesn't show yet.
+				if members != nil && targetNetID == members.ownerID {
+					if members.excludeID != 0 {
+						peerTargetNetIDs[peerKey] = slices.DeleteFunc(peerTargetNetIDs[peerKey], func(netID int64) bool { return netID == members.excludeID })
+					}
+
+					if members.includeID != 0 && !slices.Contains(peerTargetNetIDs[peerKey], members.includeID) {
+						peerTargetNetIDs[peerKey] = append(peerTargetNetIDs[peerKey], members.includeID)
 					}
 				}
 			}
@@ -481,6 +505,123 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 	reverter.Success()
 
 	return cleanup, nil
+}
+
+// OVNReapplyPeerACLs reapplies peer ACLs with membership overrides (0 for none), continuing and joining per-ACL errors.
+func OVNReapplyPeerACLs(s *state.State, l logger.Logger, client *ovn.NB, ownerID int64, includeID int64, excludeID int64) error {
+	// ACL names and the name to ID map of each project with ACLs selecting such a peer.
+	affectedACLs := map[string][]string{}
+	projectACLIDs := map[string]map[string]int64{}
+
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		affected := map[string][]string{}
+		aclIDs := map[string]map[string]int64{}
+
+		dbPeers, err := cluster.GetNetworkPeers(ctx, tx.Tx(), cluster.NetworkPeerFilter{TargetNetworkID: &ownerID})
+		if err != nil {
+			return fmt.Errorf("Failed loading network peers targeting network ID %d: %w", ownerID, err)
+		}
+
+		// Peer selectors by the project of the peer's own network, where the ACLs using them live.
+		selectors := map[string][]string{}
+		for _, dbPeer := range dbPeers {
+			if dbPeer.Type != cluster.NetworkPeerTypeLocal {
+				continue
+			}
+
+			netName, projectName, err := tx.GetNetworkNameAndProjectWithID(ctx, int(dbPeer.NetworkID))
+			if err != nil {
+				return fmt.Errorf("Failed getting network of peer %q: %w", dbPeer.Name, err)
+			}
+
+			selectors[projectName] = append(selectors[projectName], fmt.Sprintf("@%s/%s", netName, dbPeer.Name))
+		}
+
+		for projectName, projectSelectors := range selectors {
+			acls, err := cluster.GetNetworkACLs(ctx, tx.Tx(), cluster.NetworkACLFilter{Project: &projectName})
+			if err != nil {
+				return fmt.Errorf("Failed loading network ACLs of project %q: %w", projectName, err)
+			}
+
+			nameIDs := make(map[string]int64, len(acls))
+			for _, dbACL := range acls {
+				nameIDs[dbACL.Name] = int64(dbACL.ID)
+
+				if ovnRulesSelectSubject(dbACL.Ingress, "ingress", projectSelectors) || ovnRulesSelectSubject(dbACL.Egress, "egress", projectSelectors) {
+					affected[projectName] = append(affected[projectName], dbACL.Name)
+				}
+			}
+
+			aclIDs[projectName] = nameIDs
+		}
+
+		affectedACLs = affected
+		projectACLIDs = aclIDs
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	members := &ovnRouterMembers{ownerID: ownerID, includeID: includeID, excludeID: excludeID}
+
+	var errs []error
+	for _, projectName := range slices.Sorted(maps.Keys(affectedACLs)) {
+		aclNames := affectedACLs[projectName]
+		slices.Sort(aclNames)
+
+		for _, aclName := range aclNames {
+			// Each ACL is applied with only its own usage, as all its usage networks must own its peers.
+			aclNets := map[string]NetworkACLUsage{}
+			err := NetworkUsage(s, projectName, []string{aclName}, aclNets)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("Failed getting usage of network ACL %q in project %q: %w", aclName, projectName, err))
+				continue
+			}
+
+			aclOVNNets := map[string]NetworkACLUsage{}
+			for k, v := range aclNets {
+				if v.Type == "ovn" {
+					aclOVNNets[k] = v
+				}
+			}
+
+			// An ACL not used by any OVN network has no rules to refresh.
+			if len(aclOVNNets) == 0 {
+				continue
+			}
+
+			_, err = ovnEnsureACLs(s, l, client, projectName, projectACLIDs[projectName], aclOVNNets, []string{aclName}, true, members)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("Failed re-applying network ACL %q in project %q: %w", aclName, projectName, err))
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// ovnRulesSelectSubject returns whether a non-disabled rule names one of the subjects (Source for ingress, Destination for egress).
+func ovnRulesSelectSubject(rules []api.NetworkACLRule, direction string, subjects []string) bool {
+	for _, rule := range rules {
+		if rule.State == "disabled" {
+			continue
+		}
+
+		ruleSubjects := rule.Destination
+		if direction == "ingress" {
+			ruleSubjects = rule.Source
+		}
+
+		for _, subject := range util.SplitNTrimSpace(ruleSubjects, ",", -1, true) {
+			if slices.Contains(subjects, subject) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // ovnAddReferencedACLs adds to the referencedACLNames any ACLs referenced by the rules in the supplied ACL.
