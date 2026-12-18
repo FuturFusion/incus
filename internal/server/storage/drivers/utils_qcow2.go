@@ -187,7 +187,7 @@ func Qcow2Commit(path string) error {
 		return err
 	}
 
-	bitmaps := slices.SortedFunc(slices.Values(imgInfo.FormatSpecific.Data.Bitmaps), func(a Bitmap, b Bitmap) int { return strings.Compare(a.Name, b.Name) })
+	bitmaps := sortedQcow2Bitmaps(imgInfo.FormatSpecific.Data.Bitmaps)
 	if len(bitmaps) > 0 {
 		backingInfo, err := Qcow2Info(backingPath)
 		if err != nil {
@@ -208,19 +208,8 @@ func Qcow2Commit(path string) error {
 				continue
 			}
 
-			args := []string{"bitmap", "--add"}
-			if bitmap.Granularity > 0 {
-				args = append(args, "-g", strconv.Itoa(bitmap.Granularity))
-			}
-
-			if !slices.Contains(bitmap.Flags, "auto") {
-				args = append(args, "--disable")
-			}
-
-			args = append(args, "--merge", bitmap.Name, "-b", path, "-F", "qcow2", "-f", "qcow2", backingPath, bitmap.Name)
-
 			attempted = append(attempted, bitmap.Name)
-			_, err = subprocess.RunCommand("qemu-img", args...)
+			_, err = subprocess.RunCommand("qemu-img", qcow2BitmapCopyArgs(bitmap, path, backingPath)...)
 			if err != nil {
 				return cleanup(fmt.Errorf("Failed copying dirty bitmap %q to %q: %w", bitmap.Name, backingPath, err))
 			}
@@ -233,6 +222,92 @@ func Qcow2Commit(path string) error {
 	}
 
 	return nil
+}
+
+// Qcow2MoveSnapshotBitmaps copies usable bitmaps to a new head and attempts to remove all source bitmaps.
+func Qcow2MoveSnapshotBitmaps(snapshotPath string, headPath string) error {
+	imgInfo, err := Qcow2Info(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("Failed inspecting dirty bitmaps of %q: %w", snapshotPath, err)
+	}
+
+	bitmaps := sortedQcow2Bitmaps(imgInfo.FormatSpecific.Data.Bitmaps)
+	if len(bitmaps) == 0 {
+		return nil
+	}
+
+	// Copy everything first, so that a failure leaves the snapshot with all of its bitmaps.
+	for _, bitmap := range bitmaps {
+		// An inconsistent bitmap can't be copied.
+		if slices.Contains(bitmap.Flags, "in-use") {
+			continue
+		}
+
+		_, err = subprocess.RunCommand("qemu-img", qcow2BitmapCopyArgs(bitmap, snapshotPath, headPath)...)
+		if err != nil {
+			return fmt.Errorf("Failed copying dirty bitmap %q from %q to %q: %w", bitmap.Name, snapshotPath, headPath, err)
+		}
+	}
+
+	// The head holds complete copies now, so a bitmap left behind is only a stale hidden copy.
+	for _, bitmap := range bitmaps {
+		_, err = subprocess.RunCommand("qemu-img", "bitmap", "--remove", "-f", "qcow2", snapshotPath, bitmap.Name)
+		if err != nil {
+			logger.Warn("Failed removing dirty bitmap from snapshot image", logger.Ctx{"path": snapshotPath, "bitmap": bitmap.Name, "err": err})
+			continue
+		}
+
+		if slices.Contains(bitmap.Flags, "in-use") {
+			logger.Warn("Dropped inconsistent dirty bitmap", logger.Ctx{"path": snapshotPath, "bitmap": bitmap.Name})
+		}
+	}
+
+	return nil
+}
+
+// Qcow2RemoveBaseOnlyBitmaps removes backing-image bitmaps whose names are absent from the head.
+func Qcow2RemoveBaseOnlyBitmaps(headPath string, backingPath string) error {
+	headInfo, err := Qcow2Info(headPath)
+	if err != nil {
+		return fmt.Errorf("Failed inspecting dirty bitmaps of %q: %w", headPath, err)
+	}
+
+	backingInfo, err := Qcow2Info(backingPath)
+	if err != nil {
+		return fmt.Errorf("Failed inspecting dirty bitmaps of %q: %w", backingPath, err)
+	}
+
+	for _, bitmap := range sortedQcow2Bitmaps(backingInfo.FormatSpecific.Data.Bitmaps) {
+		if slices.ContainsFunc(headInfo.FormatSpecific.Data.Bitmaps, func(b Bitmap) bool { return b.Name == bitmap.Name }) {
+			continue
+		}
+
+		_, err = subprocess.RunCommand("qemu-img", "bitmap", "--remove", "-f", "qcow2", backingPath, bitmap.Name)
+		if err != nil {
+			return fmt.Errorf("Failed removing base-only dirty bitmap %q from %q: %w", bitmap.Name, backingPath, err)
+		}
+	}
+
+	return nil
+}
+
+// qcow2BitmapCopyArgs returns arguments to add a bitmap and merge its same-named source.
+func qcow2BitmapCopyArgs(bitmap Bitmap, srcPath string, dstPath string) []string {
+	args := []string{"bitmap", "--add"}
+	if bitmap.Granularity > 0 {
+		args = append(args, "-g", strconv.Itoa(bitmap.Granularity))
+	}
+
+	if !slices.Contains(bitmap.Flags, "auto") {
+		args = append(args, "--disable")
+	}
+
+	return append(args, "--merge", bitmap.Name, "-b", srcPath, "-F", "qcow2", "-f", "qcow2", dstPath, bitmap.Name)
+}
+
+// sortedQcow2Bitmaps returns a copy of the bitmaps sorted by name.
+func sortedQcow2Bitmaps(bitmaps []Bitmap) []Bitmap {
+	return slices.SortedFunc(slices.Values(bitmaps), func(a Bitmap, b Bitmap) int { return strings.Compare(a.Name, b.Name) })
 }
 
 // Qcow2Info returns information about a qcow2 image.

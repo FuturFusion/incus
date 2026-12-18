@@ -9390,7 +9390,13 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			return drivers.Qcow2Create(parentDiskPath, "", int64(imgInfo.VirtualSize))
 		}
 
-		return drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
+		err := drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
+		if err != nil {
+			return err
+		}
+
+		// The new head takes over the disk's dirty bitmaps, as it does for a running instance.
+		return drivers.Qcow2MoveSnapshotBitmaps(snapVolDevPath, parentDiskPath)
 	}, op)
 	if err != nil {
 		return nil, err
@@ -9829,6 +9835,14 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			}
 
 			defer releaseChild()
+
+			// The snapshot takes the head's place, so it must not bring back bitmaps the head no longer has.
+			if childVol.Name() == vol.Name() {
+				err = drivers.Qcow2RemoveBaseOnlyBitmaps(destinationVol, snapVolDiskPath)
+				if err != nil {
+					return err
+				}
+			}
 
 			// Commit the child into the snapshot before cleanup.
 			err = drivers.Qcow2Commit(destinationVol)
