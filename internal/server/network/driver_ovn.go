@@ -3754,20 +3754,7 @@ func (n *ovn) setup(update bool) error {
 			}
 
 			lspName := networkOVN.OVNSwitchPort(fmt.Sprintf("%s-external-n%d-%s", n.getNetworkPrefix(), n.state.DB.Cluster.GetNodeID(), entry))
-			err = n.ovnnb.CreateLogicalSwitchPort(context.TODO(), n.getIntSwitchName(), lspName, &networkOVN.OVNSwitchPortOpts{
-				IPV4:        "none",
-				IPV6:        "none",
-				Promiscuous: true,
-			}, false)
-			if err != nil {
-				return fmt.Errorf("Failed to create logical switch port for %s: %w", entry, err)
-			}
 
-			reverter.Add(func() {
-				_ = n.ovnnb.DeleteLogicalSwitchPort(context.TODO(), n.getIntSwitchName(), lspName)
-			})
-
-			// Attach host side veth interface to bridge.
 			integrationBridge := n.state.GlobalConfig.NetworkOVNIntegrationBridge()
 
 			vswitch, err := n.state.OVS()
@@ -3775,17 +3762,43 @@ func (n *ovn) setup(update bool) error {
 				return fmt.Errorf("Failed to connect to OVS: %w", err)
 			}
 
+			// An earlier setup may already have attached the interface to our port.
+			associatedPort, err := vswitch.GetInterfaceAssociatedOVNSwitchPort(context.TODO(), entry)
+			if err != nil && !errors.Is(err, ovs.ErrNotFound) {
+				return err
+			}
+
+			attached := associatedPort == string(lspName)
+
+			err = n.ovnnb.CreateLogicalSwitchPort(context.TODO(), n.getIntSwitchName(), lspName, &networkOVN.OVNSwitchPortOpts{
+				IPV4:        "none",
+				IPV6:        "none",
+				Promiscuous: true,
+			}, update)
+			if err != nil {
+				return fmt.Errorf("Failed to create logical switch port for %s: %w", entry, err)
+			}
+
+			if !attached {
+				reverter.Add(func() {
+					_ = n.ovnnb.DeleteLogicalSwitchPort(context.TODO(), n.getIntSwitchName(), lspName)
+				})
+			}
+
+			// Attach host side veth interface to bridge.
 			err = vswitch.CreateBridgePort(context.TODO(), integrationBridge, entry, true)
 			if err != nil {
 				return err
 			}
 
-			reverter.Add(func() { _ = vswitch.DeleteBridgePort(context.TODO(), integrationBridge, entry) })
+			// Link OVS port to OVN logical port, unless attached already as associating removes the interfaces linked to it.
+			if !attached {
+				reverter.Add(func() { _ = vswitch.DeleteBridgePort(context.TODO(), integrationBridge, entry) })
 
-			// Link OVS port to OVN logical port.
-			err = vswitch.AssociateInterfaceOVNSwitchPort(context.TODO(), entry, string(lspName))
-			if err != nil {
-				return err
+				err = vswitch.AssociateInterfaceOVNSwitchPort(context.TODO(), entry, string(lspName))
+				if err != nil {
+					return err
+				}
 			}
 
 			// Make sure the port is up.
@@ -4745,6 +4758,38 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 		})
 		if err != nil {
 			return err
+		}
+
+		// A child's listeners also have default target NAT rules and routes on the logical router it shares with its parent.
+		if n.parentID != 0 {
+			forwardIPs := make([]net.IP, 0, len(forwardListenAddresses))
+			listenPrefixes := make([]net.IPNet, 0, len(forwardListenAddresses)+len(loadBalancerListenAddresses))
+			for _, listenAddress := range forwardListenAddresses {
+				forwardIPs = append(forwardIPs, net.ParseIP(listenAddress))
+			}
+
+			for _, listenAddress := range slices.Concat(slices.Collect(maps.Values(forwardListenAddresses)), slices.Collect(maps.Values(loadBalancerListenAddresses))) {
+				listenAddressNet, err := ParseIPToNet(listenAddress)
+				if err != nil {
+					return err
+				}
+
+				listenPrefixes = append(listenPrefixes, *listenAddressNet)
+			}
+
+			if len(forwardIPs) > 0 {
+				err = n.ovnnb.DeleteLogicalRouterNAT(context.TODO(), n.getRouterName(), "dnat", false, forwardIPs...)
+				if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
+					return fmt.Errorf("Failed deleting default target NAT rules: %w", err)
+				}
+			}
+
+			if len(listenPrefixes) > 0 {
+				err = n.ovnnb.DeleteLogicalRouterRoute(context.TODO(), n.getRouterName(), listenPrefixes...)
+				if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
+					return fmt.Errorf("Failed deleting listen address routes: %w", err)
+				}
+			}
 		}
 
 		loadBalancers := make([]networkOVN.OVNLoadBalancer, 0, len(forwardListenAddresses)+len(loadBalancerListenAddresses))
@@ -9438,6 +9483,7 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 
 	var peerID int64
 	var mutualExists bool
+	var mutualPeer dbCluster.NetworkPeer
 
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error { // Create peer DB record.
 		record := dbCluster.NetworkPeer{
@@ -9484,6 +9530,9 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 			}
 
 			if len(peers) == 1 {
+				// Keep the target peer as it was, so a failed setup can unlink it again.
+				mutualPeer = peers[0]
+
 				// Update the target peer.
 				peer := peers[0]
 
@@ -9547,6 +9596,14 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 
 	reverter.Add(func() {
 		_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			// Unlink the target peer again, leaving it pending as before.
+			if mutualExists {
+				err := dbCluster.UpdateNetworkPeer(ctx, tx.Tx(), mutualPeer.NetworkID, mutualPeer.Name, mutualPeer)
+				if err != nil && !errors.Is(err, dbCluster.ErrNotFound) {
+					return err
+				}
+			}
+
 			err := dbCluster.DeleteNetworkPeer(ctx, tx.Tx(), n.ID(), peerID)
 			if errors.Is(err, dbCluster.ErrNotFound) {
 				return nil
@@ -9554,6 +9611,14 @@ func (n *ovn) PeerCreate(peer api.NetworkPeersPost) error {
 
 			return err
 		})
+
+		// Remove what the failed setup applied to both routers.
+		if mutualExists {
+			err := n.localPeerDelete(&api.NetworkPeer{TargetProject: peer.TargetProject, TargetNetwork: peer.TargetNetwork})
+			if err != nil {
+				n.logger.Warn("Failed removing network peering after failed create", logger.Ctx{"peer": peer.Name, "err": err})
+			}
+		}
 	})
 
 	// Apply the OVN configuration.
@@ -9852,13 +9917,14 @@ func (n *ovn) localPeerDelete(peer *api.NetworkPeer) error {
 		return fmt.Errorf("Failed deleting OVN network peering: %w", err)
 	}
 
+	// A network without a logical router holds no policies to refresh.
 	err = n.logicalRouterPolicySetup(n.ovnnb, targetOVNNet.ID())
-	if err != nil {
+	if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 		return fmt.Errorf("Failed applying local router security policy: %w", err)
 	}
 
 	err = targetOVNNet.logicalRouterPolicySetup(n.ovnnb, n.ID())
-	if err != nil {
+	if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
 		return fmt.Errorf("Failed applying target router security policy: %w", err)
 	}
 
