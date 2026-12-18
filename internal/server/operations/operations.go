@@ -320,6 +320,7 @@ func (op *Operation) Start() error {
 	}
 
 	op.status = api.Running
+	op.updatedAt = time.Now()
 
 	if op.onRun != nil {
 		op.running = true
@@ -332,8 +333,10 @@ func (op *Operation) Start() error {
 				op.running = false
 				if op.status == api.Cancelling || op.status == api.Cancelled {
 					op.status = api.Cancelled
+					op.updatedAt = time.Now()
 				} else {
 					op.status = api.Failure
+					op.updatedAt = time.Now()
 				}
 
 				op.err = err
@@ -353,6 +356,7 @@ func (op *Operation) Start() error {
 			op.lock.Lock()
 			op.running = false
 			op.status = api.Success
+			op.updatedAt = time.Now()
 			op.lock.Unlock()
 			op.done()
 
@@ -395,6 +399,7 @@ func (op *Operation) Cancel() (chan error, error) {
 
 	oldStatus := op.status
 	op.status = api.Cancelling
+	op.updatedAt = time.Now()
 	hasOnCancel := op.onCancel != nil
 	op.lock.Unlock()
 
@@ -415,6 +420,7 @@ func (op *Operation) Cancel() (chan error, error) {
 				op.lock.Lock()
 				if op.status == api.Cancelling {
 					op.status = oldStatus
+					op.updatedAt = time.Now()
 				}
 
 				op.lock.Unlock()
@@ -435,6 +441,7 @@ func (op *Operation) Cancel() (chan error, error) {
 			running := op.running
 			if op.status == api.Cancelling {
 				op.status = api.Cancelled
+				op.updatedAt = time.Now()
 			}
 
 			op.lock.Unlock()
@@ -470,6 +477,7 @@ func (op *Operation) Cancel() (chan error, error) {
 		running := op.running
 		if op.status == api.Cancelling {
 			op.status = api.Cancelled
+			op.updatedAt = time.Now()
 		}
 
 		op.lock.Unlock()
