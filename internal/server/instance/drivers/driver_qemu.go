@@ -1759,6 +1759,66 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 	return nil
 }
 
+// qemuAgentShareWait bounds the wait for the guest to unmount an agent share, tried again every qemuAgentShareRetry.
+const (
+	qemuAgentShareWait  = 30 * time.Second
+	qemuAgentShareRetry = time.Second
+)
+
+// startStateTransfer runs start, retrying while QEMU refuses it because the running guest has an agent 9p share mounted.
+func (d *qemu) startStateTransfer(monitor *qmp.Monitor, wait time.Duration, spacing time.Duration, start func() error) error {
+	var firstRefusal, deadline time.Time
+
+	// A guest that doesn't run can't unmount the share.
+	running := func() bool {
+		status, err := monitor.Status()
+		return err == nil && status == "running"
+	}
+
+	for attempts := 1; ; attempts++ {
+		err := start()
+		if err == nil {
+			if attempts > 1 {
+				d.logger.Info("Started the state transfer once the guest released the agent share", logger.Ctx{"attempts": attempts, "waited": time.Since(firstRefusal)})
+			}
+
+			return nil
+		}
+
+		var tag string
+		switch {
+		case qmp.IsShareMountedBlocker(err, "agent"):
+			tag = "agent"
+		case qmp.IsShareMountedBlocker(err, "config"):
+			tag = "config"
+		default:
+			return err
+		}
+
+		if firstRefusal.IsZero() {
+			firstRefusal = time.Now()
+			deadline = firstRefusal.Add(wait)
+			if !running() {
+				return err
+			}
+
+			d.logger.Info("Waiting for the guest to unmount the agent share before the state transfer", logger.Ctx{"share": tag, "timeout": wait})
+		}
+
+		time.Sleep(min(spacing, time.Until(deadline)))
+
+		// An aborted live migration pauses the guest.
+		if time.Now().Before(deadline) && !running() {
+			return err
+		}
+
+		if !time.Now().Before(deadline) {
+			d.logger.Warn("Guest kept the agent share mounted, giving up on the state transfer", logger.Ctx{"share": tag, "attempts": attempts})
+			return fmt.Errorf("Guest still has the %q share mounted after %s, check its mounts before retrying: %w", tag, wait, err)
+		}
+	}
+}
+
 // saveStateHandle dumps the current VM state to a file handle.
 // Once started, the VM is in a paused state and it's up to the caller to wait for the transfer to complete and
 // resume or kill the VM guest.
@@ -1781,7 +1841,7 @@ func (d *qemu) saveStateHandle(monitor *qmp.Monitor, f *os.File, dirtyBitmaps bo
 	}
 
 	// Issue the migration command.
-	err = monitor.Migrate("migration")
+	err = d.startStateTransfer(monitor, qemuAgentShareWait, qemuAgentShareRetry, func() error { return monitor.Migrate("migration") })
 	if err != nil {
 		return err
 	}
@@ -1872,7 +1932,9 @@ func (d *qemu) saveStateMultifd(monitor *qmp.Monitor, conns []io.ReadWriteCloser
 		}
 	}()
 
-	err = monitor.MigrateUnix(filepath.Join(qemuDir, "migration.sock"))
+	err = d.startStateTransfer(monitor, qemuAgentShareWait, qemuAgentShareRetry, func() error {
+		return monitor.MigrateUnix(filepath.Join(qemuDir, "migration.sock"))
+	})
 	if err != nil {
 		cleanup()
 		return nil, err

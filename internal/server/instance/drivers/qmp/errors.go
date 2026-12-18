@@ -3,6 +3,7 @@ package qmp
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrMonitorDisconnect is returned when interacting with a disconnected Monitor.
@@ -22,3 +23,14 @@ var ErrMonitorBadConsole = errors.New("Requested console couldn't be found")
 
 // ErrNotARingbuf is returned when the requested device isn't a ring buffer.
 var ErrNotARingbuf = errors.New("Requested device isn't a ring buffer")
+
+// IsShareMountedBlocker reports whether QEMU refused a migration because the guest has the 9p share with the given mount tag mounted.
+func IsShareMountedBlocker(err error, tag string) bool {
+	var qmpErr *qmpError
+	if !errors.As(err, &qmpErr) || qmpErr.Class != "GenericError" {
+		return false
+	}
+
+	return strings.HasPrefix(qmpErr.Desc, "Migration is disabled when VirtFS export path '") &&
+		strings.HasSuffix(qmpErr.Desc, "' is mounted in the guest using mount_tag '"+tag+"'")
+}
