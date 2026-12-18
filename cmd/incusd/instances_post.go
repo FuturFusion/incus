@@ -1245,7 +1245,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 				Type:        inst.Type().ToAPI(),
 			}
 
-			return project.AllowInstanceCreation(tx, projectName, req)
+			return project.CheckInstanceAfterBackupImport(tx, projectName, req)
 		})
 		if err != nil {
 			return err
@@ -1297,7 +1297,7 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 					Type:   inst.Type().ToAPI(),
 				}
 
-				return project.AllowInstanceCreation(tx, projectName, req)
+				return project.CheckInstanceAfterBackupImport(tx, projectName, req)
 			})
 			if err != nil {
 				return err

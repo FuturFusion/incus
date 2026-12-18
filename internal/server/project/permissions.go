@@ -75,6 +75,15 @@ func AllowImageDownload(tx *db.ClusterTx, projectName string, uri string) error 
 // AllowInstanceCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new instance.
 func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.InstancesPost) error {
+	return allowInstanceCreation(tx, projectName, req, false)
+}
+
+// CheckInstanceAfterBackupImport checks limits and restrictions after a backup import, counting the recorded instance once.
+func CheckInstanceAfterBackupImport(tx *db.ClusterTx, projectName string, req api.InstancesPost) error {
+	return allowInstanceCreation(tx, projectName, req, true)
+}
+
+func allowInstanceCreation(tx *db.ClusterTx, projectName string, req api.InstancesPost, imported bool) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -118,12 +127,15 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 		}
 	}
 
-	// A refresh of an existing instance creates none, so it isn't counted against the instance-count limits.
-	existingRefresh := req.Source.Refresh && (req.Source.Type == "copy" || req.Source.Type == "migration") && slices.ContainsFunc(info.Instances, func(inst api.Instance) bool {
-		return inst.Name == req.Name
-	})
+	// Count a recorded target once while retaining its current restriction coverage.
+	replaced := -1
+	if imported || (req.Source.Refresh && (req.Source.Type == "copy" || req.Source.Type == "migration")) {
+		replaced = slices.IndexFunc(info.Instances, func(inst api.Instance) bool {
+			return inst.Name == req.Name
+		})
+	}
 
-	if !existingRefresh {
+	if replaced < 0 {
 		err = checkInstanceCountLimit(info, instanceType)
 		if err != nil {
 			return err
@@ -162,7 +174,7 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 		return err
 	}
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, replaced)
 	if err != nil {
 		return fmt.Errorf("Failed checking if instance creation allowed: %w", err)
 	}
@@ -479,7 +491,7 @@ func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, 
 		PoolName: poolName,
 	})
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if volume creation allowed: %w", err)
 	}
@@ -531,7 +543,7 @@ func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, srcPoolName string
 		PoolName: poolName,
 	})
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if volume move allowed: %w", err)
 	}
@@ -610,7 +622,7 @@ func getSpaceBudget(info *projectInfo) (int64, error) {
 
 // Check that we would not violate the project limits or restrictions if we
 // were to commit the given instances and profiles.
-func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo) error {
+func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, replaced int) error {
 	// List of config keys for which we need to check aggregate values
 	// across all project instances.
 	aggregateKeys := []string{}
@@ -672,7 +684,18 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo) er
 
 	info.Instances = instances
 
-	err = checkAggregateLimits(info, aggregateKeys)
+	// Keep current instances for restrictions and replace them only in aggregate accounting.
+	aggregateInfo := info
+	if replaced >= 0 {
+		aggregateInfo = &projectInfo{
+			Project:   info.Project,
+			Profiles:  info.Profiles,
+			Instances: slices.Delete(slices.Clone(info.Instances), replaced, replaced+1),
+			Volumes:   info.Volumes,
+		}
+	}
+
+	err = checkAggregateLimits(aggregateInfo, aggregateKeys)
 	if err != nil {
 		return err
 	}
@@ -1327,7 +1350,7 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 		return err
 	}
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if instance update allowed: %w", err)
 	}
@@ -1406,7 +1429,7 @@ func AllowVolumeUpdate(tx *db.ClusterTx, projectName string, poolName string, vo
 		info.Volumes[i].Config = req.Config
 	}
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if volume update allowed: %w", err)
 	}
@@ -1432,7 +1455,7 @@ func AllowProfileCreation(tx *db.ClusterTx, projectName string, req api.Profiles
 		ProfilePut: req.ProfilePut,
 	})
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if profile creation allowed: %w", err)
 	}
@@ -1462,7 +1485,7 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 		info.Profiles[i].Devices = req.Devices
 	}
 
-	err = checkRestrictionsAndAggregateLimits(tx, info)
+	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if profile update allowed: %w", err)
 	}
