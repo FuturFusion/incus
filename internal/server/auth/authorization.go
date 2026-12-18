@@ -138,12 +138,16 @@ type Authorizer interface {
 	GetProjectAccess(ctx context.Context, projectName string) (*api.Access, error)
 }
 
+// InheritanceFunc returns whether any of the given projects reads a default project object through its inheritance.
+type InheritanceFunc func(ctx context.Context, projectNames []string) (func(object Object) bool, error)
+
 // Opts is used as part of the LoadAuthorizer function so that only the relevant configuration fields are passed into a
 // particular driver.
 type Opts struct {
 	config          map[string]any
 	projectsGetFunc func(ctx context.Context) (map[int64]string, error)
 	resourcesFunc   func() (*Resources, error)
+	inheritanceFunc InheritanceFunc
 }
 
 // Resources represents a set of current API resources as Object slices for use when loading an Authorizer.
@@ -184,6 +188,13 @@ func WithProjectsGetFunc(f func(ctx context.Context) (map[int64]string, error)) 
 func WithResourcesFunc(f func() (*Resources, error)) func(*Opts) {
 	return func(o *Opts) {
 		o.resourcesFunc = f
+	}
+}
+
+// WithInheritanceFunc should be passed into LoadAuthorizer when DriverTLS is used, to grant inherited resources.
+func WithInheritanceFunc(f InheritanceFunc) func(*Opts) {
+	return func(o *Opts) {
+		o.inheritanceFunc = f
 	}
 }
 

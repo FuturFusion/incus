@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync"
 
 	"github.com/lxc/incus/v7/internal/server/certificate"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
@@ -16,6 +17,27 @@ import (
 type TLS struct {
 	commonAuthorizer
 	certificates *certificate.Cache
+	inheritance  InheritanceFunc
+}
+
+// inheritedObjectTypes are the object types that projects can inherit from the default project.
+var inheritedObjectTypes = []ObjectType{ObjectTypeImage, ObjectTypeProfile, ObjectTypeStorageVolume, ObjectTypeStorageBucket, ObjectTypeNetwork, ObjectTypeNetworkZone}
+
+// inheritanceMemoKey is the context key of a request's inheritance memo.
+type inheritanceMemoKey struct{}
+
+// inheritanceMemo holds the inherited access of a request's certificate, so that a request loads it once.
+type inheritanceMemo struct {
+	mu           sync.Mutex
+	loaded       bool
+	projectNames []string
+	inherited    func(Object) bool
+	err          error
+}
+
+// WithInheritanceMemo returns a copy of the context in which the TLS driver loads a certificate's inherited access once.
+func WithInheritanceMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inheritanceMemoKey{}, &inheritanceMemo{})
 }
 
 func (t *TLS) load(ctx context.Context, certificateCache *certificate.Cache, opts Opts) error {
@@ -24,7 +46,45 @@ func (t *TLS) load(ctx context.Context, certificateCache *certificate.Cache, opt
 	}
 
 	t.certificates = certificateCache
+	t.inheritance = opts.inheritanceFunc
 	return nil
+}
+
+// inheritedAccess returns whether one of the certificate's projects reads a default project object through its inheritance.
+func (t *TLS) inheritedAccess(ctx context.Context, r *http.Request, projectNames []string) (func(Object) bool, error) {
+	if t.inheritance == nil || len(projectNames) == 0 {
+		return func(Object) bool { return false }, nil
+	}
+
+	memo, ok := r.Context().Value(inheritanceMemoKey{}).(*inheritanceMemo)
+	if !ok {
+		return t.loadInheritedAccess(ctx, projectNames)
+	}
+
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+
+	if !memo.loaded || !slices.Equal(memo.projectNames, projectNames) {
+		memo.inherited, memo.err = t.loadInheritedAccess(ctx, projectNames)
+		memo.projectNames = slices.Clone(projectNames)
+		memo.loaded = true
+	}
+
+	return memo.inherited, memo.err
+}
+
+// loadInheritedAccess loads the inherited access of the given projects, failing closed.
+func (t *TLS) loadInheritedAccess(ctx context.Context, projectNames []string) (func(Object) bool, error) {
+	inherited, err := t.inheritance(ctx, projectNames)
+	if err != nil {
+		return nil, unavailableError{api.StatusErrorf(http.StatusForbidden, "Failed checking inherited project access: %v", err)}
+	}
+
+	if inherited == nil {
+		return func(Object) bool { return false }, nil
+	}
+
+	return inherited, nil
 }
 
 // CheckPermission returns an error if the user does not have the given Entitlement on the given Object.
@@ -95,9 +155,16 @@ func (t *TLS) CheckPermission(ctx context.Context, r *http.Request, object Objec
 		return nil
 	}
 
-	// Also allow read-only access to inherited resources, but only when accessed through a project the certificate is trusted for.
-	if object.Project() == api.ProjectDefaultName && entitlement == EntitlementCanView && slices.Contains(projectNames, details.ProjectName) && slices.Contains([]ObjectType{ObjectTypeImage, ObjectTypeProfile, ObjectTypeStorageVolume, ObjectTypeStorageBucket, ObjectTypeNetwork, ObjectTypeNetworkZone}, object.Type()) {
-		return nil
+	// Also allow read-only access to inherited resources, through a trusted project, when one of the certificate's projects inherits them.
+	if object.Project() == api.ProjectDefaultName && entitlement == EntitlementCanView && slices.Contains(projectNames, details.ProjectName) && slices.Contains(inheritedObjectTypes, object.Type()) {
+		inherited, err := t.inheritedAccess(ctx, r, projectNames)
+		if err != nil {
+			return err
+		}
+
+		if inherited(object) {
+			return nil
+		}
 	}
 
 	return api.StatusErrorf(http.StatusForbidden, "User does not have permission for project %q", projectName)
@@ -172,6 +239,15 @@ func (t *TLS) GetPermissionChecker(ctx context.Context, r *http.Request, entitle
 		return allowFunc(false), nil
 	}
 
+	// Load the inherited access before returning, as checkers can be called inside a database transaction.
+	inherited := func(Object) bool { return false }
+	if entitlement == EntitlementCanView && slices.Contains(inheritedObjectTypes, objectType) && !slices.Contains(projectNames, api.ProjectDefaultName) {
+		inherited, err = t.inheritedAccess(ctx, r, projectNames)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Filter objects by project.
 	return func(object Object) bool {
 		// Allow if the project is in the allowed set.
@@ -188,11 +264,11 @@ func (t *TLS) GetPermissionChecker(ctx context.Context, r *http.Request, entitle
 			return false
 		}
 
-		if !slices.Contains([]ObjectType{ObjectTypeImage, ObjectTypeProfile, ObjectTypeStorageVolume, ObjectTypeStorageBucket, ObjectTypeNetwork, ObjectTypeNetworkZone}, objectType) {
+		if !slices.Contains(inheritedObjectTypes, objectType) {
 			return false
 		}
 
-		return true
+		return inherited(object)
 	}, nil
 }
 

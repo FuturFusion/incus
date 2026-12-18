@@ -932,6 +932,9 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 				}
 			}
 
+			// Let the TLS driver load a certificate's inherited access once per request.
+			ctx = authorizationContext(ctx, protocol, r.Header.Get(request.HeaderForwardedProtocol))
+
 			r = r.WithContext(ctx)
 		} else if untrustedOk && r.Header.Get("X-Incus-authenticated") == "" {
 			logger.Debug(fmt.Sprintf("Allowing untrusted %s", r.Method), logger.Ctx{"url": r.URL.RequestURI(), "ip": r.RemoteAddr})
@@ -1142,7 +1145,7 @@ func (d *Daemon) init() error {
 	var dbWarnings []dbCluster.Warning
 
 	// Set up the authorization router.
-	d.authorizer, err = auth.NewRouter(d.shutdownCtx, logger.Log, d.clientCerts)
+	d.authorizer, err = auth.NewRouter(d.shutdownCtx, logger.Log, d.clientCerts, auth.WithInheritanceFunc(d.inheritanceChecker))
 	if err != nil {
 		return err
 	}
