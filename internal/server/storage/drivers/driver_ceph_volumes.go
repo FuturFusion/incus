@@ -585,11 +585,22 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 		return err
 	}
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	if !volExists {
 		err := d.rbdCreateVolume(vol, "0")
 		if err != nil {
 			return err
 		}
+
+		// A failed receive must not leave the volume it created behind.
+		reverter.Add(func() {
+			err := d.DeleteVolume(vol, op)
+			if err != nil {
+				d.logger.Warn("Failed to delete volume after a failed receive", logger.Ctx{"volName": vol.name, "err": err})
+			}
+		})
 	}
 
 	err = vol.EnsureMountPath(false)
@@ -664,6 +675,7 @@ func (d *ceph) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vo
 		return err
 	}
 
+	reverter.Success()
 	return nil
 }
 

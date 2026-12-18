@@ -2063,6 +2063,14 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		cancel()
 
 		if len(errs) > 0 {
+			// A target this refresh created for a failed transfer is removed, an existing one is kept.
+			if bEndErr == nil && dstVol == nil {
+				err := b.DeleteCustomVolume(projectName, volName, op)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("Failed removing incomplete target volume %q: %w", volName, err))
+				}
+			}
+
 			return fmt.Errorf("Refresh custom volume from copy failed: %v", errs)
 		}
 	}
@@ -6761,6 +6769,14 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 	cancel()
 
 	if len(errs) > 0 {
+		// The receiver can end on an early end of the stream, so a volume it created for a failed copy is removed.
+		if bEndErr == nil {
+			err := b.DeleteCustomVolume(projectName, volName, op)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("Failed removing incomplete target volume %q: %w", volName, err))
+			}
+		}
+
 		return fmt.Errorf("Create custom volume from copy failed: %v", errs)
 	}
 
