@@ -1636,38 +1636,23 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 		return false
 	}
 
-	var aclNames []string
+	var acls []dbCluster.NetworkACL
 
+	// Read the rules with the list, so an ACL deleted or renamed meanwhile can't fail the scan.
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		projectName := n.Project()
 
-		acls, err := dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &projectName})
-		if err != nil {
-			return err
-		}
+		var err error
+		acls, err = dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &projectName})
 
-		aclNames = make([]string, len(acls))
-		for i, acl := range acls {
-			aclNames[i] = acl.Name
-		}
-
-		return nil
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	for _, aclName := range aclNames {
-		var aclInfo *api.NetworkACL
-
-		err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			_, aclInfo, err = dbCluster.GetNetworkACLAPI(ctx, tx.Tx(), n.Project(), aclName)
-
-			return err
-		})
-		if err != nil {
-			return nil, err
-		}
+	for _, aclInfo := range acls {
+		aclName := aclInfo.Name
 
 		// Ingress rules can specify peer names in their Source subjects.
 		for _, rules := range [][]api.NetworkACLRule{aclInfo.Ingress, aclInfo.Egress} {
