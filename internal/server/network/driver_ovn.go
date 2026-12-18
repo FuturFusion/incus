@@ -2933,6 +2933,34 @@ func (n *ovn) Create(clientType request.ClientType) error {
 	return nil
 }
 
+// ReconcileCreate re-applies what a child network shares with its parent's router and peers, which others rebuild without it until it is created.
+func (n *ovn) ReconcileCreate() error {
+	// Only a child network shares a logical router.
+	if n.parentID == 0 {
+		return nil
+	}
+
+	// Our router port's policies are part of our parent's router policies.
+	err := n.logicalRouterPolicySetup(n.ovnnb)
+	if err != nil {
+		return fmt.Errorf("Failed applying router security policy: %w", err)
+	}
+
+	// Our subnets are routed by the peers of our parent.
+	err = n.peerRebuild()
+	if err != nil {
+		return err
+	}
+
+	// The ACLs selecting the peers of our parent must match us too.
+	err = acl.OVNReapplyPeerACLs(n.state, n.logger, n.ovnnb, n.parentID, n.ID(), 0)
+	if err != nil {
+		n.logger.Warn("Failed re-applying ACLs selecting peers of the parent network", logger.Ctx{"parent": n.config["parent"], "err": err})
+	}
+
+	return nil
+}
+
 // allowedUplinkNetworks returns a list of allowed networks to use as uplinks based on project restrictions.
 func (n *ovn) allowedUplinkNetworks(p *api.Project) ([]string, error) {
 	var uplinkNetworkNames []string

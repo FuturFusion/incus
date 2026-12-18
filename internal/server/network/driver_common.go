@@ -538,6 +538,11 @@ func (n *common) Create(clientType request.ClientType) error {
 	return nil
 }
 
+// ReconcileCreate is a no-op.
+func (n *common) ReconcileCreate() error {
+	return nil
+}
+
 // HandleHeartbeat is a no-op.
 func (n *common) HandleHeartbeat(heartbeatData *cluster.APIHeartbeat) error {
 	return nil

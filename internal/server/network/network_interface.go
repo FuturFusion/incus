@@ -46,6 +46,7 @@ type Network interface {
 
 	// Actions.
 	Create(clientType request.ClientType) error
+	ReconcileCreate() error
 	Start() error
 	Stop() error
 	Rename(name string) error

@@ -859,6 +859,9 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 
 	netConfig := n.Config()
 
+	// A re-run on a member that created the network earlier skips the driver create below.
+	reconcile := clientType == clusterRequest.ClientTypeNormal && n.LocalStatus() == api.NetworkStatusCreated
+
 	err = doNetworksCreate(ctx, s, n, clientType)
 	if err != nil {
 		return err
@@ -904,6 +907,14 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 	})
 	if err != nil {
 		return err
+	}
+
+	// Restore what other networks rebuilt without this one since its earlier attempt.
+	if reconcile {
+		err = n.ReconcileCreate()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Mark network global status as networkCreated now that all nodes have succeeded.
