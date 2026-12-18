@@ -11321,12 +11321,140 @@ func (d *qemu) restoreMigratedBitmaps(monitor *qmp.Monitor, migrated map[string]
 	}
 }
 
+// qemuIOPauseKey is the operation metadata key of a QEMU-reported I/O pause during an outgoing live migration.
+const qemuIOPauseKey = "live_migrate_instance_io_pause"
+
+// qemuIOPauseMu serializes the publication of I/O pause incidents into shared operations.
+var qemuIOPauseMu sync.Mutex
+
+// reportMigrationIOPause records a guest pause QEMU reports for an I/O error, until the returned function is called.
+func (d *qemu) reportMigrationIOPause(monitor *qmp.Monitor) func() {
+	chIOError, unlistenIOError := monitor.ListenForEvent(qmp.EventBlockIOError)
+	chStop, unlistenStop := monitor.ListenForEvent(qmp.EventVMStop)
+	chDone := make(chan struct{})
+	chFinished := make(chan struct{})
+	op := d.op
+
+	go func() {
+		defer close(chFinished)
+
+		var incident map[string]any
+		stopped := false
+		published := false
+
+		// Only the first incident of an operation is recorded, a migration may update its own.
+		publish := func() {
+			if op == nil {
+				return
+			}
+
+			qemuIOPauseMu.Lock()
+			defer qemuIOPauseMu.Unlock()
+
+			_, exists := op.Metadata()[qemuIOPauseKey]
+			if exists && !published {
+				return
+			}
+
+			err := op.KeepMetadata(map[string]any{qemuIOPauseKey: maps.Clone(incident)})
+			if err != nil {
+				d.logger.Warn("Failed recording the I/O pause in the operation", logger.Ctx{"err": err})
+				return
+			}
+
+			published = true
+		}
+
+		handleIOError := func(data map[string]any) {
+			action, ok := data["action"].(string)
+			if !ok || action != "stop" || incident != nil {
+				return
+			}
+
+			incident = map[string]any{
+				"message":       "QEMU reported an I/O pause during live migration",
+				"timestamp":     time.Now().UTC().Format(time.RFC3339),
+				"instance":      d.name,
+				"project":       d.project.Name,
+				"stop_observed": stopped,
+			}
+
+			for _, key := range []string{"device", "node-name", "operation", "reason"} {
+				value, ok := data[key].(string)
+				if ok {
+					incident[key] = value
+				}
+			}
+
+			nospace, ok := data["nospace"].(bool)
+			if ok {
+				incident["nospace"] = nospace
+			}
+
+			ctx := logger.Ctx{}
+			maps.Copy(ctx, incident)
+			delete(ctx, "message")
+			d.logger.Warn("QEMU reported an I/O pause during live migration", ctx)
+
+			publish()
+		}
+
+		handleStop := func() {
+			if stopped {
+				return
+			}
+
+			stopped = true
+
+			// A STOP alone does not identify an I/O pause.
+			if incident == nil {
+				return
+			}
+
+			incident["stop_observed"] = true
+			publish()
+		}
+
+		for {
+			select {
+			case data := <-chIOError:
+				handleIOError(data)
+			case <-chStop:
+				handleStop()
+			case <-chDone:
+				// Handle the events delivered before the end.
+				for {
+					select {
+					case data := <-chIOError:
+						handleIOError(data)
+					case <-chStop:
+						handleStop()
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	return func() {
+		unlistenIOError()
+		unlistenStop()
+		close(chDone)
+		<-chFinished
+	}
+}
+
 // migrateSendLive performs live migration send process.
 func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool) error {
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return err
 	}
+
+	// Report a guest I/O pause QEMU signals while the migration runs.
+	stopIOPauseReport := d.reportMigrationIOPause(monitor)
+	defer stopIOPauseReport()
 
 	// The transfer would miss the guest writes a temporary snapshot of an earlier migration still holds.
 	err = d.mergeRetainedEphemeralSnapshots(monitor)

@@ -172,6 +172,7 @@ type bug107Monitor struct {
 	fail                 map[string]error
 	quit                 chan struct{}
 	beforeReply          func(bug107Command) bool
+	conn                 net.Conn // The served connection, a beforeReply hook may write events on it.
 
 	// Outgoing migration job, kept apart from the run status (BUG-109).
 	migration         string // Job status reported by query-migrate.
@@ -285,6 +286,10 @@ func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
 }
 
 func (m *bug107Monitor) serve(conn net.Conn) error {
+	m.mu.Lock()
+	m.conn = conn
+	m.mu.Unlock()
+
 	encoder := json.NewEncoder(conn)
 	decoder := json.NewDecoder(conn)
 	err := encoder.Encode(map[string]any{
