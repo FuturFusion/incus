@@ -416,25 +416,38 @@ func (r *ProtocolIncus) queryStruct(method string, path string, data any, ETag s
 	return etag, nil
 }
 
+// operationListener returns a listener and whether an operation must wait without events.
+func (r *ProtocolIncus) operationListener() (*EventListener, bool) {
+	if r.getSkipEvents() {
+		return nil, true
+	}
+
+	listener, err := r.GetEvents()
+	if err != nil {
+		return nil, api.StatusErrorCheck(err, http.StatusForbidden)
+	}
+
+	return listener, false
+}
+
+// newOperation wraps an operation started by a raw upload, with the same event handling as queryOperation.
+func (r *ProtocolIncus) newOperation(respOperation *api.Operation) *operation {
+	listener, skipListener := r.operationListener()
+
+	return &operation{
+		Operation:    *respOperation,
+		r:            r,
+		listener:     listener,
+		skipListener: skipListener,
+		chActive:     make(chan bool),
+	}
+}
+
 // queryOperation sends a query to the Incus server and then converts the response metadata into an Operation object.
 // It sets up an early event listener, performs the query, processes the response, and manages the lifecycle of the event listener.
 func (r *ProtocolIncus) queryOperation(method string, path string, data any, ETag string) (Operation, string, error) {
 	// Attempt to setup an early event listener
-	var listener *EventListener
-
-	skipListener := r.getSkipEvents()
-	if !skipListener {
-		var err error
-
-		listener, err = r.GetEvents()
-		if err != nil {
-			if api.StatusErrorCheck(err, http.StatusForbidden) {
-				skipListener = true
-			}
-
-			listener = nil
-		}
-	}
+	listener, skipListener := r.operationListener()
 
 	// Send the query
 	resp, etag, err := r.query(method, path, data, ETag)

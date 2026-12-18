@@ -56,6 +56,14 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 				return nil, err
 			}
 
+			// Close the connection on every return that does not hand it over.
+			handedOver := false
+			defer func() {
+				if !handedOver {
+					_ = conn.Close()
+				}
+			}()
+
 			// Setup TLS
 			if resetName || config.ServerName == "" {
 				hostName, _, err := net.SplitHostPort(addr)
@@ -80,7 +88,6 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 			err = tlsConn.HandshakeContext(handshakeCtx)
 			if err != nil {
-				_ = conn.Close()
 				return nil, err
 			}
 
@@ -116,10 +123,11 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 				// Check certificate validity.
 				err := tlsConn.VerifyHostname(config.ServerName)
 				if err != nil {
-					_ = conn.Close()
 					return nil, err
 				}
 			}
+
+			handedOver = true
 
 			return tlsConn, nil
 		}

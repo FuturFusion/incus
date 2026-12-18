@@ -2,16 +2,20 @@ package incus
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/lxc/incus/v7/shared/tls/tlstest"
 )
 
 const tlsHandshakeTestTimeout = 3 * time.Second
@@ -233,6 +237,133 @@ func TestTLSHTTPClientHandshakeTimeoutDoesNotLimitResponse(t *testing.T) {
 	require.NoError(t, result.err)
 	require.Equal(t, http.StatusOK, result.status)
 	require.Equal(t, "ok\n", result.body)
+}
+
+func TestTLSHTTPClientIdenticalCertificateRefusal(t *testing.T) {
+	serverCert := tlstest.TestingKeyPair(t)
+	otherCert := tlstest.TestingAltKeyPair(t)
+	tests := []struct {
+		name     string
+		expected string
+		wantErr  string
+	}{
+		{
+			name:     "mismatch",
+			expected: string(otherCert.PublicKey()),
+			wantErr:  "Remote certificate differs from expected",
+		},
+		{
+			name:    "missing",
+			wantErr: "Peer certificate wasn't provided",
+		},
+		{
+			name:     "match",
+			expected: string(serverCert.PublicKey()),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Keep finalization from hiding an unclosed refused connection.
+			gcPercent := debug.SetGCPercent(-1)
+			defer debug.SetGCPercent(gcPercent)
+
+			httpClient, err := tlsHTTPClient(nil, "", "", "", tt.expected, false, true, nil, nil)
+			require.NoError(t, err)
+
+			transport, ok := httpClient.Transport.(*http.Transport)
+			require.True(t, ok)
+
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), tlsHandshakeTestTimeout)
+			release := make(chan struct{})
+			var peerConn net.Conn
+			var done chan struct{}
+			t.Cleanup(func() {
+				cancel()
+				close(release)
+				_ = listener.Close()
+				if peerConn != nil {
+					_ = peerConn.Close()
+				}
+
+				waitTLSHandshakeTestDone(t, done, "client worker")
+			})
+
+			err = listener.SetDeadline(time.Now().Add(tlsHandshakeTestTimeout))
+			require.NoError(t, err)
+
+			type dialResult struct {
+				conn net.Conn
+				err  error
+			}
+
+			results := make(chan dialResult, 1)
+			done = make(chan struct{})
+			go func() {
+				defer close(done)
+
+				conn, err := transport.DialTLSContext(ctx, "tcp", listener.Addr().String())
+				results <- dialResult{conn: conn, err: err}
+				<-release
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}()
+
+			peerConn, err = listener.Accept()
+			require.NoError(t, err)
+
+			err = peerConn.SetDeadline(time.Now().Add(tlsHandshakeTestTimeout))
+			require.NoError(t, err)
+
+			peerTLS := tls.Server(peerConn, &tls.Config{Certificates: []tls.Certificate{serverCert.KeyPair()}})
+			err = peerTLS.HandshakeContext(ctx)
+			require.NoError(t, err)
+
+			var result dialResult
+			select {
+			case result = <-results:
+			case <-ctx.Done():
+				t.Fatal("TLS dial did not return before the watchdog")
+			}
+
+			if tt.wantErr == "" {
+				require.NoError(t, result.err)
+				require.NotNil(t, result.conn)
+
+				err = result.conn.SetWriteDeadline(time.Now().Add(tlsHandshakeTestTimeout))
+				require.NoError(t, err)
+
+				_, err = result.conn.Write([]byte{42})
+				require.NoError(t, err)
+
+				err = peerConn.SetReadDeadline(time.Now().Add(tlsHandshakeTestTimeout))
+				require.NoError(t, err)
+
+				var received [1]byte
+				_, err = io.ReadFull(peerTLS, received[:])
+				require.NoError(t, err)
+				require.Equal(t, byte(42), received[0])
+				return
+			}
+
+			require.EqualError(t, result.err, tt.wantErr)
+			require.Nil(t, result.conn)
+
+			err = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+			require.NoError(t, err)
+
+			_, err = io.Copy(io.Discard, peerConn)
+			if err != nil {
+				var netErr net.Error
+				require.True(t, errors.As(err, &netErr), "Unexpected peer read error: %v", err)
+				require.False(t, netErr.Timeout(), "Peer did not observe the connection closing")
+			}
+		})
+	}
 }
 
 func waitTLSHandshakeTestDone(t *testing.T, done <-chan struct{}, name string) {

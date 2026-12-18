@@ -616,11 +616,5 @@ func (r *ProtocolIncus) CreateStoragePoolBucketFromBackup(pool string, args Stor
 		return nil, err
 	}
 
-	op := operation{
-		Operation: *respOperation,
-		r:         r,
-		chActive:  make(chan bool),
-	}
-
-	return &op, nil
+	return r.newOperation(respOperation), nil
 }

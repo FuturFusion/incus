@@ -601,13 +601,7 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 	}
 
 	// Setup an Operation wrapper
-	op := operation{
-		Operation: *respOperation,
-		r:         r,
-		chActive:  make(chan bool),
-	}
-
-	return &op, nil
+	return r.newOperation(respOperation), nil
 }
 
 // CreateInstance requests that Incus creates a new instance.

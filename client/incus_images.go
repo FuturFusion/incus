@@ -631,14 +631,7 @@ func (r *ProtocolIncus) CreateImage(image api.ImagesPost, args *ImageCreateArgs)
 	}
 
 	// Setup an Operation wrapper
-	op := operation{
-		Operation:    *respOperation,
-		r:            r,
-		skipListener: r.getSkipEvents(),
-		chActive:     make(chan bool),
-	}
-
-	return &op, nil
+	return r.newOperation(respOperation), nil
 }
 
 // tryCopyImage iterates through the source server URLs until one lets it download the image.

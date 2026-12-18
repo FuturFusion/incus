@@ -1268,13 +1268,7 @@ func (r *ProtocolIncus) CreateStoragePoolVolumeFromISO(pool string, args Storage
 	}
 
 	// Setup an Operation wrapper.
-	op := operation{
-		Operation: *respOperation,
-		r:         r,
-		chActive:  make(chan bool),
-	}
-
-	return &op, nil
+	return r.newOperation(respOperation), nil
 }
 
 // CreateStoragePoolVolumeFromBackup creates a custom volume from a backup file.
@@ -1327,13 +1321,7 @@ func (r *ProtocolIncus) CreateStoragePoolVolumeFromBackup(pool string, args Stor
 	}
 
 	// Setup an Operation wrapper.
-	op := operation{
-		Operation: *respOperation,
-		r:         r,
-		chActive:  make(chan bool),
-	}
-
-	return &op, nil
+	return r.newOperation(respOperation), nil
 }
 
 // GetStoragePoolVolumeBlockNBDConn returns a connection to the volume's NBD endpoint.
