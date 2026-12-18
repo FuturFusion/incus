@@ -61,7 +61,15 @@ For containers, there is limited support.
 (live-migration-vms)=
 ### Live migration for virtual machines
 
-Virtual machines can be moved to another server while they are running, thus without any downtime.
+Virtual machines can be moved to another server while they are running.
+The guest keeps running while most of its disks and memory are copied, and is then paused for the switchover: for the final storage synchronization, the transfer of `dependent` disk snapshots where applicable, and the completion of the state transfer.
+The length of that pause varies with the guest's activity during the migration.
+
+For disks copied using temporary migration snapshots, the guest's writes are redirected into snapshots on the source server.
+Those snapshots use the instance's file system volume, whose size is set by the `size.state` option of the root {ref}`disk device <devices-disk>`, or, for a move that keeps the root disk on shared storage and migrates `dependent` disks, local storage of the source server.
+If that storage fills up, an I/O error can cause an additional guest pause.
+The source server then logs a warning and records the first such pause in the metadata of the operation that sends the instance, as `live_migrate_instance_io_pause`, for as long as that operation exists.
+For snapshots on the instance's file system volume, increasing `size.state` can provide more room for migration writes.
 
 To allow for live migration, you must enable support for stateful migration.
 To do so, ensure the following configuration:

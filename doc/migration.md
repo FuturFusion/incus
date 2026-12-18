@@ -5,7 +5,8 @@ Incus provides tools and functionality to migrate instances in different context
 
 Migrate existing Incus instances between servers
 : The most basic kind of migration is if you have an Incus instance on one server and want to move it to a different Incus server.
-  For virtual machines, you can do that as a live migration, which means that you can migrate your VM while it is running and there will be no downtime.
+  For virtual machines, you can do that as a live migration, which means that you can migrate your VM while it is running.
+  The guest is paused for the final switchover, and the length of that pause varies; see {ref}`live-migration-vms`.
 
   See {ref}`move-instances` for more information.
 
