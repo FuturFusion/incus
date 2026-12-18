@@ -941,10 +941,17 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 	internalImportRootDevicePopulate(instancePoolName, backupConf.Container.Devices, backupConf.Container.ExpandedDevices, profiles)
 
 	// Override device.
+	currentDevices := db.ExpandInstanceDevices(deviceConfig.NewDevices(backupConf.Container.Devices), profiles)
 	for k, m := range deviceMap {
 		for key, value := range m {
 			if backupConf.Container.Devices[k] == nil {
-				backupConf.Container.Devices[k] = map[string]string{}
+				// A device from the profiles starts from the device they supply, unless the override changes its type.
+				base := currentDevices[k]
+				if m["type"] != "" && m["type"] != base["type"] {
+					base = nil
+				}
+
+				backupConf.Container.Devices[k] = base.Clone()
 			}
 
 			if backupConf.Container.ExpandedDevices[k] == nil {

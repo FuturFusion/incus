@@ -154,6 +154,9 @@ For example, to set new static addresses on the `eth0` device:
 
 Alternatively, remove the key entirely (`-d eth0,ipv4.address=`) to let the instance get an address from the local network instead.
 
+If the device comes from a profile, the override starts from that profile device on the importing server and adds the result to the new instance as its own device; use an empty value to remove a profile key that conflicts with your settings.
+An override with another device type, such as `-d eth0,type=none`, replaces the profile device instead.
+
 Dependent volumes are imported under their original names and pools unless their disk devices are overridden.
 If those volumes already exist, for example when importing next to the original instance, choose another name with `-d <device>,source=<new_name>` or another pool with `-d <device>,pool=<pool>`.
 
