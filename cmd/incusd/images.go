@@ -608,10 +608,12 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 		return info, nil
 	}
 
+	// Keep the lookup key stable when the transaction is retried.
+	fingerprint := info.Fingerprint
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var id int
 
-		id, info, err = tx.GetImage(ctx, info.Fingerprint, dbCluster.ImageFilter{Project: &project})
+		id, info, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &project})
 		if err != nil {
 			return err
 		}
@@ -738,10 +740,12 @@ func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req ap
 	}
 
 	// Apply user provided attributes and overrides.
+	// Keep the lookup key stable when the transaction is retried.
+	fingerprint := info.Fingerprint
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var id int
 
-		id, info, err = tx.GetImage(ctx, info.Fingerprint, dbCluster.ImageFilter{Project: &project})
+		id, info, err = tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &project})
 		if err != nil {
 			return err
 		}

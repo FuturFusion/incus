@@ -259,7 +259,7 @@ func (c *ClusterTx) CreateImageSource(ctx context.Context, id int, server string
 // GetCachedImageSourceFingerprint tries to find a source entry of a locally
 // cached image that matches the given remote details (server, protocol and
 // alias). Return the fingerprint linked to the matching entry, if any.
-func (c *ClusterTx) GetCachedImageSourceFingerprint(ctx context.Context, server string, protocol string, alias string, typeName string, architecture int) (string, error) {
+func (c *ClusterTx) GetCachedImageSourceFingerprint(ctx context.Context, project string, server string, protocol string, alias string, typeName string, architecture int) (string, error) {
 	imageType := instancetype.Any
 	if typeName != "" {
 		var err error
@@ -280,14 +280,24 @@ func (c *ClusterTx) GetCachedImageSourceFingerprint(ctx context.Context, server 
 		return "", fmt.Errorf("Invalid protocol: %s", protocol)
 	}
 
+	enabled, err := cluster.ProjectHasImages(ctx, c.tx, project)
+	if err != nil {
+		return "", fmt.Errorf("Check if project has images: %w", err)
+	}
+
+	if !enabled {
+		project = "default"
+	}
+
 	q := `SELECT images.fingerprint
 			FROM images_source
 			INNER JOIN images
 			ON images_source.image_id=images.id
 			WHERE server=? AND protocol=? AND alias=? AND auto_update=1 AND images.architecture=?
+			AND images.project_id=(SELECT id FROM projects WHERE name=?)
 `
 
-	args := []any{server, protocolInt, alias, architecture}
+	args := []any{server, protocolInt, alias, architecture, project}
 	if imageType != instancetype.Any {
 		q += "AND images.type=?\n"
 		args = append(args, imageType)
@@ -600,6 +610,12 @@ func (c *ClusterTx) AddImageToLocalNode(ctx context.Context, project, fingerprin
 	// OR IGNORE as the member may have registered the image concurrently.
 	_, err = c.tx.ExecContext(ctx, "INSERT OR IGNORE INTO images_nodes(image_id, node_id) VALUES(?, ?)", imageID, c.nodeID)
 
+	return err
+}
+
+// RemoveImageFromLocalNode removes this member's association with an image.
+func (c *ClusterTx) RemoveImageFromLocalNode(ctx context.Context, imageID int) error {
+	_, err := c.tx.ExecContext(ctx, "DELETE FROM images_nodes WHERE image_id=? AND node_id=?", imageID, c.nodeID)
 	return err
 }
 

@@ -282,7 +282,7 @@ func (s *dbTestSuite) Test_GetCachedImageSourceFingerprint() {
 		err = tx.CreateImageSource(ctx, imageID, "server.remote", "simplestreams", "", "test")
 		s.Nil(err)
 
-		fingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, "server.remote", "simplestreams", "test", "container", 0)
+		fingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, project, "server.remote", "simplestreams", "test", "container", 0)
 		s.Nil(err)
 		s.Equal(fingerprint, "fingerprint")
 		return nil
@@ -299,7 +299,7 @@ func (s *dbTestSuite) Test_GetCachedImageSourceFingerprint_no_match() {
 		err = tx.CreateImageSource(ctx, imageID, "server.remote", "simplestreams", "", "test")
 		s.Nil(err)
 
-		_, err = tx.GetCachedImageSourceFingerprint(ctx, "server.remote", "incus", "test", "container", 0)
+		_, err = tx.GetCachedImageSourceFingerprint(ctx, project, "server.remote", "incus", "test", "container", 0)
 		s.True(api.StatusErrorCheck(err, http.StatusNotFound))
 		return nil
 	})

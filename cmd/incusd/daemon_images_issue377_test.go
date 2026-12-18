@@ -262,13 +262,13 @@ func (s *issue377ImageDownloadSuite) TestCrossProjectCopyFailures() {
 	waitCancel()
 	require.NoError(err)
 
-	createSource := func(ctx context.Context, tx *db.ClusterTx, fingerprint string, body []byte, local bool, autoUpdate bool) error {
-		err := tx.CreateImage(ctx, sourceProject, fingerprint, "image.tar", int64(len(body)), true, autoUpdate, architecture, time.Now().UTC(), time.Time{}, nil, "container", nil)
+	createSource := func(ctx context.Context, tx *db.ClusterTx, projectName string, fingerprint string, body []byte, local bool, autoUpdate bool) error {
+		err := tx.CreateImage(ctx, projectName, fingerprint, "image.tar", int64(len(body)), true, autoUpdate, architecture, time.Now().UTC(), time.Time{}, nil, "container", nil)
 		if err != nil {
 			return err
 		}
 
-		id, _, err := tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &sourceProject})
+		id, _, err := tx.GetImage(ctx, fingerprint, dbCluster.ImageFilter{Project: &projectName})
 		if err != nil {
 			return err
 		}
@@ -301,13 +301,18 @@ func (s *issue377ImageDownloadSuite) TestCrossProjectCopyFailures() {
 					return err
 				}
 
-				err = createSource(ctx, tx, tt.fingerprint, tt.body, tt.local, tt.preferCached)
+				imageProject := sourceProject
+				if tt.preferCached {
+					imageProject = targetProject
+				}
+
+				err = createSource(ctx, tx, imageProject, tt.fingerprint, tt.body, tt.local, tt.preferCached)
 				if err != nil {
 					return err
 				}
 
 				if tt.preferCached {
-					return createSource(ctx, tx, newest.Fingerprint, newestBody, false, false)
+					return createSource(ctx, tx, sourceProject, newest.Fingerprint, newestBody, false, false)
 				}
 
 				return nil

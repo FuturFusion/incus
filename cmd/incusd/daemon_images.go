@@ -181,7 +181,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 	if args.PreferCached && interval > 0 && alias != fp {
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 			for _, architecture := range s.OS.Architectures {
-				cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, args.Server, protocol, alias, args.Type, architecture)
+				cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, args.ProjectName, args.Server, protocol, alias, args.Type, architecture)
 				if err == nil && cachedFingerprint != fp {
 					fp = cachedFingerprint
 					break
@@ -295,6 +295,14 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 					return err
 				}
 
+				if nodeAddress != "" {
+					// Defer this member's claim until the transfer succeeds.
+					err = tx.RemoveImageFromLocalNode(ctx, imageID)
+					if err != nil {
+						return err
+					}
+				}
+
 				return tx.CreateImageSource(ctx, imageID, args.Server, protocol, args.Certificate, alias)
 			})
 			if err != nil {
@@ -310,7 +318,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 				if err != nil {
 					transferErr := fmt.Errorf("Failed transferring image: %w", err)
 
-					// Remove the record created above, as it claims this member holds the image.
+					// Remove the target record created for the failed transfer.
 					cleanupErr := s.DB.Cluster.Transaction(context.WithoutCancel(ctx), func(ctx context.Context, tx *db.ClusterTx) error {
 						return tx.DeleteImage(ctx, imageID)
 					})
@@ -319,6 +327,13 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 					}
 
 					return nil, false, transferErr
+				}
+
+				err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.AddImageToLocalNode(ctx, args.ProjectName, imgInfo.Fingerprint)
+				})
+				if err != nil {
+					return nil, false, fmt.Errorf("Failed adding transferred image %q to local cluster member: %w", imgInfo.Fingerprint, err)
 				}
 			}
 		}
@@ -443,7 +458,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 		defer logger.WarnOnErrorExcept(destRootfs.Close, []error{os.ErrClosed}, "Failed to close rootfs file")
 
 		// Get the image information
-		if info == nil {
+		if info == nil || info.Fingerprint != fp {
 			if args.Secret != "" {
 				info, _, err = remote.GetPrivateImage(fp, args.Secret)
 				if err != nil {
@@ -641,8 +656,10 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 	})
 	if err != nil && api.StatusErrorCheck(err, http.StatusConflict) {
 		// Another cluster member created the record concurrently, reuse it and just register this member.
+		// Keep the lookup key stable when the transaction is retried.
+		fingerprint := info.Fingerprint
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			_, info, err = tx.GetImage(ctx, info.Fingerprint, cluster.ImageFilter{Project: &args.ProjectName})
+			_, info, err = tx.GetImage(ctx, fingerprint, cluster.ImageFilter{Project: &args.ProjectName})
 			if err != nil {
 				return err
 			}

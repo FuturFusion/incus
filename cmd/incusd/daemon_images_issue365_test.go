@@ -83,12 +83,15 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 		}
 	}
 
+	newestBody := []byte("issue365-newest")
 	newest := api.Image{
 		ImagePut:     api.ImagePut{Public: true},
 		Architecture: architecture,
-		Fingerprint:  fmt.Sprintf("%x", sha256.Sum256([]byte("issue365-newest"))),
+		Fingerprint:  fmt.Sprintf("%x", sha256.Sum256(newestBody)),
 		Type:         "container",
 	}
+
+	files[newest.Fingerprint] = newestBody
 
 	alias := api.ImageAliasesEntry{}
 	alias.Name = cacheAlias
@@ -205,6 +208,13 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 	for _, tt := range tests {
 		s.Run(tt.name, func() {
 			require := s.Require()
+			expectedFingerprint := tt.fingerprint
+			expectedBody := tt.body
+			if tt.preferCached {
+				expectedFingerprint = newest.Fingerprint
+				expectedBody = newestBody
+			}
+
 			err := st.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 				err := tx.SetNodeHeartbeat(address, time.Now().UTC())
 				if err != nil {
@@ -227,7 +237,23 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 				}
 
 				if tt.preferCached {
-					return tx.CreateImageSource(ctx, id, server.URL, "incus", string(cert.PublicKey()), cacheAlias)
+					err = tx.CreateImageSource(ctx, id, server.URL, "incus", string(cert.PublicKey()), cacheAlias)
+					if err != nil {
+						return err
+					}
+
+					err = tx.CreateImage(ctx, sourceProject, newest.Fingerprint, "issue365-stored.tar", int64(len(newestBody)), true, false, architecture, time.Now().UTC(), time.Time{}, nil, "container", nil)
+					if err != nil {
+						return err
+					}
+
+					newestID, _, err := tx.GetImage(ctx, newest.Fingerprint, dbCluster.ImageFilter{Project: &sourceProject})
+					if err != nil {
+						return err
+					}
+
+					_, err = tx.Tx().ExecContext(ctx, "UPDATE images_nodes SET node_id=? WHERE image_id=?", nodeID, newestID)
+					return err
 				}
 
 				return nil
@@ -268,7 +294,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 				info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 			})
 			require.Len(exports, 1, "%v", downloadErr)
-			require.Equal(tt.fingerprint+"?project="+targetProject, <-exports)
+			require.Equal(expectedFingerprint+"?project="+targetProject, <-exports)
 			if tt.missingFile {
 				require.Error(downloadErr)
 				require.Contains(downloadErr.Error(), "Failed transferring image")
@@ -278,16 +304,20 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			require.NoError(downloadErr)
 			require.NotNil(info)
 			require.False(created)
-			require.Equal(tt.fingerprint, info.Fingerprint)
+			require.Equal(expectedFingerprint, info.Fingerprint)
 			require.Equal(targetProject, info.Project)
-			body, err := os.ReadFile(filepath.Join(imageDir, tt.fingerprint))
+			body, err := os.ReadFile(filepath.Join(imageDir, expectedFingerprint))
 			require.NoError(err)
-			require.Equal(tt.body, body)
+			require.Equal(expectedBody, body)
+			var stored *api.Image
 			err = st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-				_, _, err := tx.GetImage(ctx, tt.fingerprint, dbCluster.ImageFilter{Project: &targetProject})
+				_, stored, err = tx.GetImage(ctx, expectedFingerprint, dbCluster.ImageFilter{Project: &targetProject})
 				return err
 			})
 			require.NoError(err)
+			if tt.preferCached {
+				require.Equal("issue365-stored.tar", stored.Filename)
+			}
 		})
 	}
 }
