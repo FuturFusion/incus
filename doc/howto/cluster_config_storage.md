@@ -46,7 +46,7 @@ For example:
 
 ## Create storage volumes
 
-For most storage drivers (all except for Ceph-based storage drivers), storage volumes are not replicated across the cluster and exist only on the member for which they were created.
+For storage drivers other than `ceph`, `cephfs`, `lvmcluster`, `linstor` and `truenas`, storage volumes are not replicated across the cluster and exist only on the member for which they were created.
 Run [`incus storage volume list <pool_name>`](incus_storage_volume_list.md) to see on which member a certain volume is located.
 
 When creating a storage volume, use the `--target` flag to create a storage volume on a specific cluster member.

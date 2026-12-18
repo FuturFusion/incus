@@ -39,7 +39,7 @@ When moving from one storage pool to another, you can either use the same name f
 
 ## Copy or move between cluster members
 
-For most storage drivers (except for `ceph` and `ceph-fs`), storage volumes exist only on the cluster member for which they were created.
+For storage drivers other than `ceph`, `cephfs`, `lvmcluster`, `linstor` and `truenas`, storage volumes exist only on the cluster member for which they were created.
 
 To copy or move a custom storage volume from one cluster member to another, add the `--target` and `--destination-target` flags to specify the source cluster member and the target cluster member, respectively.
 
