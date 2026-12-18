@@ -953,13 +953,52 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Instance move to destination failed: %w", err)
 		}
 
-		// Hand the source over to its delete, whose own lock keeps snapshot changes refused until it's gone.
+		// Preserve the backups before deleting the source instance.
+		sourceID := inst.ID()
+		var copyID int
+		if req.Project == "" {
+			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+
+				copyID, err = tx.GetInstanceID(ctx, targetProject, targetInstName)
+				if err != nil {
+					return fmt.Errorf("Failed loading moved instance %q: %w", targetInstName, err)
+				}
+
+				return tx.MoveInstanceBackups(ctx, sourceID, copyID)
+			})
+			if err != nil {
+				return fmt.Errorf("Failed transferring backups to moved instance %q: %w", targetInstName, err)
+			}
+		}
+
+		// Hand the source over to its delete, whose own lock keeps snapshot changes and backup creations refused until it's gone.
 		moveOp.Done(nil)
 
 		// Delete the source instance.
 		err = inst.Delete(true, false)
 		if err != nil {
-			return err
+			if req.Project != "" {
+				return err
+			}
+
+			// Restore backup ownership if the source still exists.
+			restoreErr := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				_, _, err := tx.GetInstanceProjectAndName(ctx, sourceID)
+				if err != nil {
+					return err
+				}
+
+				return tx.MoveInstanceBackups(ctx, copyID, sourceID)
+			})
+			if restoreErr != nil {
+				return errors.Join(
+					fmt.Errorf("Failed deleting source instance %q: %w", inst.Name(), err),
+					fmt.Errorf("Failed restoring backup ownership to source instance %q; backups remain attached to moved instance %q (ID %d): %w", inst.Name(), targetInstName, copyID, restoreErr),
+				)
+			}
+
+			return fmt.Errorf("Failed deleting source instance %q; backup ownership restored: %w", inst.Name(), err)
 		}
 
 		// If using a temporary name, rename it.

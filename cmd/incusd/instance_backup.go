@@ -16,6 +16,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
@@ -371,6 +372,16 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	backup := func(op *operations.Operation) error {
+		// A stored backup is removed with its instance, so don't create one while the instance is moved or deleted.
+		if !direct && req.Target == nil {
+			release, err := operationlock.ReserveBackupCreation(projectName, name)
+			if err != nil {
+				return err
+			}
+
+			defer release()
+		}
+
 		args := db.InstanceBackup{
 			Name:                 fullName,
 			InstanceID:           inst.ID(),

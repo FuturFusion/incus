@@ -3,19 +3,24 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/suite"
+	"golang.org/x/sys/unix"
 
 	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/internal/server/db"
@@ -23,6 +28,8 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 )
 
@@ -270,13 +277,133 @@ func (s *instanceMoveTestSuite) TestMoveCopyUsesCurrentSourceConfig() {
 	s.Equal("changed", copyReq.Config["user.marker"])
 }
 
-// runSuccessfulMove moves "c1" to "poolB", renamed to newName unless it's "c1", through the daemon itself and checks the result.
-func (s *instanceMoveTestSuite) runSuccessfulMove(newName string) {
+// moveBackup is a stored backup of the move source: its database record and the content of its file.
+type moveBackup struct {
+	row     db.InstanceBackup
+	content []byte
+}
+
+// backupPath returns the path of the file of the stored backup with the given full name.
+func (s *instanceMoveTestSuite) backupPath(name string) string {
+	return internalUtil.VarPath("backups", "instances", project.Instance(api.ProjectDefaultName, name))
+}
+
+// seedMoveBackups adds the stored backups "b1" and "b2" of inst, records and files, and returns them.
+func (s *instanceMoveTestSuite) seedMoveBackups(inst instance.Instance) []moveBackup {
+	created := time.Date(2026, time.December, 4, 10, 0, 0, 0, time.UTC)
+	backups := []moveBackup{
+		{row: db.InstanceBackup{InstanceID: inst.ID(), Name: inst.Name() + "/b1", CreationDate: created, InstanceOnly: true, OptimizedStorage: true}, content: []byte("backup one")},
+		{row: db.InstanceBackup{InstanceID: inst.ID(), Name: inst.Name() + "/b2", CreationDate: created, ExpiryDate: created.AddDate(100, 0, 0), RootOnly: true}, content: []byte("backup two")},
+	}
+
+	for i, backup := range backups {
+		err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+			err := tx.CreateInstanceBackup(ctx, backup.row)
+			if err != nil {
+				return err
+			}
+
+			// Keep the record as stored, with its ID.
+			backups[i].row, err = tx.GetInstanceBackup(ctx, api.ProjectDefaultName, backup.row.Name)
+
+			return err
+		})
+		s.Req.NoError(err)
+
+		path := s.backupPath(backup.row.Name)
+		s.Req.NoError(os.MkdirAll(filepath.Dir(path), 0o700))
+		s.Req.NoError(os.WriteFile(path, backup.content, 0o600))
+	}
+
+	return backups
+}
+
+// requireMoveBackups checks backup ownership, names, metadata and file contents.
+func (s *instanceMoveTestSuite) requireMoveBackups(instName string, ownerID int, parentName string, backups []moveBackup) {
+	want := make([]string, 0, len(backups))
+	for _, backup := range backups {
+		_, backupName, _ := api.GetParentAndSnapshotName(backup.row.Name)
+		want = append(want, parentName+"/"+backupName)
+	}
+
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		names, err := tx.GetInstanceBackups(ctx, api.ProjectDefaultName, instName)
+		if err != nil {
+			return err
+		}
+
+		s.ElementsMatch(want, names)
+
+		for i, backup := range backups {
+			row, err := tx.GetInstanceBackup(ctx, api.ProjectDefaultName, want[i])
+			if err != nil {
+				return err
+			}
+
+			wantRow := backup.row
+			wantRow.InstanceID = ownerID
+			wantRow.Name = want[i]
+			s.Equal(wantRow, row)
+		}
+
+		return nil
+	})
+	s.Req.NoError(err)
+
+	for i, backup := range backups {
+		content, err := os.ReadFile(s.backupPath(want[i]))
+		s.Req.NoError(err)
+		s.Equal(backup.content, content)
+	}
+}
+
+// requireNoBackups checks that the instance has no backups.
+func (s *instanceMoveTestSuite) requireNoBackups(instName string) {
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		names, err := tx.GetInstanceBackups(ctx, api.ProjectDefaultName, instName)
+		s.Empty(names, instName)
+
+		return err
+	})
+	s.Req.NoError(err)
+}
+
+// execSQL runs a statement on the cluster database, such as a trigger that makes a step of the move fail.
+func (s *instanceMoveTestSuite) execSQL(stmt string) {
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := tx.Tx().ExecContext(ctx, stmt)
+
+		return err
+	})
+	s.Req.NoError(err)
+}
+
+// startDaemonProxy passes the move's local requests on to the daemon.
+func (s *instanceMoveTestSuite) startDaemonProxy() {
+	daemonSocket := s.d.State().OS.GetUnixSocket()
+	s.startFakeServer(&httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&url.URL{Scheme: "http", Host: "incus"})
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+
+				return dialer.DialContext(ctx, "unix", daemonSocket)
+			},
+		},
+	})
+}
+
+// prepareMove prepares a move with backups and returns its source, temporary name, backups and request.
+func (s *instanceMoveTestSuite) prepareMove(newName string) (instance.Instance, string, []moveBackup, api.InstancePost) {
 	s.setupMoveSource()
 	st := s.d.State()
 
 	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
+
+	backups := s.seedMoveBackups(inst)
 
 	// The copy gets a temporary name, whose volume record the mock storage doesn't create either.
 	tmpName, err := instance.MoveTemporaryName(inst)
@@ -291,25 +418,20 @@ func (s *instanceMoveTestSuite) runSuccessfulMove(newName string) {
 		req.Name = newName
 	}
 
-	// Pass the move's local requests on to the daemon.
-	daemonSocket := st.OS.GetUnixSocket()
-	s.startFakeServer(&httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(&url.URL{Scheme: "http", Host: "incus"})
-		},
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
-				var dialer net.Dialer
-
-				return dialer.DialContext(ctx, "unix", daemonSocket)
-			},
-		},
-	})
+	s.startDaemonProxy()
 
 	inst, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)
 
-	err = migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	return inst, tmpName, backups, req
+}
+
+// runSuccessfulMove moves "c1" to "poolB", renamed to newName unless it's "c1", through the daemon itself and checks the result.
+func (s *instanceMoveTestSuite) runSuccessfulMove(newName string) {
+	inst, tmpName, backups, req := s.prepareMove(newName)
+	st := s.d.State()
+
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
 	s.Req.NoError(err)
 
 	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, newName)
@@ -323,7 +445,14 @@ func (s *instanceMoveTestSuite) runSuccessfulMove(newName string) {
 	if newName != "c1" {
 		_, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 		s.True(api.StatusErrorCheck(err, http.StatusNotFound), err)
+
+		for _, backup := range backups {
+			s.NoFileExists(s.backupPath(backup.row.Name))
+		}
 	}
+
+	// The moved instance has the backups, under its name and with their files.
+	s.requireMoveBackups(newName, moved.ID(), newName, backups)
 
 	s.requireSnapshotsUnchanged(newName)
 	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
@@ -338,6 +467,226 @@ func (s *instanceMoveTestSuite) TestMoveSameMemberSucceeds() {
 // TestMoveSameMemberWithRenameSucceeds checks the same for a move that also renames the instance.
 func (s *instanceMoveTestSuite) TestMoveSameMemberWithRenameSucceeds() {
 	s.runSuccessfulMove("c2")
+}
+
+// TestMoveDeleteFailureRestoresBackups checks that the source keeps its backups when its delete fails after the copy.
+func (s *instanceMoveTestSuite) TestMoveDeleteFailureRestoresBackups() {
+	inst, tmpName, backups, req := s.prepareMove("c1")
+	st := s.d.State()
+
+	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_source_delete BEFORE DELETE ON instances WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'Test source delete refused'); END", inst.ID()))
+
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(err, "Test source delete refused")
+	s.ErrorContains(err, "backup ownership restored")
+
+	source, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+	s.Equal(inst.ID(), source.ID())
+
+	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, tmpName)
+	s.Req.NoError(err)
+	s.NotEqual(source.ID(), moved.ID())
+
+	s.requireMoveBackups("c1", inst.ID(), "c1", backups)
+	s.requireNoBackups(tmpName)
+	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
+	s.Nil(operationlock.Get(api.ProjectDefaultName, tmpName))
+}
+
+// TestMoveBackupRestoreFailureKeepsCopyOwnership checks that the copy keeps the backups when they can't be given back to the source.
+func (s *instanceMoveTestSuite) TestMoveBackupRestoreFailureKeepsCopyOwnership() {
+	inst, tmpName, backups, req := s.prepareMove("c1")
+	st := s.d.State()
+
+	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_source_delete BEFORE DELETE ON instances WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'Test source delete refused'); END", inst.ID()))
+	s.execSQL(fmt.Sprintf("CREATE TRIGGER refuse_backup_restore BEFORE UPDATE OF instance_id ON instances_backups WHEN NEW.instance_id = %d AND OLD.instance_id != NEW.instance_id BEGIN SELECT RAISE(ABORT, 'Test backup restore refused'); END", inst.ID()))
+
+	moveErr := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(moveErr, "Test source delete refused")
+	s.ErrorContains(moveErr, "Test backup restore refused")
+
+	source, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+	s.Equal(inst.ID(), source.ID())
+
+	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, tmpName)
+	s.Req.NoError(err)
+	s.ErrorContains(moveErr, fmt.Sprintf("%q (ID %d)", tmpName, moved.ID()))
+
+	s.requireMoveBackups(tmpName, moved.ID(), "c1", backups)
+	s.requireNoBackups("c1")
+	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
+	s.Nil(operationlock.Get(api.ProjectDefaultName, tmpName))
+}
+
+// TestMoveRenameFailureKeepsBackups checks that the copy keeps the backups when its rename fails after the source delete.
+func (s *instanceMoveTestSuite) TestMoveRenameFailureKeepsBackups() {
+	inst, tmpName, backups, req := s.prepareMove("c1")
+	st := s.d.State()
+
+	s.execSQL("CREATE TRIGGER refuse_final_rename BEFORE UPDATE OF name ON instances WHEN NEW.name = 'c1' BEGIN SELECT RAISE(ABORT, 'Test final rename refused'); END")
+
+	err := migrateInstance(context.Background(), st, inst, req, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(err, "Test final rename refused")
+
+	_, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.True(api.StatusErrorCheck(err, http.StatusNotFound), err)
+
+	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, tmpName)
+	s.Req.NoError(err)
+
+	s.requireMoveBackups(tmpName, moved.ID(), "c1", backups)
+	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
+	s.Nil(operationlock.Get(api.ProjectDefaultName, tmpName))
+}
+
+// allowStoredBackups lets the mock daemon create a stored backup of "c1" and returns a function that creates one.
+func (s *instanceMoveTestSuite) allowStoredBackups(client incus.InstanceServer) func(name string) (incus.Operation, error) {
+	httpClient, err := client.GetHTTPClient()
+	s.Req.NoError(err)
+	httpClient.Timeout = 30 * time.Second
+
+	inst, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+
+	// The backup index needs the instance directory; the mock storage gives no snapshot config, and "none" needs no compressor.
+	s.Req.NoError(os.MkdirAll(inst.Path(), 0o711))
+
+	return func(name string) (incus.Operation, error) {
+		return client.CreateInstanceBackup("c1", api.InstanceBackupsPost{Name: name, InstanceOnly: true, CompressionAlgorithm: "none"})
+	}
+}
+
+// TestMoveSameMemberRefusesBackupCreation checks that stored backups can't be created while a same-member move copies the source.
+func (s *instanceMoveTestSuite) TestMoveSameMemberRefusesBackupCreation() {
+	client := s.setupMoveSource()
+	createBackup := s.allowStoredBackups(client)
+
+	results := make(chan error, 1)
+	s.startFakeMoveTarget(func(_ []byte) {
+		op, err := createBackup("b9")
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err = op.WaitContext(ctx)
+			cancel()
+		}
+
+		results <- err
+	})
+
+	inst, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+
+	err = migrateInstance(context.Background(), s.d.State(), inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(err, "Fake copy refused")
+
+	select {
+	case err := <-results:
+		s.ErrorContains(err, `Instance backups can't be created while the instance is busy running a "move" operation`)
+	case <-time.After(30 * time.Second):
+		s.Req.Fail("Backup creation during the move didn't end")
+	}
+
+	s.requireNoBackups("c1")
+	s.NoFileExists(s.backupPath("c1/b9"))
+
+	// The failed move released the source.
+	op, err := createBackup("b10")
+	s.Req.NoError(err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s.Req.NoError(op.WaitContext(ctx))
+
+	info, err := os.Stat(s.backupPath("c1/b10"))
+	s.Req.NoError(err)
+	s.Positive(info.Size())
+}
+
+// TestMoveSameMemberRefusesActiveBackupCreation checks that a same-member move is refused while a stored backup is created.
+func (s *instanceMoveTestSuite) TestMoveSameMemberRefusesActiveBackupCreation() {
+	client := s.setupMoveSource()
+	createBackup := s.allowStoredBackups(client)
+	st := s.d.State()
+
+	// Hold the creation where it opens its file, after it created its record.
+	fifoPath := s.backupPath("c1/b9")
+	s.Req.NoError(os.MkdirAll(filepath.Dir(fifoPath), 0o700))
+	s.Req.NoError(unix.Mkfifo(fifoPath, 0o600))
+
+	op, err := createBackup("b9")
+	s.Req.NoError(err)
+
+	serverOp, err := operations.OperationGetInternal(op.Get().ID)
+	s.Req.NoError(err)
+
+	defer client.Disconnect()
+
+	// Finish the creation before the suite stops the daemon, also when an assertion fails.
+	finish := sync.OnceValue(func() error {
+		reader, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+
+			_, _ = io.Copy(io.Discard, reader)
+		}()
+
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err = serverOp.Wait(finishCtx)
+		finishCancel()
+
+		_ = reader.Close()
+
+		select {
+		case <-drained:
+		case <-time.After(30 * time.Second):
+			err = errors.Join(err, errors.New("Backup FIFO reader didn't end"))
+		}
+
+		return err
+	})
+
+	defer func() { s.NoError(finish()) }()
+
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer pollCancel()
+
+	s.Req.Eventually(func() bool {
+		var names []string
+		err := st.DB.Cluster.Transaction(pollCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			names, err = tx.GetInstanceBackups(ctx, api.ProjectDefaultName, "c1")
+
+			return err
+		})
+
+		return err == nil && len(names) == 1
+	}, 30*time.Second, 10*time.Millisecond)
+
+	copied := make(chan struct{}, 2)
+	s.startFakeMoveTarget(func(_ []byte) { copied <- struct{}{} })
+
+	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(err, "Instance is busy creating backups")
+	s.Empty(copied)
+
+	s.Req.NoError(finish())
+
+	// The finished creation released the source.
+	err = migrateInstance(context.Background(), st, inst, api.InstancePost{Pool: "poolB", Migration: true}, nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+	s.Req.ErrorContains(err, "Fake copy refused")
+	s.Len(copied, 1)
 }
 
 // updateSnapshotExpiry runs the snapshot expiry update of the API on snap and returns the error of its operation.

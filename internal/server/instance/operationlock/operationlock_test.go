@@ -17,6 +17,17 @@ func reserve(t *testing.T, projectName string, instanceName string) func() {
 	return release
 }
 
+// reserveBackup reserves a stored backup creation and releases it at the end of the test at the latest.
+func reserveBackup(t *testing.T, projectName string, instanceName string) func() {
+	t.Helper()
+
+	release, err := ReserveBackupCreation(projectName, instanceName)
+	require.NoError(t, err)
+	t.Cleanup(release)
+
+	return release
+}
+
 // lock takes an operation lock, or a move lock when action is ActionMove, and releases it at the end of the test at the latest.
 func lock(t *testing.T, projectName string, instanceName string, action Action) *InstanceOperation {
 	t.Helper()
@@ -121,11 +132,90 @@ func TestCreateUnchanged(t *testing.T) {
 	require.Nil(t, Get("p1", "c5"))
 }
 
+// TestBackupCreationAndMove checks that a move and stored backup creations of one instance refuse each other in both orders.
+func TestBackupCreationAndMove(t *testing.T) {
+	// A backup creation refuses a move until it ends.
+	release := reserveBackup(t, "p1", "c6")
+
+	_, err := CreateMove("p1", "c6", nil)
+	require.EqualError(t, err, "Instance is busy creating backups")
+
+	lock(t, "p1", "c7", ActionMove).Done(nil)
+	lock(t, "p2", "c6", ActionMove).Done(nil)
+
+	// Snapshot changes are reported first, and a backup creation doesn't refuse them.
+	snapshotRelease := reserve(t, "p1", "c6")
+
+	_, err = CreateMove("p1", "c6", nil)
+	require.EqualError(t, err, "Instance is busy changing its snapshots")
+
+	snapshotRelease()
+	release()
+
+	// A move refuses backup creations until it's done.
+	move := lock(t, "p1", "c6", ActionMove)
+
+	_, err = ReserveBackupCreation("p1", "c6")
+	require.ErrorIs(t, err, ErrBackupsLocked)
+	require.EqualError(t, err, `Instance backups can't be created while the instance is busy running a "move" operation`)
+
+	reserveBackup(t, "p1", "c7")()
+	reserveBackup(t, "p2", "c6")()
+
+	move.Done(nil)
+
+	reserveBackup(t, "p1", "c6")()
+}
+
+// TestBackupCreationDuringOtherOperations checks that a delete refuses backup creations and other operations don't.
+func TestBackupCreationDuringOtherOperations(t *testing.T) {
+	deleteOp := lock(t, "p1", "c8", ActionDelete)
+
+	_, err := ReserveBackupCreation("p1", "c8")
+	require.ErrorIs(t, err, ErrBackupsLocked)
+	require.EqualError(t, err, `Instance backups can't be created while the instance is busy running a "delete" operation`)
+
+	deleteOp.Done(nil)
+
+	updateOp := lock(t, "p1", "c8", ActionUpdate)
+
+	reserveBackup(t, "p1", "c8")()
+
+	updateOp.Done(nil)
+}
+
+// TestBackupCreationRelease checks that a move waits for every backup creation and that a release counts once.
+func TestBackupCreationRelease(t *testing.T) {
+	first := reserveBackup(t, "p1", "c9")
+	second := reserveBackup(t, "p1", "c9")
+
+	first()
+	first()
+
+	_, err := CreateMove("p1", "c9", nil)
+	require.EqualError(t, err, "Instance is busy creating backups")
+
+	second()
+
+	lock(t, "p1", "c9", ActionMove).Done(nil)
+
+	instanceOperationsLock.Lock()
+	defer instanceOperationsLock.Unlock()
+
+	require.Empty(t, backupCreations)
+}
+
 // TestInvalidNames checks that the new functions refuse empty names like Create.
 func TestInvalidNames(t *testing.T) {
 	_, err := CreateMove("", "c1", nil)
 	require.EqualError(t, err, "Invalid project or instance name")
 
 	_, err = ReserveSnapshotChange("p1", "")
+	require.EqualError(t, err, "Invalid project or instance name")
+
+	_, err = ReserveBackupCreation("", "c1")
+	require.EqualError(t, err, "Invalid project or instance name")
+
+	_, err = ReserveBackupCreation("p1", "")
 	require.EqualError(t, err, "Invalid project or instance name")
 }

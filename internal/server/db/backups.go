@@ -187,6 +187,13 @@ WHERE projects.name=? AND instances.name=?`
 	return result, nil
 }
 
+// MoveInstanceBackups transfers the backups of the source instance to the target instance, keeping their names.
+func (c *ClusterTx) MoveInstanceBackups(ctx context.Context, sourceID int, targetID int) error {
+	_, err := c.tx.ExecContext(ctx, "UPDATE instances_backups SET instance_id=? WHERE instance_id=?", targetID, sourceID)
+
+	return err
+}
+
 // CreateInstanceBackup creates a new backup.
 func (c *ClusterTx) CreateInstanceBackup(ctx context.Context, args InstanceBackup) error {
 	_, err := c.getInstanceBackupID(ctx, args.Name)

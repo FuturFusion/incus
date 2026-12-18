@@ -55,12 +55,18 @@ var ErrNonReusuableSucceeded = errors.New("A matching non-reusable operation has
 // ErrSnapshotsLocked is returned when snapshot changes are refused because the instance is being moved or deleted.
 var ErrSnapshotsLocked = errors.New("Instance snapshots can't be changed")
 
+// ErrBackupsLocked is returned when backup creations are refused because the instance is being moved or deleted.
+var ErrBackupsLocked = errors.New("Instance backups can't be created")
+
 var (
 	instanceOperationsLock sync.Mutex
 	instanceOperations     = make(map[string]*InstanceOperation)
 
 	// snapshotChanges counts the snapshot changes in progress per instance, using the keys of instanceOperations.
 	snapshotChanges = make(map[string]int)
+
+	// backupCreations counts the stored backup creations in progress per instance, using the keys of instanceOperations.
+	backupCreations = make(map[string]int)
 )
 
 // InstanceOperation operation locking.
@@ -90,7 +96,7 @@ func Create(projectName string, instanceName string, apiOp *operations.Operation
 	return createLocked(projectName, instanceName, apiOp, action, createReusuable, reuseExisting)
 }
 
-// CreateMove creates a move operation lock like Create, but also refuses while snapshots of the instance are being changed.
+// CreateMove creates a move lock unless snapshots are changing or stored backups are being created.
 func CreateMove(projectName string, instanceName string, apiOp *operations.Operation) (*InstanceOperation, error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
@@ -99,8 +105,14 @@ func CreateMove(projectName string, instanceName string, apiOp *operations.Opera
 	instanceOperationsLock.Lock()
 	defer instanceOperationsLock.Unlock()
 
-	if snapshotChanges[project.Instance(projectName, instanceName)] > 0 {
+	opKey := project.Instance(projectName, instanceName)
+
+	if snapshotChanges[opKey] > 0 {
 		return nil, errors.New("Instance is busy changing its snapshots")
+	}
+
+	if backupCreations[opKey] > 0 {
+		return nil, errors.New("Instance is busy creating backups")
 	}
 
 	return createLocked(projectName, instanceName, apiOp, ActionMove, false, false)
@@ -108,6 +120,16 @@ func CreateMove(projectName string, instanceName string, apiOp *operations.Opera
 
 // ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move or delete.
 func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName)
+}
+
+// ReserveBackupCreation registers a stored backup creation of the instance and returns its release; refused during a move or delete.
+func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
+	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName)
+}
+
+// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move or delete.
+func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string) (func(), error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
 	}
@@ -119,18 +141,18 @@ func ReserveSnapshotChange(projectName string, instanceName string) (func(), err
 
 	op := instanceOperations[opKey]
 	if op != nil && op.ActionMatch(ActionMove, ActionDelete) {
-		return nil, fmt.Errorf("%w while the instance is busy running a %q operation", ErrSnapshotsLocked, op.action)
+		return nil, fmt.Errorf("%w while the instance is busy running a %q operation", lockedErr, op.action)
 	}
 
-	snapshotChanges[opKey]++
+	counts[opKey]++
 
 	release := sync.OnceFunc(func() {
 		instanceOperationsLock.Lock()
 		defer instanceOperationsLock.Unlock()
 
-		snapshotChanges[opKey]--
-		if snapshotChanges[opKey] <= 0 {
-			delete(snapshotChanges, opKey)
+		counts[opKey]--
+		if counts[opKey] <= 0 {
+			delete(counts, opKey)
 		}
 	})
 

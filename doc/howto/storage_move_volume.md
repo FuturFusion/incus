@@ -71,3 +71,6 @@ To move an instance storage volume to another storage pool, make sure the instan
 Then use the following command to move the instance to a different pool:
 
     incus move <instance_name> --storage <target_pool_name>
+
+Moving a stopped instance to another storage pool on the same member and in the same project preserves its stored backups.
+Wait for stored-backup creation to finish before starting the move.
