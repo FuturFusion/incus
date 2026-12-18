@@ -3048,6 +3048,25 @@ func (b *backend) MigrateInstance(inst instance.Instance, conn io.ReadWriteClose
 		return err
 	}
 
+	qcow2Transfer := dbVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove)
+
+	// QEMU selects the block devices of a running instance by position, so check the chain before the target starts receiving.
+	if qcow2Transfer {
+		parentName, _, _ := api.GetParentAndSnapshotName(inst.Name())
+		parent := inst
+		if inst.IsSnapshot() {
+			parent, err = instance.LoadByProjectAndName(b.state, inst.Project().Name, parentName)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = b.qcow2CheckRunningChain(parent, vol, inst.Project().Name, parentName)
+		if err != nil {
+			return err
+		}
+	}
+
 	args.Name = inst.Name() // Override args.Name to ensure instance volume is sent.
 
 	// Send migration index header frame with volume info and wait for receipt if not doing final sync.
@@ -3093,7 +3112,7 @@ func (b *backend) MigrateInstance(inst instance.Instance, conn io.ReadWriteClose
 		_ = linux.SyncFS(inst.RootfsPath())
 	}
 
-	if dbVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove) {
+	if qcow2Transfer {
 		err = b.qcow2MigrateVolume(b.state, vol, inst.Project().Name, conn, args, op)
 		if err != nil {
 			return err
@@ -4039,6 +4058,11 @@ func (b *backend) RenameInstanceSnapshot(inst instance.Instance, newName string,
 
 	// A running instance keeps its qcow2 snapshots mounted under their name.
 	if running {
+		err = b.qcow2CheckRunningChain(parentInst, snapVol, inst.Project().Name, parentName)
+		if err != nil {
+			return err
+		}
+
 		mountedSnapVol := b.GetVolume(volType, contentType, volStorageName, parentDBVol.Config)
 		err = b.qcow2UnmountRunningSnapshot(mountedSnapVol, op)
 		if err != nil {
@@ -6344,6 +6368,24 @@ func (b *backend) MigrateCustomVolume(projectName string, conn io.ReadWriteClose
 		return fmt.Errorf("Requested snapshots count (%d) doesn't match volume snapshot config count (%d)", len(args.Snapshots), len(args.Info.Config.VolumeSnapshots))
 	}
 
+	volConfig := args.Info.Config.Volume.Config
+	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, volConfig)
+	qcow2Transfer := volConfig["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove)
+
+	// QEMU selects the block devices of a running instance by position, so check the chain before the target starts receiving.
+	if qcow2Transfer {
+		parentName, _, _ := api.GetParentAndSnapshotName(args.Name)
+		inst, _, err := InstanceByVolumeName(b.state, b.name, projectName, parentName, db.StoragePoolVolumeTypeCustom)
+		if err != nil && !errors.Is(err, ErrVolumeNotAttachedToRunningInstance) {
+			return err
+		}
+
+		err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Send migration index header frame with volume info and wait for receipt.
 	resp, err := b.migrationIndexHeaderSend(l, args.IndexHeaderVersion, conn, args.Info)
 	if err != nil {
@@ -6354,9 +6396,7 @@ func (b *backend) MigrateCustomVolume(projectName string, conn io.ReadWriteClose
 		args.Refresh = *resp.Refresh
 	}
 
-	volConfig := args.Info.Config.Volume.Config
-	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, volConfig)
-	if volConfig["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove) {
+	if qcow2Transfer {
 		err = b.qcow2MigrateVolume(b.state, vol, projectName, conn, args, op)
 		if err != nil {
 			return err
@@ -7585,6 +7625,11 @@ func (b *backend) RenameCustomVolumeSnapshot(projectName, volName string, newSna
 		// A running instance keeps its qcow2 snapshots mounted under their name.
 		running = inst != nil
 		if running {
+			err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName)
+			if err != nil {
+				return err
+			}
+
 			mountedVol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, parentVolume.Config)
 			err = b.qcow2UnmountRunningSnapshot(mountedVol, op)
 			if err != nil {
@@ -10046,6 +10091,32 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 	return backingPaths, nil
 }
 
+// qcow2CheckRunningChain refuses while a snapshot deletion of a running instance's qcow2 volume is unfinished, as it shifted the chain positions QEMU selects block devices by.
+func (b *backend) qcow2CheckRunningChain(inst instance.Instance, vol drivers.Volume, projectName string, volName string) error {
+	if inst == nil || !inst.IsRunning() {
+		return nil
+	}
+
+	volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
+	if err != nil {
+		return err
+	}
+
+	for _, snap := range volSnaps {
+		snapVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snap.Name, vol.Type()), nil)
+		exists, err := b.driver.HasVolume(snapVol)
+		if err != nil {
+			return err
+		}
+
+		if !exists {
+			return fmt.Errorf("Cannot use live qcow2 volume %q while the deletion of snapshot %q is unfinished, retry its deletion first", volName, snap.Name)
+		}
+	}
+
+	return nil
+}
+
 // qcow2BlockIndexes returns the position of each snapshot of a qcow2 volume in its block chain, oldest first,
 // along with the position of the volume itself.
 func (b *backend) qcow2BlockIndexes(vol drivers.Volume, projectName string, volName string) (map[string]int, int, error) {
@@ -10576,6 +10647,12 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 		}
 
 		defer unlock()
+	}
+
+	// QEMU selects the block devices of a running instance by position.
+	err = b.qcow2CheckRunningChain(inst, vol, projectName, dbVol.Name)
+	if err != nil {
+		return err
 	}
 
 	getDiskPath := func(v drivers.Volume, blockIndex int) (string, func(), error) {
