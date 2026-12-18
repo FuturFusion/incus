@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"net/http"
@@ -695,6 +696,40 @@ func (d *common) expandConfig() error {
 	return nil
 }
 
+// setEphemeral updates only the ephemeral flag in the database and this instance.
+func (d *common) setEphemeral(ephemeral bool) error {
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		object, err := dbCluster.GetInstance(ctx, tx.Tx(), d.project.Name, d.name)
+		if err != nil {
+			return err
+		}
+
+		object.Ephemeral = ephemeral
+
+		return dbCluster.UpdateInstance(ctx, tx.Tx(), d.project.Name, d.name, *object)
+	})
+	if err != nil {
+		return fmt.Errorf("Failed to update ephemeral flag in database: %w", err)
+	}
+
+	d.ephemeral = ephemeral
+	return nil
+}
+
+// restoreEphemeral restores the flag and refreshes the backup without changing the caller's result.
+func (d *common) restoreEphemeral(inst instance.Instance, ephemeral bool) {
+	err := d.setEphemeral(ephemeral)
+	if err != nil {
+		d.logger.Warn("Failed to restore ephemeral flag", logger.Ctx{"err": err})
+		return
+	}
+
+	err = inst.UpdateBackupFile()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		d.logger.Warn("Failed to update backup file after restoring ephemeral flag", logger.Ctx{"err": err})
+	}
+}
+
 // restartCommon handles the common part of instance restarts.
 func (d *common) restartCommon(inst instance.Instance, timeout time.Duration) error {
 	// Setup a new operation for the stop/shutdown phase.
@@ -718,28 +753,14 @@ func (d *common) restartCommon(inst instance.Instance, timeout time.Duration) er
 
 	if ephemeral {
 		// Unset ephemeral flag
-		args := db.InstanceArgs{
-			Architecture: inst.Architecture(),
-			Config:       inst.LocalConfig(),
-			Description:  inst.Description(),
-			Devices:      inst.LocalDevices(),
-			Ephemeral:    false,
-			Profiles:     inst.Profiles(),
-			Project:      inst.Project().Name,
-			Type:         inst.Type(),
-			Snapshot:     inst.IsSnapshot(),
-		}
-
-		err := inst.Update(args, false)
+		err := d.setEphemeral(false)
 		if err != nil {
+			op.Done(err)
 			return err
 		}
 
 		// On function return, set the flag back on
-		defer func() {
-			args.Ephemeral = ephemeral
-			_ = inst.Update(args, false)
-		}()
+		defer d.restoreEphemeral(inst, ephemeral)
 	}
 
 	if timeout == 0 {

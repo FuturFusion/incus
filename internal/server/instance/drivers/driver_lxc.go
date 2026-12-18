@@ -4478,29 +4478,14 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		ephemeral := d.IsEphemeral()
 		if ephemeral {
 			// Unset ephemeral flag.
-			args := db.InstanceArgs{
-				Architecture: d.Architecture(),
-				Config:       d.LocalConfig(),
-				Description:  d.Description(),
-				Devices:      d.LocalDevices(),
-				Ephemeral:    false,
-				Profiles:     d.Profiles(),
-				Project:      d.Project().Name,
-				Type:         d.Type(),
-				Snapshot:     d.IsSnapshot(),
-			}
-
-			err := d.Update(args, false)
+			err := d.setEphemeral(false)
 			if err != nil {
 				op.Done(err)
 				return err
 			}
 
 			// On function return, set the flag back on.
-			defer func() {
-				args.Ephemeral = ephemeral
-				_ = d.Update(args, false)
-			}()
+			defer d.restoreEphemeral(d, ephemeral)
 		}
 
 		// This will unmount the container storage.
