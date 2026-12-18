@@ -148,7 +148,7 @@ func diskHasLimitsConfig(dev deviceConfig.Device) bool {
 	return false
 }
 
-// diskLimitClear marks the throttle components that a live update removes.
+// diskLimitClear marks the throttle components that a live update or removal clears.
 type diskLimitClear struct {
 	readBps   bool
 	readIops  bool
@@ -2954,6 +2954,20 @@ func (d *disk) Stop() (*deviceConfig.RunConfig, error) {
 	// The disk device doesn't exist do nothing.
 	if !util.PathExists(devPath) {
 		return nil, nil
+	}
+
+	// A live removal leaves this disk's throttle in place, so rewrite the limits of the remaining disks.
+	removed, err := diskLimitsRemoved(d.config, d.inst.ExpandedDevices()[d.name])
+	if err == nil && removed != (diskLimitClear{}) {
+		limitsConf := deviceConfig.RunConfig{}
+		err = d.generateLimits(&limitsConf, removed)
+		if err == nil {
+			runConf.CGroups = limitsConf.CGroups
+		}
+	}
+
+	if err != nil {
+		d.logger.Warn("Failed to recompute disk I/O limits after removal", logger.Ctx{"err": err})
 	}
 
 	// Request an unmount of the device inside the instance.
