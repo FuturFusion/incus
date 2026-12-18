@@ -1128,7 +1128,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 				return err
 			}
 
-			err = instanceShutdownOrForceStop(s, inst, "cluster move")
+			err = nearLiveStopInstance(s, inst, "cluster move")
 			if err != nil {
 				return err
 			}
@@ -1148,7 +1148,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 				return err
 			}
 
-			// Prevent target instance start at this moment.
+			// Keep the power marker out of the migration request.
 			delete(targetInstInfo.Config, "volatile.last_state.power")
 		}
 

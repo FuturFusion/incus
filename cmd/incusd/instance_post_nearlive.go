@@ -10,6 +10,7 @@ import (
 	incus "github.com/lxc/incus/v7/client"
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
 	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
@@ -281,6 +282,22 @@ func nearLiveMigrationSupported(s *state.State, inst instance.Instance, req api.
 	return nil
 }
 
+// nearLiveStopInstance stops the instance for the final transfer and keeps it marked as running for recovery.
+func nearLiveStopInstance(s *state.State, inst instance.Instance, during string) error {
+	err := instanceShutdownOrForceStop(s, inst, during)
+	if err != nil {
+		return err
+	}
+
+	// The stop hook recorded the instance as stopped.
+	err = inst.VolatileSet(map[string]string{"volatile.last_state.power": instance.PowerStateRunning})
+	if err != nil {
+		logger.Warn("Failed to set instance state to RUNNING", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+	}
+
+	return nil
+}
+
 // runNearLiveCopyRound performs a single copy of the instance onto the target member.
 func runNearLiveCopyRound(ctx context.Context, s *state.State, inst instance.Instance, target incus.InstanceServer, targetName string, targetInstInfo *api.Instance, sourceMemberInfo *db.NodeInfo, sharedDisks []string, final bool, refresh bool, op *operations.Operation, progressHandler func(newOp api.Operation)) error {
 	instPut := targetInstInfo.Writable()
@@ -493,7 +510,7 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	}
 
 	// Stop the instance for the final transfer.
-	err = instanceShutdownOrForceStop(s, inst, "near-live migration")
+	err = nearLiveStopInstance(s, inst, "near-live migration")
 	if err != nil {
 		return err
 	}
@@ -557,6 +574,19 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	err = renameOp.Wait()
 	if err != nil {
 		return fmt.Errorf("Failed renaming instance copy on target member: %w", err)
+	}
+
+	// The copy is the instance now, keep it marked as running until it's started.
+	err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := dbCluster.GetInstanceID(ctx, tx.Tx(), projectName, instName)
+		if err != nil {
+			return err
+		}
+
+		return tx.UpdateInstancePowerState(int(id), instance.PowerStateRunning)
+	})
+	if err != nil {
+		l.Warn("Failed to set instance state to RUNNING on target member", logger.Ctx{"err": err})
 	}
 
 	l.Debug("Starting instance on target member")
