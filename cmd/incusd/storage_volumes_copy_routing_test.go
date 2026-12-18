@@ -61,73 +61,88 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		poolIDs[name] = id
 	}
 
+	// A pool of a local driver keeps pulling from the member the client named.
+	_, err := dbStoragePoolCreateAndUpdateCache(ctx, s.d.State(), "dirpool", "", "dir", map[string]string{"source": s.T().TempDir()})
+	require.NoError(err)
+
 	type capturedRequest struct {
-		path string
-		body []byte
-		err  error
+		member string
+		path   string
+		body   []byte
+		err    error
 	}
 
 	const sentinel = "volume-copy-routing-captured"
+	const memberName = "member2"
+	const thirdName = "member3"
 	requests := make(chan capturedRequest, 16)
 	stop := make(chan struct{})
-	mux := http.NewServeMux()
 	reply := func(w http.ResponseWriter, code int, body api.ResponseRaw) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(body)
 	}
 
-	mux.HandleFunc("GET /1.0", func(w http.ResponseWriter, _ *http.Request) {
-		reply(w, http.StatusOK, api.ResponseRaw{
-			Type:       api.SyncResponse,
-			Status:     api.Success.String(),
-			StatusCode: int(api.Success),
-			Metadata:   api.Server{ServerUntrusted: api.ServerUntrusted{APIExtensions: version.APIExtensions}},
-		})
-	})
-
 	upgrader := websocket.Upgrader{HandshakeTimeout: 5 * time.Second}
-	mux.HandleFunc("GET /1.0/events", func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
+	newMember := func(name string) *httptest.Server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /1.0", func(w http.ResponseWriter, _ *http.Request) {
+			reply(w, http.StatusOK, api.ResponseRaw{
+				Type:       api.SyncResponse,
+				Status:     api.Success.String(),
+				StatusCode: int(api.Success),
+				Metadata:   api.Server{ServerUntrusted: api.ServerUntrusted{APIExtensions: version.APIExtensions}},
+			})
+		})
+
+		mux.HandleFunc("GET /1.0/events", func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+
+			defer conn.Close()
+			<-stop
+		})
+
+		capture := func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			requests <- capturedRequest{member: name, path: r.URL.Path, body: body, err: err}
+			reply(w, http.StatusConflict, api.ResponseRaw{Type: api.ErrorResponse, Code: http.StatusConflict, Error: sentinel})
 		}
 
-		defer conn.Close()
-		<-stop
-	})
-
-	capture := func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-		requests <- capturedRequest{path: r.URL.Path, body: body, err: err}
-		reply(w, http.StatusConflict, api.ResponseRaw{Type: api.ErrorResponse, Code: http.StatusConflict, Error: sentinel})
+		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes", capture)
+		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes/{type}/{name}", capture)
+		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes/{type}/{name}/snapshots/{snapshot}", capture)
+		server := httptest.NewUnstartedServer(mux)
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{s.d.endpoints.NetworkCert().KeyPair()}}
+		server.Config.ReadHeaderTimeout = 5 * time.Second
+		server.StartTLS()
+		return server
 	}
 
-	mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes", capture)
-	mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes/{type}/{name}", capture)
-	server := httptest.NewUnstartedServer(mux)
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{s.d.endpoints.NetworkCert().KeyPair()}}
-	server.Config.ReadHeaderTimeout = 5 * time.Second
-	server.StartTLS()
+	servers := map[string]*httptest.Server{memberName: newMember(memberName), thirdName: newMember(thirdName)}
 	defer func() {
 		close(stop)
-		server.Close()
+		for _, server := range servers {
+			server.Close()
+		}
 	}()
 
-	const memberName = "member2"
-	address := server.Listener.Addr().String()
 	var localName string
-	var memberID int64
-	err := s.d.State().DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+	memberIDs := map[string]int64{}
+	err = s.d.State().DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 		localName, err = tx.GetLocalNodeName(ctx)
 		if err != nil {
 			return err
 		}
 
-		memberID, err = tx.CreateNode(memberName, address)
-		if err != nil {
-			return err
+		for _, name := range []string{memberName, thirdName} {
+			memberIDs[name], err = tx.CreateNode(name, servers[name].Listener.Addr().String())
+			if err != nil {
+				return err
+			}
 		}
 
 		for _, name := range []string{"attached", "free", "existing", "local-attached"} {
@@ -181,38 +196,48 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 
 	st := s.d.State()
 	inject := func(_ api.Event, _ events.EventSource) {}
-	setOnline := func(online bool) {
-		serverCluster.EventsUpdateListeners(st, map[int64]cowsqldb.HeartbeatMember{
-			memberID: {
-				ID:      memberID,
-				Name:    memberName,
-				Address: address,
-				Online:  online,
-			},
-		}, inject)
+
+	// Register both fake members, with the named one marked unavailable.
+	setListeners := func(unavailable string) {
+		members := map[int64]cowsqldb.HeartbeatMember{}
+		for name, id := range memberIDs {
+			members[id] = cowsqldb.HeartbeatMember{ID: id, Name: name, Address: servers[name].Listener.Addr().String(), Online: name != unavailable}
+		}
+
+		serverCluster.EventsUpdateListeners(st, members, inject)
 	}
 
-	waitForMember := func() error {
-		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		return serverCluster.EventListenerWait(waitCtx, address)
+	waitForMembers := func() error {
+		for _, server := range servers {
+			waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := serverCluster.EventListenerWait(waitCtx, server.Listener.Addr().String())
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
 	}
 
 	defer func() {
 		serverCluster.EventsUpdateListeners(st, map[int64]cowsqldb.HeartbeatMember{}, inject)
 	}()
 
-	setOnline(true)
-	require.NoError(waitForMember())
+	setListeners("")
+	require.NoError(waitForMembers())
 
 	cases := []struct {
 		name        string
 		pool        string
+		srcPool     string
 		source      string
+		sourceType  string
 		location    string
+		omitType    bool
 		target      bool
 		refresh     bool
-		unavailable bool
+		unavailable string
 		want        string
 		wantLoc     string
 	}{
@@ -222,12 +247,32 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		{name: "cli-pull-other-pool", pool: "shared2", location: localName, want: "pull"},
 		{name: "cli-pull-local-target", location: localName, target: true, want: "pull"},
 		{name: "api-pull-local-target", target: true, want: "pull"},
-		{name: "explicit-other-member", location: memberName, want: "pull", wantLoc: memberName},
 		{name: "not-attached-elsewhere", source: "free", location: localName, want: "local"},
 		{name: "receiver-local-attachment", source: "local-attached", want: "local"},
 		{name: "snapshot", source: "attached/snap0", location: localName, want: "local"},
-		{name: "cli-member-unavailable", location: localName, unavailable: true, want: "local"},
-		{name: "api-member-unavailable", unavailable: true, want: "error"},
+		{name: "cli-member-unavailable", location: localName, unavailable: memberName, want: "local"},
+		{name: "api-member-unavailable", unavailable: memberName, want: "error"},
+
+		// A shared volume copy that names another member is routed like one that names this member.
+		{name: "explicit-attachment-member", location: memberName, want: "forward"},
+		{name: "dt-third", location: thirdName, target: true, want: "pull"},
+		{name: "dt-local-attachment", source: "local-attached", location: thirdName, target: true, want: "local"},
+		{name: "dt-free", source: "free", location: thirdName, target: true, want: "local"},
+		{name: "explicit-free", source: "free", location: memberName, want: "local"},
+		{name: "explicit-attached-third", location: thirdName, want: "forward"},
+		{name: "other-pool-third", pool: "shared2", location: thirdName, want: "pull"},
+		{name: "explicit-refresh", location: thirdName, refresh: true, want: "forward"},
+		{name: "explicit-free-refresh", source: "free", location: thirdName, refresh: true, want: "local"},
+		{name: "implicit-copy", location: thirdName, omitType: true, want: "forward"},
+		{name: "snapshot-third", source: "attached/snap0", location: thirdName, want: "forward"},
+		{name: "snapshot-third-target", source: "attached/snap0", location: thirdName, target: true, want: "pull"},
+		{name: "attachment-member-unavailable", location: thirdName, unavailable: memberName, want: "local"},
+		{name: "named-member-unavailable", source: "free", location: thirdName, unavailable: thirdName, want: "local"},
+
+		// A local pool volume, or a request that is not a copy, is still pulled from the member the client named.
+		{name: "dir-source-explicit-other", srcPool: "dirpool", source: "dirvol", location: memberName, want: "pull", wantLoc: memberName},
+		{name: "migration-explicit-other", sourceType: "migration", location: memberName, want: "pull", wantLoc: memberName},
+		{name: "unknown-member", source: "free", location: "nosuchmember", want: "notfound"},
 	}
 
 	for _, tc := range cases {
@@ -235,13 +280,20 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			require := s.Require()
 			require.Empty(requests)
 
-			if tc.unavailable {
+			// Drop what a failed row left behind, so that each row is judged on its own.
+			defer func() {
+				for len(requests) > 0 {
+					<-requests
+				}
+			}()
+
+			if tc.unavailable != "" {
 				defer func() {
-					setOnline(true)
-					require.NoError(waitForMember())
+					setListeners("")
+					require.NoError(waitForMembers())
 				}()
 
-				setOnline(false)
+				setListeners(tc.unavailable)
 			}
 
 			pool := tc.pool
@@ -249,9 +301,23 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				pool = "shared"
 			}
 
+			srcPool := tc.srcPool
+			if srcPool == "" {
+				srcPool = "shared"
+			}
+
 			source := tc.source
 			if source == "" {
 				source = "attached"
+			}
+
+			srcType := tc.sourceType
+			if srcType == "" {
+				srcType = "copy"
+			}
+
+			if tc.omitType {
+				srcType = ""
 			}
 
 			payload := api.StorageVolumesPost{
@@ -263,9 +329,9 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				Type:        "custom",
 				ContentType: "filesystem",
 				Source: api.StorageVolumeSource{
-					Type:                "copy",
+					Type:                srcType,
 					Name:                source,
-					Pool:                "shared",
+					Pool:                srcPool,
 					Location:            tc.location,
 					VolumeOnly:          true,
 					Refresh:             tc.refresh,
@@ -320,6 +386,8 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				wantCode = http.StatusOK
 			case "error":
 				wantCode = http.StatusInternalServerError
+			case "notfound":
+				wantCode = http.StatusNotFound
 			}
 
 			require.Equal(wantCode, resp.Code())
@@ -330,9 +398,15 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			var result api.Response
 			err = json.Unmarshal(recorder.Body.Bytes(), &result)
 			require.NoError(err)
-			if tc.want == "error" {
+			switch tc.want {
+			case "error":
 				require.Equal(http.StatusInternalServerError, recorder.Code)
 				require.Equal("Target cluster member is unavailable", result.Error)
+				require.Empty(requests)
+				return
+			case "notfound":
+				require.Equal(http.StatusNotFound, recorder.Code)
+				require.Equal("Cluster member not found", result.Error)
 				require.Empty(requests)
 				return
 			}
@@ -342,6 +416,7 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			require.Len(requests, 1)
 			captured := <-requests
 			require.NoError(captured.err)
+			require.Equal(memberName, captured.member)
 
 			switch tc.want {
 			case "forward":
@@ -349,16 +424,27 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				var forwarded api.StorageVolumesPost
 				err = json.Unmarshal(captured.body, &forwarded)
 				require.NoError(err)
+				payload.Source.Type = "copy"
 				payload.Source.Location = ""
 				require.Equal(payload, forwarded)
 			case "pull":
-				require.Equal("/1.0/storage-pools/shared/volumes/custom/attached", captured.path)
+				parent, snapshot, isSnapshot := api.GetParentAndSnapshotName(source)
+				if isSnapshot {
+					require.Equal(fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/snapshots/%s", srcPool, parent, snapshot), captured.path)
+					var pull api.StorageVolumeSnapshotPost
+					err = json.Unmarshal(captured.body, &pull)
+					require.NoError(err)
+					require.Equal(api.StorageVolumeSnapshotPost{Name: snapshot, Migration: true}, pull)
+					return
+				}
+
+				require.Equal(fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s", srcPool, source), captured.path)
 				var pull api.StorageVolumePost
 				err = json.Unmarshal(captured.body, &pull)
 				require.NoError(err)
 				require.Equal(api.StorageVolumePost{
 					Name:       source,
-					Pool:       "shared",
+					Pool:       srcPool,
 					Migration:  true,
 					VolumeOnly: true,
 					Source:     api.StorageVolumeSource{Location: tc.wantLoc},

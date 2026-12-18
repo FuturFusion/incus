@@ -953,9 +953,15 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// A request with a source volume is a copy even when the source type is omitted.
+	if req.Source.Type == "" && req.Source.Name != "" {
+		req.Source.Type = "copy"
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
+	var sharedCopy bool
 
 	if s.ServerClustered && (req.Source.Location != "" && serverName != req.Source.Location) {
 		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -966,22 +972,36 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 			nodeAddress = nodeInfo.Address
 
-			return nil
+			if req.Source.Type != "copy" {
+				return nil
+			}
+
+			srcPoolName := req.Source.Pool
+			if srcPoolName == "" {
+				srcPoolName = poolName
+			}
+
+			srcPoolID, err := tx.GetStoragePoolID(ctx, srcPoolName)
+			if err != nil {
+				return err
+			}
+
+			sharedCopy, err = tx.IsRemoteStorage(ctx, srcPoolID)
+
+			return err
 		})
 		if err != nil {
 			return response.SmartError(err)
 		}
 
-		if nodeAddress == "" {
-			return response.BadRequest(errors.New("The source is currently offline"))
+		// A shared volume has no owning member, so route it like a copy naming this member.
+		if !sharedCopy {
+			if nodeAddress == "" {
+				return response.BadRequest(errors.New("The source is currently offline"))
+			}
+
+			return clusterCopyCustomVolumeInternal(s, r, nodeAddress, projectName, poolName, &req)
 		}
-
-		return clusterCopyCustomVolumeInternal(s, r, nodeAddress, projectName, poolName, &req)
-	}
-
-	// A request with a source volume is a copy even when the source type is omitted.
-	if req.Source.Type == "" && req.Source.Name != "" {
-		req.Source.Type = "copy"
 	}
 
 	switch req.Source.Type {
@@ -1012,9 +1032,9 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		// A volume attached to an instance on another member may be locked by it, so copy it through that member, also when the client named this member.
+		// A volume attached to an instance on another member may be locked by it, so copy it through that member, also when the client named a member.
 		_, _, srcIsSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
-		if s.ServerClustered && (req.Source.Location == "" || req.Source.Location == serverName) && !srcIsSnapshot {
+		if s.ServerClustered && (sharedCopy || ((req.Source.Location == "" || req.Source.Location == serverName) && !srcIsSnapshot)) {
 			srcPool, err := storagePools.LoadByName(s, srcPoolName)
 			if err != nil {
 				return response.SmartError(err)
@@ -1027,7 +1047,7 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 						return response.SmartError(err)
 					}
 
-					// The client named this member, so preserve local copying if attachment routing fails.
+					// The client named a member, so preserve local copying if attachment routing fails.
 					logger.Warn("Failed routing custom volume copy through its attached member, copying locally", logger.Ctx{"project": srcProjectName, "pool": srcPoolName, "volume": req.Source.Name, "err": err})
 				}
 
