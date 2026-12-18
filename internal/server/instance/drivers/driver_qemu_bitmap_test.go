@@ -1,0 +1,1103 @@
+package drivers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
+	"github.com/lxc/incus/v7/internal/server/db"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
+	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+)
+
+type bug107Node struct {
+	name       string
+	driver     string
+	file       string
+	protocol   string
+	backing    string
+	dataFile   string
+	readOnly   bool
+	bitmap     bool
+	persistent bool
+	damaged    bool
+}
+
+type bug107Action struct {
+	Type string `json:"type"`
+	Data struct {
+		Node    string `json:"node"`
+		Overlay string `json:"overlay"`
+	} `json:"data"`
+}
+
+type bug107Arguments struct {
+	Node     string           `json:"node"`
+	Overlay  string           `json:"overlay"`
+	NodeName string           `json:"node-name"`
+	Device   string           `json:"device"`
+	Top      string           `json:"top-node"`
+	Base     string           `json:"base-node"`
+	JobID    string           `json:"job-id"`
+	ID       string           `json:"id"`
+	Options  []map[string]any `json:"options"`
+	Actions  []bug107Action   `json:"actions"`
+}
+
+type bug107Command struct {
+	Execute   string          `json:"execute"`
+	Arguments bug107Arguments `json:"arguments"`
+	ID        json.RawMessage `json:"id"`
+}
+
+type bug107Job struct {
+	top    string
+	base   string
+	status string
+	ready  bool
+	err    string
+}
+
+// bug107Monitor models the supplied QEMU measurements M1 through M7.
+type bug107Monitor struct {
+	mu                   sync.Mutex
+	nodes                map[string]*bug107Node
+	jobs                 map[string]*bug107Job
+	fdsets               []qmp.FdsetInfo
+	commands             []bug107Command
+	failReopen           bool
+	readOnlyOnParameters string
+	reverseNodeOrder     bool
+}
+
+func newBug107Fixture(t *testing.T) (*qemu, *bug107Monitor) {
+	t.Helper()
+
+	// A runtime directory of its own keeps the monitor socket path short and the cached monitor apart.
+	dir, err := os.MkdirTemp("", "b107")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("INCUS_DIR", dir)
+
+	d := &qemu{common: common{
+		name:            "v",
+		project:         api.Project{Name: "default"},
+		logger:          logger.AddContext(logger.Ctx{}),
+		expandedConfig:  map[string]string{"limits.memory": "1GiB"},
+		expandedDevices: deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "test"}},
+		state:           &state.State{},
+	}}
+	model := &bug107Monitor{
+		nodes: map[string]*bug107Node{},
+		jobs:  map[string]*bug107Job{},
+	}
+
+	err = os.MkdirAll(filepath.Dir(d.monitorPath()), 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("unix", d.monitorPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+
+		defer func() { _ = conn.Close() }()
+		done <- model.serve(conn)
+	}()
+
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		// Disconnect on purpose, so no shutdown event gets handled.
+		monitor.Disconnect()
+
+		_ = listener.Close()
+		err := <-done
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+
+	return d, model
+}
+
+func (m *bug107Monitor) serve(conn net.Conn) error {
+	encoder := json.NewEncoder(conn)
+	decoder := json.NewDecoder(conn)
+	err := encoder.Encode(map[string]any{
+		"QMP": map[string]any{
+			"version": map[string]any{
+				"qemu":    map[string]int{"major": 10, "minor": 0, "micro": 13},
+				"package": "",
+			},
+			"capabilities": []string{"oob"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	for {
+		var command bug107Command
+		err = decoder.Decode(&command)
+		if err != nil {
+			return err
+		}
+
+		m.mu.Lock()
+		m.commands = append(m.commands, command)
+		result, commandErr := m.handle(command)
+		m.mu.Unlock()
+
+		response := map[string]any{"id": command.ID}
+		if commandErr != nil {
+			response["error"] = map[string]string{"class": "GenericError", "desc": commandErr.Error()}
+		} else {
+			response["return"] = result
+		}
+
+		err = encoder.Encode(response)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// addDisk is called while holding the model lock.
+func (m *bug107Monitor) addDisk(name string, protocolDriver string) *bug107Node {
+	number := len(m.nodes) + 1
+	protocol := fmt.Sprintf("#block%d", number)
+	file := fmt.Sprintf("/dev/fdset/%d", number)
+	m.nodes[protocol] = &bug107Node{name: protocol, driver: protocolDriver, file: file}
+	node := &bug107Node{name: name, driver: "qcow2", protocol: protocol, file: file}
+	m.nodes[name] = node
+	return node
+}
+
+func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
+	node, exists := m.nodes[nodeName]
+	if !exists {
+		return fmt.Errorf("Unknown snapshot node %q", nodeName)
+	}
+
+	overlay, exists := m.nodes[overlayName]
+	if !exists {
+		return fmt.Errorf("Unknown snapshot overlay %q", overlayName)
+	}
+
+	overlay.backing = nodeName
+	if node.bitmap && node.persistent {
+		node.damaged = true
+	}
+
+	return nil
+}
+
+func (m *bug107Monitor) finish(job *bug107Job) {
+	for _, node := range m.nodes {
+		if node.backing == job.top {
+			node.backing = job.base
+		}
+	}
+}
+
+func (m *bug107Monitor) handle(command bug107Command) (any, error) {
+	args := command.Arguments
+	switch command.Execute {
+	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "change-backing-file", "set-action":
+		return map[string]any{}, nil
+	case "add-fd":
+		return map[string]int{"fdset-id": 99, "fd": 7}, nil
+	case "blockdev-add":
+		_, exists := m.nodes[args.NodeName]
+		if exists {
+			return nil, fmt.Errorf("Duplicate node name %q", args.NodeName)
+		}
+
+		m.addDisk(args.NodeName, "file")
+		return map[string]any{}, nil
+	case "ringbuf-read":
+		return "", nil
+	case "query-status":
+		return map[string]string{"status": "shutdown"}, nil
+	case "migrate-set-parameters":
+		if m.readOnlyOnParameters != "" {
+			m.nodes[m.readOnlyOnParameters].readOnly = true
+		}
+
+		return map[string]any{}, nil
+	case "query-fdsets":
+		return m.fdsets, nil
+	case "query-named-block-nodes":
+		// List the nodes in a fixed order, so tests can check both orders.
+		names := slices.Sorted(maps.Keys(m.nodes))
+		if m.reverseNodeOrder {
+			slices.Reverse(names)
+		}
+
+		result := []map[string]any{}
+		for _, name := range names {
+			node := m.nodes[name]
+			data := map[string]any{"extended-l2": false}
+			if node.dataFile != "" {
+				data["data-file"] = "header-name-is-not-the-runtime-child"
+			}
+
+			bitmaps := []qmp.BlockDirtyInfo{}
+			if node.bitmap {
+				bitmaps = append(bitmaps, qmp.BlockDirtyInfo{Name: "b0", Persistent: node.persistent, Recording: true})
+			}
+
+			file := node.file
+			if node.driver == "qcow2" {
+				file = fmt.Sprintf("json:{\"file\":{\"filename\":%q}}", file)
+			}
+
+			result = append(result, map[string]any{
+				"node-name":     node.name,
+				"drv":           node.driver,
+				"ro":            node.readOnly,
+				"file":          file,
+				"dirty-bitmaps": bitmaps,
+				"image": map[string]any{
+					"virtual-size":    64 * 1024 * 1024,
+					"cluster-size":    65536,
+					"format-specific": map[string]any{"data": data},
+				},
+			})
+		}
+
+		return result, nil
+	case "transaction":
+		for _, action := range args.Actions {
+			if action.Type != "blockdev-snapshot" {
+				return nil, fmt.Errorf("Unexpected transaction action %q", action.Type)
+			}
+
+			err := m.snapshot(action.Data.Node, action.Data.Overlay)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return map[string]any{}, nil
+	case "blockdev-snapshot":
+		err := m.snapshot(args.Node, args.Overlay)
+		return map[string]any{}, err
+	case "blockdev-reopen":
+		if m.failReopen {
+			return nil, errors.New("Injected reopen failure")
+		}
+
+		for _, options := range args.Options {
+			name := fmt.Sprint(options["node-name"])
+			node, exists := m.nodes[name]
+			if !exists {
+				return nil, fmt.Errorf("Unknown reopen node %q", name)
+			}
+
+			readOnly, ok := options["read-only"].(bool)
+			if !ok || readOnly {
+				return nil, errors.New("Expected a read-write reopen")
+			}
+
+			if node.dataFile != "" && options["data-file"] != node.dataFile {
+				return nil, errors.New("Missing runtime data-file child")
+			}
+		}
+
+		for _, options := range args.Options {
+			name := fmt.Sprint(options["node-name"])
+			m.nodes[name].readOnly = false
+			m.nodes[name].damaged = false
+		}
+
+		return map[string]any{}, nil
+	case "block-commit":
+		top := args.Top
+		if top == "" {
+			top = args.Device
+		}
+
+		base := args.Base
+		if base == "" {
+			base = args.Device
+			for m.nodes[base].backing != "" {
+				base = m.nodes[base].backing
+			}
+		}
+
+		node := m.nodes[base]
+		if node.readOnly {
+			node.readOnly = false
+			node.damaged = false
+		}
+
+		job := &bug107Job{top: top, base: base, status: "concluded"}
+		if node.damaged {
+			job.err = "Operation not permitted"
+		} else if top == args.Device {
+			job.status = "ready"
+			job.ready = true
+		} else {
+			m.finish(job)
+		}
+
+		m.jobs[args.JobID] = job
+		return map[string]any{}, nil
+	case "query-block-jobs":
+		result := []map[string]any{}
+		for id, job := range m.jobs {
+			result = append(result, map[string]any{
+				"device": id,
+				"status": job.status,
+				"ready":  job.ready,
+				"error":  job.err,
+			})
+		}
+
+		return result, nil
+	case "job-complete":
+		job := m.jobs[args.ID]
+		job.status = "concluded"
+		job.ready = false
+		m.finish(job)
+		return map[string]any{}, nil
+	case "job-dismiss":
+		delete(m.jobs, args.ID)
+		return map[string]any{}, nil
+	case "blockdev-del":
+		delete(m.nodes, args.NodeName)
+		return map[string]any{}, nil
+	default:
+		return nil, fmt.Errorf("Unexpected QMP command %q", command.Execute)
+	}
+}
+
+func bug107Commands(commands []bug107Command, name string) []bug107Command {
+	result := []bug107Command{}
+	for _, command := range commands {
+		if command.Execute == name {
+			result = append(result, command)
+		}
+	}
+
+	return result
+}
+
+func bug107Options(nodeName string, protocol string, dataFile string) map[string]any {
+	options := map[string]any{
+		"driver":        "qcow2",
+		"node-name":     nodeName,
+		"read-only":     false,
+		"discard":       "unmap",
+		"file":          protocol,
+		"backing":       nil,
+		"l2-cache-size": float64(65536),
+	}
+
+	if dataFile == "" {
+		options["discard-no-unref"] = true
+	} else {
+		options["data-file"] = dataFile
+	}
+
+	return options
+}
+
+func TestBug107DeleteSnapshotReopensPersistentBitmaps(t *testing.T) {
+	cases := []struct {
+		name         string
+		bitmap       bool
+		persistent   bool
+		readOnly     bool
+		intermediate bool
+	}{
+		{name: "persistent-active", bitmap: true, persistent: true},
+		{name: "persistent-intermediate", bitmap: true, persistent: true, intermediate: true},
+		{name: "none"},
+		{name: "transient", bitmap: true},
+		{name: "read-only", bitmap: true, persistent: true, readOnly: true},
+		{name: "unconditional-post-commit", intermediate: true},
+	}
+
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			root := d.blockNodeName("root")
+			first := qcow2OverlayName(root, 1)
+			second := qcow2OverlayName(root, 2)
+
+			model.mu.Lock()
+			base := model.addDisk(root, "host_device")
+			base.bitmap = test.bitmap
+			base.persistent = test.persistent
+			base.readOnly = test.readOnly
+			model.addDisk(first, "host_device")
+			if test.intermediate {
+				model.addDisk(second, "host_device")
+			}
+
+			model.mu.Unlock()
+
+			err := d.SwitchQcow2Snapshots([]instance.Qcow2SnapshotSwitch{{Node: root, Overlay: first}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if test.intermediate {
+				err = d.SwitchQcow2Snapshots([]instance.Qcow2SnapshotSwitch{{Node: first, Overlay: second}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err = d.DeleteQcow2Snapshot("root", 0, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			model.mu.Lock()
+			defer model.mu.Unlock()
+			repaired := test.bitmap && test.persistent && !test.readOnly
+			wantReopens := 0
+			if repaired {
+				wantReopens++
+			}
+
+			if test.intermediate {
+				wantReopens++
+			}
+
+			reopens := bug107Commands(model.commands, "blockdev-reopen")
+			if len(reopens) != wantReopens {
+				t.Fatalf("Reopens = %d, want %d", len(reopens), wantReopens)
+			}
+
+			for _, command := range reopens {
+				want := []map[string]any{bug107Options(root, base.protocol, "")}
+				if !reflect.DeepEqual(command.Arguments.Options, want) {
+					t.Errorf("Reopen options = %#v, want %#v", command.Arguments.Options, want)
+				}
+			}
+
+			seenCommit := false
+			beforeCommit := 0
+			for _, command := range model.commands {
+				if command.Execute == "block-commit" {
+					seenCommit = true
+				}
+
+				if command.Execute == "blockdev-reopen" && !seenCommit {
+					beforeCommit++
+				}
+			}
+
+			if repaired && beforeCommit != 1 {
+				t.Error("Persistent bitmap repair did not precede the commit")
+			}
+
+			if !repaired && beforeCommit != 0 {
+				t.Error("Unexpected pre-commit reopen")
+			}
+
+			if base.damaged {
+				t.Error("Commit left the base bitmap damaged")
+			}
+
+			_, exists := model.nodes[first]
+			if exists {
+				t.Error("Committed snapshot child was not removed")
+			}
+		})
+	}
+}
+
+func TestBug107MergeEphemeralSnapshotReopensPersistentBitmaps(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy-%t", legacy), func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			root := d.blockNodeName("root")
+			overlay := ephemeralSnapshotName(root)
+			opaque := "rdwr:" + derivedBlockNodeName(root, "raw")
+			if legacy {
+				overlay = root + "_snap"
+				opaque = root + "_raw"
+			}
+
+			model.mu.Lock()
+			base := model.addDisk(root, "file")
+			base.bitmap = true
+			base.persistent = true
+			base.dataFile = "#block-data"
+			model.nodes[base.dataFile] = &bug107Node{name: base.dataFile, driver: "host_device", file: "/dev/fdset/42"}
+			model.fdsets = []qmp.FdsetInfo{{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: opaque}}}}
+			model.addDisk(overlay, "file")
+			model.mu.Unlock()
+
+			monitor, err := d.qmpConnect()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = monitor.BlockDevSnapshot(root, overlay)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = d.mergeEphemeralSnapshot(monitor, overlay)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			model.mu.Lock()
+			defer model.mu.Unlock()
+			reopens := bug107Commands(model.commands, "blockdev-reopen")
+			want := []map[string]any{bug107Options(root, base.protocol, base.dataFile)}
+			if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, want) {
+				t.Fatalf("Reopens = %#v, want one reopen with %#v", reopens, want)
+			}
+
+			commits := bug107Commands(model.commands, "block-commit")
+			if len(commits) != 1 || commits[0].Arguments.Base != "" || commits[0].Arguments.Top != "" {
+				t.Fatalf("Default-base commit changed: %#v", commits)
+			}
+
+			if base.damaged {
+				t.Error("Persistent bitmap was not repaired")
+			}
+
+			_, exists := model.nodes[overlay]
+			if exists {
+				t.Error("Successfully merged overlay was retained")
+			}
+		})
+	}
+}
+
+type bug107Driver struct {
+	storageDrivers.Driver
+}
+
+// Info reports shared storage for the migration fixture.
+func (bug107Driver) Info() storageDrivers.Info {
+	return storageDrivers.Info{Remote: true}
+}
+
+type bug107Pool struct {
+	storagePools.Pool
+	check func() error
+}
+
+// Driver returns the shared-storage driver used by the fixture.
+func (*bug107Pool) Driver() storageDrivers.Driver {
+	return bug107Driver{}
+}
+
+// MigrateInstance checks repair ordering and stops the migration.
+func (p *bug107Pool) MigrateInstance(_ instance.Instance, _ io.ReadWriteCloser, _ *localMigration.VolumeSourceArgs, _ *operations.Operation) error {
+	return p.check()
+}
+
+func TestBug107MigrationRepairsBitmapsBeforeTransfer(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	t.Cleanup(cleanup)
+	config, err := clusterConfig.Load(context.Background(), tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		retained   bool
+		legacy     bool
+		bitmap     bool
+		persistent bool
+		readOnly   bool
+		becomesRO  bool
+	}{
+		{name: "backing", bitmap: true, persistent: true},
+		{name: "retained", retained: true, bitmap: true, persistent: true},
+		{name: "retained-legacy", retained: true, legacy: true, bitmap: true, persistent: true},
+		{name: "none"},
+		{name: "transient", bitmap: true},
+		{name: "read-only", bitmap: true, persistent: true, readOnly: true},
+		{name: "becomes-read-only", bitmap: true, persistent: true, becomesRO: true},
+	}
+
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			d.state.GlobalConfig = config
+			d.expandedDevices["other"] = deviceConfig.Device{"type": "disk", "path": "/other", "pool": "test"}
+			root := d.blockNodeName("root")
+			other := d.blockNodeName("other")
+
+			model.mu.Lock()
+			base := model.addDisk(root, "host_device")
+			base.bitmap = test.bitmap
+			base.persistent = test.persistent
+			base.readOnly = test.readOnly
+			base.damaged = test.bitmap && test.persistent
+			overlay := qcow2OverlayName(root, 1)
+			if test.retained {
+				overlay = ephemeralSnapshotName(root)
+				if test.legacy {
+					overlay = root + "_snap"
+				}
+			}
+
+			model.addDisk(overlay, "host_device").backing = root
+			otherNode := model.addDisk(other, "host_device")
+			otherNode.bitmap = true
+			otherNode.persistent = true
+			if test.becomesRO {
+				model.readOnlyOnParameters = root
+			}
+
+			model.mu.Unlock()
+
+			reached := errors.New("Storage transfer reached")
+			called := false
+			needsRepair := test.bitmap && test.persistent && !test.readOnly && !test.becomesRO
+			pool := &bug107Pool{check: func() error {
+				called = true
+				model.mu.Lock()
+				defer model.mu.Unlock()
+				if needsRepair && base.damaged {
+					return errors.New("Storage transfer preceded bitmap repair")
+				}
+
+				reopens := bug107Commands(model.commands, "blockdev-reopen")
+				want := 0
+				if needsRepair {
+					want = 1
+				}
+
+				if len(reopens) != want {
+					return fmt.Errorf("Reopens = %d, want %d", len(reopens), want)
+				}
+
+				if needsRepair {
+					options := []map[string]any{bug107Options(root, base.protocol, "")}
+					if !reflect.DeepEqual(reopens[0].Arguments.Options, options) {
+						return fmt.Errorf("Unexpected migration reopen options: %#v", reopens[0].Arguments.Options)
+					}
+				}
+
+				return reached
+			}}
+			committed := false
+			err := d.migrateSendLive(context.Background(), pool, "source", "", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			if !errors.Is(err, reached) {
+				t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
+			}
+
+			if !called {
+				t.Error("Storage transfer was not reached")
+			}
+		})
+	}
+}
+
+// bug107FakeQemuImg puts a qemu-img on PATH that creates empty images and describes them as 64 MiB qcow2 images.
+func bug107FakeQemuImg(t *testing.T) {
+	t.Helper()
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"create\" ]; then touch \"$4\"; exit 0; fi\n" +
+		"echo '{\"virtual-size\": 67108864, \"cluster-size\": 65536, \"format\": \"qcow2\", \"format-specific\": {\"type\": \"qcow2\", \"data\": {\"extended-l2\": false}}}'\n"
+
+	err := os.WriteFile(filepath.Join(dir, "qemu-img"), []byte(script), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// TestBug107StorageMoveRepairsBitmapsBeforeTransfer checks bitmap repairs before a live storage move transfers data.
+func TestBug107StorageMoveRepairsBitmapsBeforeTransfer(t *testing.T) {
+	bug107FakeQemuImg(t)
+
+	tx, cleanup := db.NewTestClusterTx(t)
+	t.Cleanup(cleanup)
+	globalConfig, err := clusterConfig.Load(context.Background(), tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, layers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("layers-%d", layers), func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			d.state.GlobalConfig = globalConfig
+			root := d.blockNodeName("root")
+			snapshot := ephemeralSnapshotName(root)
+
+			err := os.MkdirAll(d.Path(), 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The disk, or a disk with a qcow2 snapshot layer below its top, each layer holding a persistent bitmap.
+			model.mu.Lock()
+			chain := []*bug107Node{model.addDisk(root, "host_device")}
+			if layers == 2 {
+				chain[0].damaged = true
+				top := model.addDisk(qcow2OverlayName(root, 1), "host_device")
+				top.backing = root
+				chain = append(chain, top)
+			}
+
+			for _, node := range chain {
+				node.bitmap = true
+				node.persistent = true
+			}
+
+			model.mu.Unlock()
+
+			reached := errors.New("Storage transfer reached")
+			pool := &bug107Pool{check: func() error {
+				model.mu.Lock()
+				defer model.mu.Unlock()
+
+				_, exists := model.nodes[snapshot]
+				if !exists {
+					return errors.New("No temporary snapshot before the storage transfer")
+				}
+
+				want := []map[string]any{}
+				for i, node := range chain {
+					if node.damaged {
+						return fmt.Errorf("Storage transfer preceded the repair of %q", node.name)
+					}
+
+					options := bug107Options(node.name, node.protocol, "")
+					if i > 0 {
+						options["backing"] = chain[i-1].name
+					}
+
+					want = append(want, options)
+				}
+
+				// All the layers get repaired in a single reopen.
+				reopens := bug107Commands(model.commands, "blockdev-reopen")
+				if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, want) {
+					return fmt.Errorf("Reopens = %#v, want one reopen with %#v", reopens, want)
+				}
+
+				return reached
+			}}
+
+			committed := false
+			err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			if !errors.Is(err, reached) {
+				t.Fatalf("Migration returned %v, want the storage-transfer sentinel", err)
+			}
+		})
+	}
+}
+
+// TestBug107DataFileDiscovery checks that a repair names the data file of a metadata image, and no other disk's file.
+func TestBug107DataFileDiscovery(t *testing.T) {
+	cases := []struct {
+		name          string
+		fdsets        func(root string) []qmp.FdsetInfo
+		duplicateNode bool
+		repaired      bool
+	}{
+		{name: "current-name-beside-colliding-disk", repaired: true, fdsets: func(root string) []qmp.FdsetInfo {
+			// The image of a disk named "root_raw" is sent under the older data file name of "root".
+			return []qmp.FdsetInfo{
+				{ID: 43, FDs: []qmp.FdsetFdInfo{{FD: 8, Opaque: "rdwr:" + root + "_raw"}}},
+				{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: "rdwr:" + derivedBlockNodeName(root, "raw")}}},
+			}
+		}},
+		{name: "stale-current-name", repaired: true, fdsets: func(root string) []qmp.FdsetInfo {
+			return []qmp.FdsetInfo{
+				{ID: 44, FDs: []qmp.FdsetFdInfo{{FD: 9, Opaque: "rdwr:" + derivedBlockNodeName(root, "raw")}}},
+				{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: "rdwr:" + derivedBlockNodeName(root, "raw")}}},
+			}
+		}},
+		{name: "older-name", repaired: true, fdsets: func(root string) []qmp.FdsetInfo {
+			return []qmp.FdsetInfo{{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: root + "_raw"}}}}
+		}},
+		{name: "ambiguous-older-name", fdsets: func(root string) []qmp.FdsetInfo {
+			return []qmp.FdsetInfo{
+				{ID: 43, FDs: []qmp.FdsetFdInfo{{FD: 8, Opaque: "rdwr:" + root + "_raw"}}},
+				{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: root + "_raw"}}},
+			}
+		}},
+		{name: "ambiguous-node", duplicateNode: true, fdsets: func(root string) []qmp.FdsetInfo {
+			return []qmp.FdsetInfo{{ID: 42, FDs: []qmp.FdsetFdInfo{{FD: 7, Opaque: "rdwr:" + derivedBlockNodeName(root, "raw")}}}}
+		}},
+	}
+
+	for _, test := range cases {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-reverse-%t", test.name, reverse), func(t *testing.T) {
+				testBug107DataFileDiscovery(t, test.fdsets, test.duplicateNode, test.repaired, reverse)
+			})
+		}
+	}
+}
+
+// testBug107DataFileDiscovery merges a temporary snapshot of a metadata image whose data file is sent in the given fd sets.
+func testBug107DataFileDiscovery(t *testing.T, fdsets func(root string) []qmp.FdsetInfo, duplicateNode bool, repaired bool, reverse bool) {
+	t.Helper()
+
+	d, model := newBug107Fixture(t)
+	root := d.blockNodeName("root")
+	overlay := ephemeralSnapshotName(root)
+
+	model.mu.Lock()
+	model.reverseNodeOrder = reverse
+	base := model.addDisk(root, "file")
+	base.bitmap = true
+	base.persistent = true
+	base.dataFile = "#block-data"
+	model.nodes[base.dataFile] = &bug107Node{name: base.dataFile, driver: "host_device", file: "/dev/fdset/42"}
+	model.nodes["#block-other"] = &bug107Node{name: "#block-other", driver: "host_device", file: "/dev/fdset/43"}
+	if duplicateNode {
+		model.nodes["#block-copy"] = &bug107Node{name: "#block-copy", driver: "host_device", file: "/dev/fdset/42"}
+	}
+
+	model.fdsets = fdsets(root)
+	model.addDisk(overlay, "file")
+	model.mu.Unlock()
+
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = monitor.BlockDevSnapshot(root, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = d.mergeEphemeralSnapshot(monitor, overlay)
+
+	model.mu.Lock()
+	defer model.mu.Unlock()
+
+	commits := bug107Commands(model.commands, "block-commit")
+	reopens := bug107Commands(model.commands, "blockdev-reopen")
+	if !repaired {
+		if err == nil || len(commits) != 0 || len(reopens) != 0 {
+			t.Fatalf("Mutated without an unambiguous data file: err=%v, commits=%d, reopens=%d", err, len(commits), len(reopens))
+		}
+
+		return
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []map[string]any{bug107Options(root, base.protocol, base.dataFile)}
+	if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, want) {
+		t.Fatalf("Reopens = %#v, want one reopen with %#v", reopens, want)
+	}
+}
+
+// TestBug107UnrelatedDiskCannotSupplyDataFile refuses a colliding disk name before merging or taking migration snapshots.
+func TestBug107UnrelatedDiskCannotSupplyDataFile(t *testing.T) {
+	bug107FakeQemuImg(t)
+
+	tx, cleanup := db.NewTestClusterTx(t)
+	t.Cleanup(cleanup)
+	globalConfig, err := clusterConfig.Load(context.Background(), tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, migration := range []bool{false, true} {
+		t.Run(fmt.Sprintf("migration-%t", migration), func(t *testing.T) {
+			d, model := newBug107Fixture(t)
+			d.state.GlobalConfig = globalConfig
+			d.expandedDevices["root_raw"] = deviceConfig.Device{"type": "disk", "path": "/other", "pool": "test"}
+			root := d.blockNodeName("root")
+			overlay := ephemeralSnapshotName(root)
+
+			err := os.MkdirAll(d.Path(), 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			model.mu.Lock()
+			base := model.addDisk(root, "file")
+			base.bitmap = true
+			base.persistent = true
+			base.dataFile = "#block-rbd"
+			model.nodes[base.dataFile] = &bug107Node{name: base.dataFile, driver: "rbd", file: "rbd:pool/volume"}
+			other := model.addDisk(d.blockNodeName("root_raw"), "file")
+			other.file = "/dev/fdset/43"
+			model.nodes[other.protocol].file = other.file
+			model.fdsets = []qmp.FdsetInfo{{ID: 43, FDs: []qmp.FdsetFdInfo{{FD: 8, Opaque: "rdwr:" + other.name}}}}
+			if !migration {
+				model.addDisk(overlay, "file")
+			}
+
+			model.mu.Unlock()
+
+			poolReached := false
+			if migration {
+				pool := &bug107Pool{check: func() error {
+					poolReached = true
+					return errors.New("Storage transfer unexpectedly reached")
+				}}
+				committed := false
+				err = d.migrateSendLive(context.Background(), pool, "source", "other", 0, nil, nil, []io.ReadWriteCloser{nil}, &localMigration.VolumeSourceArgs{}, true, &committed)
+			} else {
+				monitor, connectErr := d.qmpConnect()
+				if connectErr != nil {
+					t.Fatal(connectErr)
+				}
+
+				err = monitor.BlockDevSnapshot(root, overlay)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = d.mergeEphemeralSnapshot(monitor, overlay)
+			}
+
+			if err == nil || !strings.Contains(err.Error(), "Failed identifying data-file") || !strings.Contains(err.Error(), root) {
+				t.Errorf("Expected an unidentified data-file error for %q, got %v", root, err)
+			}
+
+			if poolReached {
+				t.Error("Storage transfer started with an unidentified data file")
+			}
+
+			model.mu.Lock()
+			defer model.mu.Unlock()
+			forbidden := []string{"blockdev-reopen", "block-commit"}
+			if migration {
+				forbidden = append(forbidden, "blockdev-add", "blockdev-snapshot")
+			}
+
+			for _, command := range forbidden {
+				sent := bug107Commands(model.commands, command)
+				if len(sent) != 0 {
+					t.Errorf("Sent %d %s commands with an unidentified data file", len(sent), command)
+				}
+			}
+		})
+	}
+}
+
+func TestBug107ReopenFailurePreventsCommit(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		for _, discovery := range []bool{false, true} {
+			t.Run(fmt.Sprintf("merge-%t-discovery-%t", merge, discovery), func(t *testing.T) {
+				d, model := newBug107Fixture(t)
+				root := d.blockNodeName("root")
+				overlay := qcow2OverlayName(root, 1)
+				if merge {
+					overlay = ephemeralSnapshotName(root)
+				}
+
+				model.mu.Lock()
+				base := model.addDisk(root, "host_device")
+				base.bitmap = true
+				base.persistent = true
+				base.damaged = true
+				model.addDisk(overlay, "host_device").backing = root
+				model.failReopen = !discovery
+				if discovery {
+					base.dataFile = "#unidentified-data-child"
+				}
+
+				model.mu.Unlock()
+
+				var err error
+				if merge {
+					var monitor *qmp.Monitor
+					monitor, err = d.qmpConnect()
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					err = d.mergeEphemeralSnapshot(monitor, overlay)
+				} else {
+					err = d.DeleteQcow2Snapshot("root", 0, "")
+				}
+
+				if err == nil {
+					t.Fatal("Expected repair failure")
+				}
+
+				if discovery && (!strings.Contains(err.Error(), "data-file") || !strings.Contains(err.Error(), root)) {
+					t.Errorf("Discovery error does not identify the disk/node: %v", err)
+				}
+
+				if !discovery && !strings.Contains(err.Error(), "Injected reopen failure") {
+					t.Errorf("Reopen failure was not propagated: %v", err)
+				}
+
+				model.mu.Lock()
+				defer model.mu.Unlock()
+				commits := bug107Commands(model.commands, "block-commit")
+				if len(commits) != 0 {
+					t.Errorf("Issued %d commits after failed repair", len(commits))
+				}
+
+				_, exists := model.nodes[overlay]
+				if !exists {
+					t.Error("Failed repair removed the overlay")
+				}
+
+				wantReopens := 0
+				if !discovery {
+					wantReopens = 1
+					if merge {
+						wantReopens = 3
+					}
+				}
+
+				reopens := bug107Commands(model.commands, "blockdev-reopen")
+				if len(reopens) != wantReopens {
+					t.Errorf("Reopen attempts = %d, want %d", len(reopens), wantReopens)
+				}
+			})
+		}
+	}
+}

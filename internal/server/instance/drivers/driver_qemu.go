@@ -10272,11 +10272,31 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 		d.logger.Warn("Failed resuming instance", logger.Ctx{"err": err})
 	}
 
+	// Find the disk the snapshot belongs to, its writes get merged into the bottom of the disk's chain.
+	devNode := ""
+	for _, nodeName := range d.diskBlockNodes() {
+		if slices.Contains(ephemeralSnapshotNames(nodeName), overlayNode) {
+			devNode = nodeName
+			break
+		}
+	}
+
+	if devNode == "" {
+		d.logger.Warn("Disk of temporary storage snapshot not found, merging without checking its dirty bitmaps", logger.Ctx{"overlay": overlayNode})
+	}
+
 	// Merge the snapshot back into the source disk so we don't lose writes,
 	// retrying as failures can be transient.
 	for i := range 3 {
 		if i > 0 {
 			time.Sleep(time.Second)
+		}
+
+		if devNode != "" {
+			err = d.repairChainBottomBitmaps(monitor, devNode)
+			if err != nil {
+				continue
+			}
 		}
 
 		err = monitor.BlockCommit(overlayNode, "", "")
@@ -10590,6 +10610,80 @@ func (d *qemu) cancelMigrationSnapshot(monitor *qmp.Monitor, diskName string) {
 	}
 }
 
+// planBitmapRepairs returns the reopen options of the disk nodes a snapshot may have left with read-only dirty bitmaps.
+func (d *qemu) planBitmapRepairs(monitor *qmp.Monitor, snapshotDisks []string) (map[string]map[string]any, error) {
+	names, err := monitor.QueryNamedBlockNodes()
+	if err != nil {
+		return nil, fmt.Errorf("Failed fetching block nodes names: %w", err)
+	}
+
+	repairs := map[string]map[string]any{}
+	for _, dev := range d.expandedDevices.Sorted() {
+		if dev.Config["type"] != "disk" {
+			continue
+		}
+
+		devNode := d.blockNodeName(linux.PathNameEncode(dev.Name))
+
+		blockDevs := filterAndSortQcow2Blockdevs(names, devNode)
+		if len(blockDevs) == 0 {
+			continue
+		}
+
+		// The layers below the top have a snapshot on them, the top too when a temporary snapshot goes on it or a node with its name exists.
+		candidates := blockDevs[:len(blockDevs)-1]
+		if slices.Contains(snapshotDisks, devNode) || slices.ContainsFunc(ephemeralSnapshotNames(devNode), func(name string) bool { return slices.Contains(names, name) }) {
+			candidates = blockDevs
+		}
+
+		for i, nodeName := range candidates {
+			var backing any
+			if i > 0 {
+				backing = blockDevs[i-1]
+			}
+
+			options, err := d.bitmapRepairOptions(monitor, nodeName, backing)
+			if err != nil {
+				return nil, fmt.Errorf("Failed checking dirty bitmaps of disk %q: %w", dev.Name, err)
+			}
+
+			if options != nil {
+				repairs[nodeName] = options
+			}
+		}
+	}
+
+	return repairs, nil
+}
+
+// repairPlannedBitmaps reopens the planned disk nodes that still need it read-write, see bitmapRepairOptions.
+func (d *qemu) repairPlannedBitmaps(monitor *qmp.Monitor, repairs map[string]map[string]any) error {
+	options := []map[string]any{}
+	for _, nodeName := range slices.Sorted(maps.Keys(repairs)) {
+		info, err := monitor.GetBlockNodeInfo(nodeName)
+		if err != nil {
+			return fmt.Errorf("Failed checking dirty bitmaps of %q: %w", nodeName, err)
+		}
+
+		if !bitmapRepairNeeded(info) {
+			continue
+		}
+
+		options = append(options, repairs[nodeName])
+	}
+
+	if len(options) == 0 {
+		return nil
+	}
+
+	err := monitor.BlockDevReopen(options)
+	if err != nil {
+		return fmt.Errorf("Failed making dirty bitmaps writable: %w", err)
+	}
+
+	return nil
+}
+
 // migrateSendLive performs live migration send process.
 func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool) error {
 	monitor, err := d.qmpConnect()
@@ -10639,6 +10733,21 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		}
 
 		parameters["max-bandwidth"] = bwlimitBytes
+	}
+
+	// Plan the repair of the dirty bitmaps snapshots leave refusing writes, before taking any snapshot.
+	snapshotDisks := []string{}
+	if !sameSharedStorage {
+		snapshotDisks = append(snapshotDisks, rootDiskName)
+	}
+
+	for _, vol := range volSourceArgs.DependentVolumes {
+		snapshotDisks = append(snapshotDisks, d.blockNodeName(linux.PathNameEncode(vol.DeviceName)))
+	}
+
+	bitmapRepairs, err := d.planBitmapRepairs(monitor, snapshotDisks)
+	if err != nil {
+		return err
 	}
 
 	// Non-shared storage snapshot setup.
@@ -10772,6 +10881,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		if err != nil {
 			return fmt.Errorf("Failed setting migration parameters: %w", err)
 		}
+	}
+
+	// The merges of the snapshots and the state transfer need writable dirty bitmaps.
+	err = d.repairPlannedBitmaps(monitor, bitmapRepairs)
+	if err != nil {
+		return err
 	}
 
 	// Perform storage transfer while instance is still running.
@@ -13991,7 +14106,17 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 		return fmt.Errorf("Failed taking storage snapshot: %w", err)
 	}
 
-	reverter.Add(func() { _ = monitor.BlockCommit(nextOverlayName, "", "") })
+	reverter.Add(func() {
+		// The merge writes into the bottom of the disk's chain, which a snapshot may have left refusing writes.
+		err := d.repairChainBottomBitmaps(monitor, devName)
+		if err == nil {
+			err = monitor.BlockCommit(nextOverlayName, "", "")
+		}
+
+		if err != nil {
+			d.logger.Warn("Failed reverting storage snapshot", logger.Ctx{"overlay": nextOverlayName, "err": err})
+		}
+	})
 
 	// Update metadata of the backing file.
 	// Use the Qcow2Rebase method when performing stateful snapshots.
@@ -14064,6 +14189,148 @@ func (d *qemu) fetchBlockDeviceChain(m *qmp.Monitor, blockDevName string) ([]str
 	return filterAndSortQcow2Blockdevs(blockdevNames, blockDevName), nil
 }
 
+// qcow2ReopenOptions returns the options reopening a qcow2 block node read-write as it was added, keeping its children.
+func (d *qemu) qcow2ReopenOptions(monitor *qmp.Monitor, nodeName string, backing any) (map[string]any, error) {
+	protocol, err := monitor.GetBlockNodeProtocol(nodeName)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := monitor.GetBlockNodeFile(nodeName)
+	if err != nil {
+		return nil, err
+	}
+
+	l2CacheSize, err := d.qcow2L2CacheSize(file.VirtualSize, file.ClusterSize, file.ExtendedL2)
+	if err != nil {
+		return nil, err
+	}
+
+	// Options left out are reset, so repeat the ones the node was added with.
+	options := map[string]any{
+		"driver":    "qcow2",
+		"node-name": nodeName,
+		"read-only": false,
+		"discard":   "unmap",
+		"file":      protocol.NodeName,
+		"backing":   backing,
+	}
+
+	if file.DataFile != "" {
+		// The image records the data file it was created with, keep the one it was opened with.
+		dataNode, err := monitor.GetFDSetBlockNode(derivedBlockNodeName(nodeName, "raw"))
+		if err != nil {
+			return nil, err
+		}
+
+		// An older data-file name may belong to another disk, so never use it in that case.
+		legacyName := nodeName + "_raw"
+		if dataNode == "" && !slices.Contains(d.diskBlockNodes(), legacyName) {
+			dataNode, err = monitor.GetFDSetBlockNode(legacyName)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if dataNode == "" {
+			return nil, fmt.Errorf("Failed identifying data-file of block node %q", nodeName)
+		}
+
+		options["data-file"] = dataNode
+	} else if protocol.Driver == "host_device" {
+		// Images stored directly on a block device keep discarded clusters allocated.
+		options["discard-no-unref"] = true
+	}
+
+	if l2CacheSize > 0 {
+		options["l2-cache-size"] = l2CacheSize
+	}
+
+	return options, nil
+}
+
+// bitmapRepairNeeded returns whether a block node may hold persistent dirty bitmaps a snapshot left read-only.
+func bitmapRepairNeeded(info *qmp.BlockNodeInfo) bool {
+	// QEMU reopens read-only nodes read-write itself when writing to them.
+	if info.Driver != "qcow2" || info.ReadOnly {
+		return false
+	}
+
+	return slices.ContainsFunc(info.DirtyBitmaps, func(bitmap qmp.BlockDirtyInfo) bool { return bitmap.Persistent })
+}
+
+// bitmapRepairOptions returns the options of the reopen making the persistent dirty bitmaps of a block node writable
+// again, or nil when the node doesn't need it.
+//
+// blockdev-snapshot ends with QEMU reopening the node it put the overlay on read-only. Our images come from fd sets
+// holding a single read-write file descriptor, so that reopen fails, but only after QEMU made the node's persistent
+// dirty bitmaps read-only, and they stay so while the node itself remains read-write. QEMU then refuses any write to
+// the node, merging an overlay into it included, until a read-write reopen makes the bitmaps writable again.
+func (d *qemu) bitmapRepairOptions(monitor *qmp.Monitor, nodeName string, backing any) (map[string]any, error) {
+	info, err := monitor.GetBlockNodeInfo(nodeName)
+	if err != nil {
+		return nil, err
+	}
+
+	if !bitmapRepairNeeded(info) {
+		return nil, nil
+	}
+
+	return d.qcow2ReopenOptions(monitor, nodeName, backing)
+}
+
+// repairBitmaps makes the persistent dirty bitmaps of a block node writable again, see bitmapRepairOptions.
+func (d *qemu) repairBitmaps(monitor *qmp.Monitor, nodeName string, backing any) error {
+	options, err := d.bitmapRepairOptions(monitor, nodeName, backing)
+	if err != nil {
+		return fmt.Errorf("Failed checking dirty bitmaps of %q: %w", nodeName, err)
+	}
+
+	if options == nil {
+		return nil
+	}
+
+	err = monitor.BlockDevReopen([]map[string]any{options})
+	if err != nil {
+		return fmt.Errorf("Failed making dirty bitmaps of %q writable: %w", nodeName, err)
+	}
+
+	return nil
+}
+
+// repairChainBottomBitmaps makes the persistent dirty bitmaps of the chain bottom a commit without base writes into writable.
+func (d *qemu) repairChainBottomBitmaps(monitor *qmp.Monitor, devNode string) error {
+	blockDevs, err := d.fetchBlockDeviceChain(monitor, devNode)
+	if err != nil {
+		return err
+	}
+
+	if len(blockDevs) == 0 {
+		return fmt.Errorf("No block device found for disk %q", devNode)
+	}
+
+	return d.repairBitmaps(monitor, blockDevs[0], nil)
+}
+
+// diskBlockNodes returns the block node names of the instance's disks.
+func (d *qemu) diskBlockNodes() []string {
+	nodes := []string{}
+	for _, dev := range d.expandedDevices.Sorted() {
+		if dev.Config["type"] != "disk" {
+			continue
+		}
+
+		nodes = append(nodes, d.blockNodeName(linux.PathNameEncode(dev.Name)))
+	}
+
+	return nodes
+}
+
+// ephemeralSnapshotNames returns the node names the temporary snapshot of a disk may have, the older one included.
+func ephemeralSnapshotNames(nodeName string) []string {
+	return []string{ephemeralSnapshotName(nodeName), nodeName + "_snap"}
+}
+
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance.
 func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
 	monitor, err := d.qmpConnect()
@@ -14089,6 +14356,17 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 	snapChildDevName := blockDevs[snapshotIndex+1]
 	snapDevName := blockDevs[snapshotIndex]
 
+	var backing any
+	if snapshotIndex > 0 {
+		backing = blockDevs[snapshotIndex-1]
+	}
+
+	// Snapshotting the disk may have left the commit base refusing writes.
+	err = d.repairBitmaps(monitor, snapDevName, backing)
+	if err != nil {
+		return err
+	}
+
 	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName)
 	if err != nil {
 		return err
@@ -14096,39 +14374,9 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 
 	// An intermediate commit base stays a snapshot layer, but QEMU keeps its metadata in memory until it's reopened.
 	if snapChildDevName != rootDevName {
-		protocol, err := monitor.GetBlockNodeProtocol(snapDevName)
+		options, err := d.qcow2ReopenOptions(monitor, snapDevName, backing)
 		if err != nil {
 			return err
-		}
-
-		var backing any
-		if snapshotIndex > 0 {
-			backing = blockDevs[snapshotIndex-1]
-		}
-
-		file, err := monitor.GetBlockNodeFile(snapDevName)
-		if err != nil {
-			return err
-		}
-
-		l2CacheSize, err := d.qcow2L2CacheSize(file.VirtualSize, file.ClusterSize, file.ExtendedL2)
-		if err != nil {
-			return err
-		}
-
-		// Options left out are reset, so repeat the ones the node was added with.
-		options := map[string]any{
-			"driver":           "qcow2",
-			"node-name":        snapDevName,
-			"read-only":        false,
-			"discard":          "unmap",
-			"discard-no-unref": true,
-			"file":             protocol.NodeName,
-			"backing":          backing,
-		}
-
-		if l2CacheSize > 0 {
-			options["l2-cache-size"] = l2CacheSize
 		}
 
 		err = monitor.BlockDevReopen([]map[string]any{options})
