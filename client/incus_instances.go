@@ -796,6 +796,8 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 		}
 
 		req.Source.Live = args.Live
+		// A stateless copy must not ask the target to keep the source's saved state.
+		req.Stateful = instance.Stateful && args.Live
 		req.Source.InstanceOnly = args.InstanceOnly
 		req.Source.Refresh = args.Refresh
 		req.Source.RefreshExcludeOlder = args.RefreshExcludeOlder

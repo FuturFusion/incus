@@ -647,7 +647,7 @@ type InstanceCopyArgs struct {
 	// If set, the instance will be renamed on copy
 	Name string
 
-	// If set, the instance running state will be transferred (live migration)
+	// If set, the instance running state (live migration) or its saved state will be transferred
 	Live bool
 
 	// If set, only the instance will copied, its snapshots won't
