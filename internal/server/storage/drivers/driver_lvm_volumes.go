@@ -2297,13 +2297,22 @@ func (d *lvm) AcquireVolumeExclusive(vol Volume) (func(), error) {
 
 // Qcow2DeletionCleanup performs post block-commit cleanup of qcow2 snapshot artifacts.
 func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
-	childVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, childName)
-	snapVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, snapVol.name)
+	vgName := d.config["lvm.vg_name"]
+	childVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, childName)
+	snapVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, snapVol.name)
+	// The temporary name is as long as the child's, so any child can be moved aside, and lacks a volume type prefix, so listings skip it.
+	tmpVolPath := fmt.Sprintf("%s/%s", vgName, strings.Replace(d.lvmFullVolumeName(snapVol.volType, snapVol.contentType, childName), "_", ".", 1))
 	childVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, childName, snapVol.config, snapVol.poolConfig)
+
+	// The snapshot rollback hooks discard the returned error, so failures are logged here.
+	logFailure := func(stage string, err error) {
+		d.logger.Warn("Failed qcow2 snapshot cleanup", logger.Ctx{"stage": stage, "snapshot": snapVolPath, "child": childVolPath, "err": err})
+	}
 
 	// Activate volume if needed.
 	activated, err := d.activateVolume(childVol)
 	if err != nil {
+		logFailure("activate child", err)
 		return err
 	}
 
@@ -2316,22 +2325,87 @@ func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 
 	_, err = d.acquireExclusive(snapVol)
 	if err != nil {
+		// A snapshot creation rollback finds the snapshot already renamed back by its nested deletion.
+		if !d.isLVMNotFoundExitError(err) {
+			logFailure("lock snapshot", err)
+		}
+
 		return err
 	}
 
-	_ = d.removeLogicalVolume(childVolPath)
+	// The merged volume's lock is released under whichever name it ends up with.
+	mergedVol := snapVol
+	defer func() { d.releaseExclusive(mergedVol) }()
+
+	_, err = d.acquireExclusive(childVol)
+	if err != nil {
+		logFailure("lock child", err)
+		return err
+	}
+
+	// The old child's lock is released where it is, or dropped by deactivating it under its temporary name.
+	childVolAt := childVolPath
+	defer func() {
+		switch childVolAt {
+		case childVolPath:
+			d.releaseExclusive(childVol)
+		case tmpVolPath:
+			_, err := lvmTryRunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", tmpVolPath)
+			if err != nil {
+				d.logger.Warn("Failed deactivating replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
+			}
+		}
+	}()
+
+	// Move the old child aside first, so that it can be put back if the merged volume can't take its name.
+	err = d.renameLogicalVolume(childVolPath, tmpVolPath)
+	if err != nil {
+		logFailure("move child aside", err)
+		return fmt.Errorf("Failed moving LVM logical volume %q aside: %w", childVolPath, err)
+	}
+
+	childVolAt = tmpVolPath
 
 	err = d.renameLogicalVolume(snapVolPath, childVolPath)
 	if err != nil {
-		return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
-	}
+		err = fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", snapVolPath, childVolPath, err)
 
-	releaseParent, err := d.acquireExclusive(childVol)
-	if err != nil {
+		// After a live commit a running guest writes to the merged volume, so an old head is only put back when it's closed.
+		putBack := childVol.IsSnapshot()
+		failCtx := logger.Ctx{"snapshot": snapVolPath, "child": childVolPath, "replaced": tmpVolPath, "err": err}
+		if !putBack {
+			open, openErr := d.logicalVolumeOpen(snapVolPath)
+			if openErr != nil {
+				failCtx["openErr"] = openErr
+			}
+
+			putBack = openErr == nil && !open
+		}
+
+		if putBack {
+			putBackErr := d.renameLogicalVolume(tmpVolPath, childVolPath)
+			if putBackErr == nil {
+				childVolAt = childVolPath
+				d.logger.Warn("Put back qcow2 child LVM logical volume after failed rename", logger.Ctx{"snapshot": snapVolPath, "child": childVolPath, "replaced": tmpVolPath, "err": err})
+				return err
+			}
+
+			failCtx["putBackErr"] = putBackErr
+		}
+
+		d.logger.Error("Failed replacing qcow2 child LVM logical volume, its data is in the snapshot: rename the snapshot to the child, remove the replaced volume and retry the snapshot deletion", failCtx)
 		return err
 	}
 
-	releaseParent()
+	mergedVol = childVol
+
+	err = d.removeLogicalVolume(tmpVolPath)
+	if err != nil {
+		d.logger.Warn("Failed removing replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
+		return nil
+	}
+
+	childVolAt = ""
 
 	return nil
 }

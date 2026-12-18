@@ -449,6 +449,23 @@ func (d *lvm) logicalVolumeExists(volDevPath string) (bool, error) {
 	return true, nil
 }
 
+// logicalVolumeOpen returns whether the device of the specified logical volume is held open on this member.
+func (d *lvm) logicalVolumeOpen(volDevPath string) (bool, error) {
+	output, err := subprocess.RunCommandCLocale("lvs", "-qq", "--noheadings", "--binary", "-o", "lv_device_open", volDevPath)
+	if err != nil {
+		return false, fmt.Errorf("Error checking whether LVM logical volume %q is open: %w", volDevPath, err)
+	}
+
+	switch strings.TrimSpace(output) {
+	case "0":
+		return false, nil
+	case "1":
+		return true, nil
+	}
+
+	return false, fmt.Errorf("Unexpected open state %q of LVM logical volume %q", strings.TrimSpace(output), volDevPath)
+}
+
 // createDefaultThinPool creates the default thinpool in the pool's volume group.
 // If thinpoolSizeBytes >0 will manually set the thinpool volume size. Otherwise it will use 100% of the free space
 // in the volume group.
