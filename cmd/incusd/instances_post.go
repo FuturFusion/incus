@@ -734,6 +734,20 @@ func checkVolumesOnRemoteStorage(s *state.State, pool *api.StoragePool, inst ins
 	return nil
 }
 
+// isMoveTemporaryCopy returns whether a copy uses the source's move temporary name in its own project, which a move renames back to the source's name.
+func isMoveTemporaryCopy(source instance.Instance, projectName string, name string) bool {
+	if source.IsSnapshot() || source.Project().Name != projectName || source.LocalConfig()["volatile.uuid"] == "" {
+		return false
+	}
+
+	tempName, err := instance.MoveTemporaryName(source)
+	if err != nil {
+		return false
+	}
+
+	return name == tempName
+}
+
 func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
 	if s.ServerClustered && r.Context().Value(request.CtxProtocol) != "cluster" && s.DB.Cluster.LocalNodeIsEvacuated() {
 		return response.Forbidden(errors.New("Cluster member is evacuated"))
@@ -863,7 +877,7 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	// Validate stateful copy names before contacting another cluster member.
 	if req.Stateful {
 		sourceName, _, _ := api.GetParentAndSnapshotName(source.Name())
-		if sourceName != req.Name {
+		if sourceName != req.Name && !isMoveTemporaryCopy(source, targetProject, req.Name) {
 			return response.BadRequest(fmt.Errorf("Instance name cannot be changed during stateful copy (%q to %q)", sourceName, req.Name))
 		}
 	}
