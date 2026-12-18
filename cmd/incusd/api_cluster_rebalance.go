@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -356,6 +357,12 @@ func clusterRebalanceServers(ctx context.Context, s *state.State, srcServer *Ser
 
 		migrationOp, err := targetClient.MigrateInstance(inst.Name(), req)
 		if err != nil {
+			if api.StatusErrorCheck(err, http.StatusBadRequest) {
+				// The member refused this move before its operation started, so try the next instance.
+				logger.Warn("Skipping instance during cluster rebalancing because its move was refused", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "source": srcServer.NodeInfo.Name, "target": chosenTarget.Name, "err": err})
+				continue
+			}
+
 			return -1, fmt.Errorf("Migration API failure: %w", err)
 		}
 
