@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/network/ovn"
 	"github.com/lxc/incus/v7/internal/server/state"
+	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/revert"
 )
@@ -27,30 +30,134 @@ func OVNEnsureAddressSetsViaACLs(s *state.State, l logger.Logger, client *ovn.NB
 	return OVNEnsureAddressSets(s, l, client, projectName, setsNames)
 }
 
-// OVNDeleteAddressSetsViaACLs remove address sets used by network ACLS.
-func OVNDeleteAddressSetsViaACLs(s *state.State, l logger.Logger, client *ovn.NB, projectName string, ACLNames []string) error {
+// OVNDeleteAddressSetsViaACLs removes the address sets of the given ACLs that no OVN user other than ignoreUsageType needs.
+// As for acl.OVNPortGroupDeleteIfUnused, ignoreUsageType is the network or instance (with NIC ignoreUsageNicName) the
+// ACLs were just removed from, and keepACLs are the ACLs it still uses, as its DB record may not be updated yet.
+func OVNDeleteAddressSetsViaACLs(s *state.State, l logger.Logger, client *ovn.NB, projectName string, ACLNames []string, ignoreUsageType any, ignoreUsageNicName string, keepACLs ...string) error {
+	switch ignoreUsageType.(type) {
+	case nil, *api.Network:
+		if ignoreUsageNicName != "" {
+			return errors.New("ignoreUsageNicName must be empty without an instance in ignoreUsageType")
+		}
+
+	case instance.Instance:
+		if ignoreUsageNicName == "" {
+			return errors.New("ignoreUsageNicName must be specified when providing an instance in ignoreUsageType")
+		}
+
+	default:
+		return fmt.Errorf("Unsupported ignoreUsageType %T", ignoreUsageType)
+	}
+
 	setsNames, err := GetAddressSetsForACLs(s, projectName, ACLNames)
 	if err != nil {
 		return err
 	}
 
-	if len(setsNames) != 0 {
-		for _, setName := range setsNames {
-			addrSet, err := LoadByName(s, projectName, setName)
-			if err != nil {
-				return fmt.Errorf("Failed loading address set %q: %w", setName, err)
-			}
-
-			err = client.DeleteAddressSet(context.TODO(), ovn.OVNAddressSet(fmt.Sprintf("incus_set%d", addrSet.ID())))
-			if err != nil {
-				return fmt.Errorf("Failed removing address set %q from OVN: %w", setName, err)
-			}
-
-			l.Debug("Removed unused address set from OVN", logger.Ctx{"project": projectName, "addressSet": setName})
+	seen := map[string]struct{}{}
+	for _, setName := range setsNames {
+		_, found := seen[setName]
+		if found {
+			continue
 		}
+
+		seen[setName] = struct{}{}
+		addrSet, err := LoadByName(s, projectName, setName)
+		if err != nil {
+			return fmt.Errorf("Failed loading address set %q: %w", setName, err)
+		}
+
+		used, err := ovnAddressSetIsUsed(s, projectName, setName, ignoreUsageType, ignoreUsageNicName, keepACLs)
+		if err != nil {
+			return fmt.Errorf("Failed checking address set %q usage: %w", setName, err)
+		}
+
+		if used {
+			l.Debug("Address set still in use, skipping removal", logger.Ctx{"project": projectName, "addressSet": setName})
+			continue
+		}
+
+		err = client.DeleteAddressSet(context.TODO(), ovn.OVNAddressSet(fmt.Sprintf("incus_set%d", addrSet.ID())))
+		if err != nil {
+			return fmt.Errorf("Failed removing address set %q from OVN: %w", setName, err)
+		}
+
+		l.Debug("Removed unused address set from OVN", logger.Ctx{"project": projectName, "addressSet": setName})
 	}
 
 	return nil
+}
+
+// ovnAddressSetIsUsed checks each usage of the ACLs referencing the address set on its own, skipping the ignored one.
+func ovnAddressSetIsUsed(s *state.State, projectName string, setName string, ignoreUsageType any, ignoreUsageNicName string, keepACLs []string) (bool, error) {
+	var referringACLs []string
+	err := AddressSetUsedBy(s, projectName, func(aclName string) error {
+		referringACLs = append(referringACLs, aclName)
+		return nil
+	}, setName)
+	if err != nil {
+		return false, err
+	}
+
+	if len(referringACLs) == 0 {
+		return false, nil
+	}
+
+	for _, aclName := range referringACLs {
+		if slices.Contains(keepACLs, aclName) {
+			return true, nil
+		}
+	}
+
+	used := false
+	err = ACLUsedBy(s, projectName, func(ctx context.Context, tx *db.ClusterTx, _ []string, usageType any, nicName string, nicConfig map[string]string) error {
+		var network *api.Network
+		switch u := usageType.(type) {
+		case db.InstanceArgs:
+			ignoreInst, isIgnoreInst := ignoreUsageType.(instance.Instance)
+			if isIgnoreInst && ignoreInst.Name() == u.Name && ignoreInst.Project().Name == u.Project && ignoreUsageNicName == nicName {
+				return nil
+			}
+
+		case dbCluster.Profile:
+			// Profile NIC usage always counts.
+
+		case *api.Network:
+			ignoreNet, isIgnoreNet := ignoreUsageType.(*api.Network)
+			if isIgnoreNet && ignoreNet.Name == u.Name {
+				return nil
+			}
+
+			network = u
+
+		case *api.NetworkACL:
+			return nil
+
+		default:
+			return fmt.Errorf("Unrecognised usage type %T", u)
+		}
+
+		if network == nil {
+			_, nicNetwork, _, err := tx.GetNetworkInAnyState(ctx, projectName, nicConfig["network"])
+			if err != nil {
+				return fmt.Errorf("Failed to load network %q: %w", nicConfig["network"], err)
+			}
+
+			network = nicNetwork
+		}
+
+		if network.Type == "ovn" {
+			used = true
+			return db.ErrInstanceListStop
+		}
+
+		return nil
+	}, referringACLs...)
+	if err != nil && (!used || !errors.Is(err, db.ErrInstanceListStop)) {
+		return false, err
+	}
+
+	return used, nil
 }
 
 // OVNEnsureAddressSets ensures that the address sets and their addresses are created in OVN NB DB.
