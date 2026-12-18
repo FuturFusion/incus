@@ -1468,6 +1468,19 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 		return err
 	}
 
+	// A refresh must not write into a volume that a running instance uses.
+	dstVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil && !response.IsNotFoundError(err) {
+		return err
+	}
+
+	if dstVol != nil {
+		err = CheckCustomVolumeRefresh(b.state, b.name, projectName, &dstVol.StorageVolume)
+		if err != nil {
+			return err
+		}
+	}
+
 	if srcProjectName == "" {
 		srcProjectName = projectName
 	}
@@ -6378,6 +6391,14 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 		args.Refresh = false
 	} else if !args.Refresh && volExists {
 		return errors.New("Cannot create volume, already exists on migration target storage")
+	}
+
+	// A refresh must not write into a volume that a running instance uses.
+	if args.Refresh {
+		err = CheckCustomVolumeRefresh(b.state, b.name, projectName, &dbVol.StorageVolume)
+		if err != nil {
+			return err
+		}
 	}
 
 	// VolumeSize is set to the actual size of the underlying block device.

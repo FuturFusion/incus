@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1047,6 +1048,70 @@ func VolumeUsedByInstanceDevices(s *state.State, poolName string, projectName st
 			return nil
 		})
 	})
+}
+
+// CheckCustomVolumeRefresh refuses a refresh into a custom volume that a running instance uses, on any cluster member.
+func CheckCustomVolumeRefresh(s *state.State, poolName string, projectName string, vol *api.StorageVolume) error {
+	type consumer struct {
+		inst    db.InstanceArgs
+		project api.Project
+	}
+
+	var consumers []consumer
+
+	// Only collect here, the callback runs inside a transaction.
+	err := VolumeUsedByInstanceDevices(s, poolName, projectName, vol, true, func(inst db.InstanceArgs, p api.Project, _ []string) error {
+		consumers = append(consumers, consumer{inst: inst, project: p})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, c := range consumers {
+		running, member, err := instanceRunning(s, c.inst, c.project)
+		if err != nil {
+			return err
+		}
+
+		if !running {
+			continue
+		}
+
+		if member != "" {
+			return api.StatusErrorf(http.StatusConflict, "Cannot refresh custom volume %q in project %q on pool %q while it is used by running instance %q in project %q on cluster member %q", vol.Name, projectName, poolName, c.inst.Name, c.inst.Project, member)
+		}
+
+		return api.StatusErrorf(http.StatusConflict, "Cannot refresh custom volume %q in project %q on pool %q while it is used by running instance %q in project %q", vol.Name, projectName, poolName, c.inst.Name, c.inst.Project)
+	}
+
+	return nil
+}
+
+// instanceRunning reports whether an instance is running, and the member it was asked on when that is not this one.
+func instanceRunning(s *state.State, inst db.InstanceArgs, p api.Project) (bool, string, error) {
+	if s.ServerClustered && inst.Node != s.ServerName {
+		client, err := ConnectIfInstanceIsRemote(s, inst.Project, inst.Name, nil)
+		if err != nil {
+			return false, "", fmt.Errorf("Failed checking whether instance %q in project %q on cluster member %q is running: %w", inst.Name, inst.Project, inst.Node, err)
+		}
+
+		if client != nil {
+			remoteInst, _, err := client.GetInstance(inst.Name)
+			if err != nil {
+				return false, "", fmt.Errorf("Failed checking whether instance %q in project %q on cluster member %q is running: %w", inst.Name, inst.Project, inst.Node, err)
+			}
+
+			return remoteInst.StatusCode != api.Stopped && remoteInst.StatusCode != api.Error, inst.Node, nil
+		}
+	}
+
+	localInst, err := instance.Load(s, inst, p)
+	if err != nil {
+		return false, "", err
+	}
+
+	return localInst.IsRunning(), "", nil
 }
 
 // VolumeUsedByExclusiveRemoteInstancesWithProfiles checks if custom volume is exclusively attached to a remote

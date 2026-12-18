@@ -16,6 +16,7 @@ Use the following command to copy a custom storage volume:
 
 Add the `--volume-only` flag to copy only the volume and skip any snapshots that the volume might have.
 If the volume already exists in the target location, use the `--refresh` flag to update the copy.
+A refresh is refused while an instance that uses the target volume is running.
 
 Specify the same pool as the source and target pool to copy the volume within the same storage pool.
 You must specify different volume names for source and target in this case.

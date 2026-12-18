@@ -945,6 +945,14 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(errors.New("Volume by that name already exists"))
 	}
 
+	// A refresh must not write into a volume that a running instance uses.
+	if dbVolume != nil && req.Source.Refresh {
+		err = storagePools.CheckCustomVolumeRefresh(s, poolName, projectName, &dbVolume.StorageVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
