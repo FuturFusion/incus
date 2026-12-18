@@ -39,6 +39,9 @@ const ActionDelete Action = "delete"
 // ActionMigrate for migrating an instance.
 const ActionMigrate Action = "migrate"
 
+// ActionRecoverMigration for merging back the temporary snapshots of a live migration that incusd's restart abandoned.
+const ActionRecoverMigration Action = "recover_migration"
+
 // ActionConsoleRetrieve for retrieving and saving a VM's console history.
 const ActionConsoleRetrieve Action = "console_retrieve"
 

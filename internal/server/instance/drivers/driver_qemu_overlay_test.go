@@ -660,14 +660,34 @@ func TestIssue63RegisterDevices(t *testing.T) {
 
 			model.mu.Unlock()
 
+			var recovery *issue503Recovery
+			if mode == "adopt" {
+				recovery = issue503Observe(t, d, model)
+			}
+
 			d.RegisterDevices()
+			if recovery != nil {
+				err := recovery.wait(t)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			issue63Order(t, model, "query-block")
 			actions := bug107Commands(issue63Commands(model), "set-action")
 			if mode == "adopt" {
-				if len(actions) != 1 || actions[0].Arguments.Shutdown != "pause" {
-					t.Errorf("Retained overlay was not adopted with shutdown=pause: %#v", actions)
+				if len(actions) != 2 || actions[0].Arguments.Shutdown != "pause" || actions[1].Arguments.Shutdown != "poweroff" {
+					t.Errorf("Expected adoption and completed recovery: %#v", actions)
 				}
-			} else if len(actions) != 0 {
+
+				if operationlock.Get(d.Project().Name, d.Name()) != nil {
+					t.Error("Recovery reported completion before releasing its operation lock")
+				}
+
+				return
+			}
+
+			if len(actions) != 0 {
 				t.Error("Changed shutdown action without discovering a retained overlay")
 			}
 

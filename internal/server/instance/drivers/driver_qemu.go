@@ -3770,6 +3770,17 @@ func (d *qemu) RegisterDevices() {
 			if err == nil && len(snapshots) > 0 {
 				err = monitor.SetAction(map[string]string{"shutdown": "pause"})
 				d.logger.Warn("Adopting retained temporary migration snapshots", logger.Ctx{"snapshots": fmt.Sprint(snapshots)})
+
+				// Recover the adopted snapshots without delaying device registration.
+				go func() {
+					err := d.recoverAdoptedMigrationSnapshots()
+					if err != nil {
+						d.logger.Error("Failed recovering adopted temporary migration snapshots", logger.Ctx{"err": err})
+						return
+					}
+
+					d.logger.Info("Adopted temporary migration snapshot recovery finished")
+				}()
 			}
 		}
 
