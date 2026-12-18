@@ -626,8 +626,8 @@ func (c *ClusterTx) RenameVolumeBackup(ctx context.Context, projectName string, 
 	return nil
 }
 
-// GetStoragePoolBucketBackups returns a list of bucket backups.
-func (c *ClusterTx) GetStoragePoolBucketBackups(ctx context.Context, projectName string, bucketName string, poolID int64) ([]StoragePoolBucketBackup, error) {
+// GetStoragePoolBucketBackups returns the backups of the storage bucket with the given ID.
+func (c *ClusterTx) GetStoragePoolBucketBackups(ctx context.Context, bucketID int64) ([]StoragePoolBucketBackup, error) {
 	q := `
 	SELECT
 		backups.id,
@@ -636,9 +636,7 @@ func (c *ClusterTx) GetStoragePoolBucketBackups(ctx context.Context, projectName
 		backups.creation_date,
 		backups.expiry_date
 	FROM storage_buckets_backups AS backups
-	JOIN storage_buckets ON storage_buckets.id=backups.storage_bucket_id
-	JOIN projects ON projects.id=storage_buckets.project_id
-	WHERE projects.name=? AND storage_buckets.name=? AND storage_buckets.storage_pool_id=?
+	WHERE backups.storage_bucket_id=?
 	ORDER BY backups.id
 	`
 
@@ -658,7 +656,7 @@ func (c *ClusterTx) GetStoragePoolBucketBackups(ctx context.Context, projectName
 		backups = append(backups, b)
 
 		return nil
-	}, projectName, bucketName, poolID)
+	}, bucketID)
 	if err != nil {
 		return nil, err
 	}
@@ -666,17 +664,13 @@ func (c *ClusterTx) GetStoragePoolBucketBackups(ctx context.Context, projectName
 	return backups, nil
 }
 
-// GetStoragePoolBucketBackupsName returns the names of all backups of the storage bucket with the given name.
-func (c *ClusterTx) GetStoragePoolBucketBackupsName(ctx context.Context, projectName string, bucketName string) ([]string, error) {
+// GetStoragePoolBucketBackupsName returns the names of all backups of the storage bucket with the given ID.
+func (c *ClusterTx) GetStoragePoolBucketBackupsName(ctx context.Context, bucketID int64) ([]string, error) {
 	var result []string
 
-	q := `SELECT storage_buckets_backups.name FROM storage_buckets_backups
-JOIN storage_buckets ON storage_buckets_backups.storage_bucket_id=storage_buckets.id
-JOIN projects ON projects.id=storage_buckets.project_id
-WHERE projects.name=? AND storage_buckets.name=?
-ORDER BY storage_buckets_backups.id`
-	inargs := []any{projectName, bucketName}
-	outfmt := []any{bucketName}
+	q := `SELECT name FROM storage_buckets_backups WHERE storage_bucket_id=? ORDER BY id`
+	inargs := []any{bucketID}
+	outfmt := []any{""}
 
 	dbResults, err := queryScan(ctx, c, q, inargs, outfmt)
 	if err != nil {
@@ -692,9 +686,15 @@ ORDER BY storage_buckets_backups.id`
 
 // CreateStoragePoolBucketBackup creates a new storage bucket backup.
 func (c *ClusterTx) CreateStoragePoolBucketBackup(ctx context.Context, args StoragePoolBucketBackup) error {
-	_, err := c.getStoragePoolBucketBackupID(ctx, args.Name)
+	// Backup names are unique per bucket.
+	var id int
+	err := dbQueryRowScan(ctx, c, "SELECT id FROM storage_buckets_backups WHERE storage_bucket_id=? AND name=?", []any{args.BucketID, args.Name}, []any{&id})
 	if err == nil {
 		return ErrAlreadyDefined
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 
 	str := "INSERT INTO storage_buckets_backups (storage_bucket_id, name, creation_date, expiry_date) VALUES (?, ?, ?, ?)"
@@ -718,29 +718,14 @@ func (c *ClusterTx) CreateStoragePoolBucketBackup(ctx context.Context, args Stor
 	return nil
 }
 
-// Returns the ID of the storage bucket backup with the given name.
-func (c *ClusterTx) getStoragePoolBucketBackupID(ctx context.Context, name string) (int, error) {
-	q := "SELECT id FROM storage_buckets_backups WHERE name=?"
-	id := -1
-	arg1 := []any{name}
-	arg2 := []any{&id}
-
-	err := dbQueryRowScan(ctx, c, q, arg1, arg2)
-	if errors.Is(err, sql.ErrNoRows) {
-		return -1, api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
-	}
-
-	return id, err
-}
-
-// DeleteStoragePoolBucketBackup removes the storage bucket backup with the given name from the database.
-func (c *ClusterTx) DeleteStoragePoolBucketBackup(ctx context.Context, name string) error {
-	id, err := c.getStoragePoolBucketBackupID(ctx, name)
+// DeleteStoragePoolBucketBackup removes the backup with the given name of a bucket of the given project and pool on this member or on a remote pool from the database.
+func (c *ClusterTx) DeleteStoragePoolBucketBackup(ctx context.Context, projectName string, poolName string, name string) error {
+	record, err := c.GetStoragePoolBucketBackup(ctx, projectName, poolName, name)
 	if err != nil {
 		return err
 	}
 
-	_, err = c.tx.ExecContext(ctx, "DELETE FROM storage_buckets_backups WHERE id=?", id)
+	_, err = c.tx.ExecContext(ctx, "DELETE FROM storage_buckets_backups WHERE id=?", record.ID)
 	if err != nil {
 		return err
 	}
@@ -748,9 +733,22 @@ func (c *ClusterTx) DeleteStoragePoolBucketBackup(ctx context.Context, name stri
 	return nil
 }
 
-// GetStoragePoolBucketBackup returns the bucket backup with the given name.
+// GetStoragePoolBucketBackup returns the backup with the given name of a bucket of the given project and pool on this member or on a remote pool.
 func (c *ClusterTx) GetStoragePoolBucketBackup(ctx context.Context, projectName string, poolName string, backupName string) (StoragePoolBucketBackup, error) {
 	args := StoragePoolBucketBackup{}
+
+	poolID, err := c.GetStoragePoolID(ctx, poolName)
+	if err != nil {
+		return args, err
+	}
+
+	bucketName, _, _ := api.GetParentAndSnapshotName(backupName)
+
+	bucket, err := c.GetStoragePoolBucket(ctx, poolID, projectName, true, bucketName)
+	if err != nil {
+		return args, err
+	}
+
 	q := `
 SELECT
 	backups.id,
@@ -759,14 +757,12 @@ SELECT
 	backups.creation_date,
 	backups.expiry_date
 FROM storage_buckets_backups AS backups
-JOIN storage_buckets ON storage_buckets.id=backups.storage_bucket_id
-JOIN projects ON projects.id=storage_buckets.project_id
-WHERE projects.name=? AND backups.name=?
+WHERE backups.storage_bucket_id=? AND backups.name=?
 `
-	arg1 := []any{projectName, backupName}
+	arg1 := []any{bucket.ID, backupName}
 	outfmt := []any{&args.ID, &args.BucketID, &args.Name, &args.CreationDate, &args.ExpiryDate}
 
-	err := dbQueryRowScan(ctx, c, q, arg1, outfmt)
+	err = dbQueryRowScan(ctx, c, q, arg1, outfmt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return args, api.StatusErrorf(http.StatusNotFound, "Storage bucket backup not found")
@@ -822,9 +818,14 @@ FROM storage_buckets_backups`
 	return backups, nil
 }
 
-// RenameBucketBackup renames a bucket backup from the given current name to the new one.
-func (c *ClusterTx) RenameBucketBackup(ctx context.Context, oldName, newName string) error {
-	str := "UPDATE storage_buckets_backups SET name = ? WHERE name = ?"
+// RenameBucketBackup renames a backup of a bucket of the given project and pool from the given current name to the new one.
+func (c *ClusterTx) RenameBucketBackup(ctx context.Context, projectName string, poolName string, oldName string, newName string) error {
+	record, err := c.GetStoragePoolBucketBackup(ctx, projectName, poolName, oldName)
+	if err != nil {
+		return err
+	}
+
+	str := "UPDATE storage_buckets_backups SET name = ? WHERE id = ?"
 	stmt, err := c.tx.Prepare(str)
 	if err != nil {
 		return err
@@ -835,12 +836,12 @@ func (c *ClusterTx) RenameBucketBackup(ctx context.Context, oldName, newName str
 	logger.Debug(
 		"Calling SQL Query",
 		logger.Ctx{
-			"query":   "UPDATE storage_buckets_backups SET name = ? WHERE name = ?",
+			"query":   str,
 			"oldName": oldName,
 			"newName": newName,
 		},
 	)
-	_, err = stmt.Exec(newName, oldName)
+	_, err = stmt.Exec(newName, record.ID)
 	if err != nil {
 		return err
 	}

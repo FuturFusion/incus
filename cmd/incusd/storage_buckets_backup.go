@@ -233,7 +233,12 @@ func storagePoolBucketBackupsGet(d *Daemon, r *http.Request) response.Response {
 	var bucketBackups []db.StoragePoolBucketBackup
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		bucketBackups, err = tx.GetStoragePoolBucketBackups(ctx, projectName, bucketName, poolID)
+		bucket, err := tx.GetStoragePoolBucket(ctx, poolID, projectName, request.QueryParam(r, "target") != "", bucketName)
+		if err != nil {
+			return err
+		}
+
+		bucketBackups, err = tx.GetStoragePoolBucketBackups(ctx, bucket.ID)
 		return err
 	})
 	if err != nil {
@@ -425,7 +430,7 @@ func storagePoolBucketBackupsPost(d *Daemon, r *http.Request) response.Response 
 
 			// come up with a name.
 			err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-				backups, err = tx.GetStoragePoolBucketBackupsName(ctx, projectName, bucketName)
+				backups, err = tx.GetStoragePoolBucketBackupsName(ctx, bucket.ID)
 				return err
 			})
 			if err != nil {
@@ -1037,7 +1042,7 @@ func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, proj
 			return err
 		}
 
-		// The backup lookup does not filter by pool or member, so verify the requested bucket owns it.
+		// Verify that the requested bucket owns the backup.
 		if b.BucketID != bucket.ID {
 			return api.StatusErrorf(http.StatusNotFound, "Storage bucket backup not found")
 		}

@@ -638,7 +638,7 @@ func getBucketFull(ctx context.Context, s *state.State, pool storagePools.Pool, 
 
 	// Add all backups.
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		bucketBackups, err := tx.GetStoragePoolBucketBackups(ctx, bucket.Project, bucket.Name, pool.ID())
+		bucketBackups, err := tx.GetStoragePoolBucketBackups(ctx, id)
 		if err != nil {
 			return err
 		}

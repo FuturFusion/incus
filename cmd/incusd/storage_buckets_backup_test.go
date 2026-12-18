@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
@@ -296,25 +298,194 @@ func (s *storageBucketBackupTestSuite) TestRenameConflictSameBucket() {
 	s.EqualError(err, `Storage bucket backup "alpha/keep" already exists`)
 }
 
-// TestRenameConflictOtherBucket checks that a rename refuses a name a bucket of another project and pool uses.
-func (s *storageBucketBackupTestSuite) TestRenameConflictOtherBucket() {
-	s.seed()
-	s.createPool("opool")
-
+// createProject creates a project with its own storage buckets.
+func (s *storageBucketBackupTestSuite) createProject(projectName string) {
 	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-		_, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "p2"})
+		id, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: projectName})
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.storage.buckets": "true"})
+	})
+	s.Require().NoError(err)
+}
+
+// insertBackup adds a backup record directly, as the schema allows the same name in each bucket, and returns its ID.
+func (s *storageBucketBackupTestSuite) insertBackup(bucketID int64, fullName string, expiry time.Time) int {
+	var id int64
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		result, err := tx.Tx().ExecContext(ctx, "INSERT INTO storage_buckets_backups (storage_bucket_id, name, creation_date, expiry_date) VALUES (?, ?, ?, ?)", bucketID, fullName, time.Now().Unix(), expiry.Unix())
+		if err != nil {
+			return err
+		}
+
+		id, err = result.LastInsertId()
 		return err
 	})
 	s.Require().NoError(err)
 
+	return int(id)
+}
+
+// TestRenameOtherBucketName checks that a rename may use a name a bucket of another project and pool uses.
+func (s *storageBucketBackupTestSuite) TestRenameOtherBucketName() {
+	s.seed()
+	s.createPool("opool")
+	s.createProject("p2")
+
 	other := s.createBucket("p2", "opool", "alpha", "")
 	s.createBackup("p2", "opool", other, "alpha/other", true)
+	expected := s.backupRows()
+	expected[s.backupID("alpha/beta")] = "alpha/other"
 
-	err = s.renameConflict("alpha/other")
-	s.True(api.StatusErrorCheck(err, http.StatusConflict), "error: %v", err)
-	s.EqualError(err, `Storage bucket backup "alpha/other" already exists`)
+	code, _, _, err := s.call(storagePoolBucketBackupPost, "POST", "/1.0/storage-pools/bpool/buckets/alpha/backups/beta", `{"name": "other"}`, s.values("bpool", "alpha", "beta"))
+	s.Equal(http.StatusAccepted, code)
+	s.NoError(err)
+
+	s.Equal(expected, s.backupRows())
+	s.Equal("<missing>", s.archive(api.ProjectDefaultName, "bpool", "alpha/beta"))
+	s.Equal("alpha/beta", s.archive(api.ProjectDefaultName, "bpool", "alpha/other"))
 	s.Equal("alpha/other", s.archive("p2", "opool", "alpha/other"))
-	s.Equal("<missing>", s.archive(api.ProjectDefaultName, "bpool", "alpha/other"))
+}
+
+// TestListMembers checks that a bucket lists only its own backups when another member has a bucket of the same name.
+func (s *storageBucketBackupTestSuite) TestListMembers() {
+	s.createPool("bpool")
+	s.createMember2()
+	local := s.createBucket(api.ProjectDefaultName, "bpool", "logs", s.d.State().ServerName)
+	remote := s.createBucket(api.ProjectDefaultName, "bpool", "logs", "member2")
+	s.createBackup(api.ProjectDefaultName, "bpool", local, "logs/a", false)
+	s.createBackup(api.ProjectDefaultName, "bpool", remote, "logs/b", false)
+
+	listURL := "/1.0/storage-pools/bpool/buckets/logs/backups?target=" + s.d.State().ServerName
+	values := map[string]string{"poolName": "bpool", "bucketName": "logs"}
+
+	code, body, _, _ := s.call(storagePoolBucketBackupsGet, "GET", listURL, "", values)
+	s.Equal(http.StatusOK, code)
+
+	var urls []string
+	s.NoError(json.Unmarshal(s.metadata(body), &urls))
+	s.Equal([]string{"/1.0/storage-pools/bpool/buckets/logs/backups/a"}, urls)
+
+	code, body, _, _ = s.call(storagePoolBucketBackupsGet, "GET", listURL+"&recursion=1", "", values)
+	s.Equal(http.StatusOK, code)
+
+	var list []api.StorageBucketBackup
+	s.NoError(json.Unmarshal(s.metadata(body), &list))
+	s.Len(list, 1)
+
+	// The bucket list with recursion=2 renders every member's buckets on this member.
+	bucketsGet := func(d *Daemon, r *http.Request) response.Response {
+		ctx := context.WithValue(r.Context(), request.CtxUsername, "root")
+		ctx = context.WithValue(ctx, request.CtxProtocol, "unix")
+		return storagePoolBucketsGet(d, r.WithContext(ctx))
+	}
+
+	code, body, _, _ = s.call(bucketsGet, "GET", "/1.0/storage-pools/bpool/buckets?recursion=2", "", map[string]string{"poolName": "bpool"})
+	s.Equal(http.StatusOK, code)
+
+	var buckets []api.StorageBucketFull
+	s.NoError(json.Unmarshal(s.metadata(body), &buckets))
+
+	names := map[string][]string{}
+	for _, bucket := range buckets {
+		for _, entry := range bucket.Backups {
+			names[bucket.Location] = append(names[bucket.Location], entry.Name)
+		}
+	}
+
+	s.Equal(map[string][]string{s.d.State().ServerName: {"a"}, "member2": {"b"}}, names)
+}
+
+// TestDefaultName checks that the default backup name and the creation only consider the bucket's own backups.
+func (s *storageBucketBackupTestSuite) TestDefaultName() {
+	s.createPool("bpool")
+	s.createPool("opool")
+	s.createPool("ppool")
+	s.createMember2()
+	s.createProject("p2")
+	s.createBucket(api.ProjectDefaultName, "bpool", "logs", s.d.State().ServerName)
+
+	// Same-named buckets on another member, on another pool and in another project.
+	member2 := s.createBucket(api.ProjectDefaultName, "bpool", "logs", "member2")
+	otherPool := s.createBucket(api.ProjectDefaultName, "opool", "logs", "")
+	otherProject := s.createBucket("p2", "ppool", "logs", "")
+	s.createBackup(api.ProjectDefaultName, "bpool", member2, "logs/backup7", false)
+	s.createBackup(api.ProjectDefaultName, "opool", otherPool, "logs/backup8", false)
+	s.createBackup("p2", "ppool", otherProject, "logs/backup0", false)
+	rows := s.backupRows()
+
+	// A file where the bucket's backups directory goes stops the creation at its archive.
+	s.writeArchive(internalUtil.VarPath("backups", "buckets", "bpool", project.StorageBucket(api.ProjectDefaultName, "logs")), "blocker")
+
+	code, body, _, err := s.call(storagePoolBucketBackupsPost, "POST", "/1.0/storage-pools/bpool/buckets/logs/backups?target="+s.d.State().ServerName, `{}`, map[string]string{"poolName": "bpool", "bucketName": "logs"})
+	s.Equal(http.StatusAccepted, code)
+	s.Contains(body, "/1.0/storage-pools/bpool/buckets/logs/backups/backup0")
+	s.ErrorIs(err, syscall.ENOTDIR)
+	s.Equal(rows, s.backupRows())
+}
+
+// TestCreateRollback checks that a failed creation removes only its own record when another bucket has a backup of that name.
+func (s *storageBucketBackupTestSuite) TestCreateRollback() {
+	s.createPool("bpool")
+	s.createPool("opool")
+	bucketID := s.createBucket(api.ProjectDefaultName, "bpool", "logs", s.d.State().ServerName)
+	s.createBackup(api.ProjectDefaultName, "opool", s.createBucket(api.ProjectDefaultName, "opool", "logs", ""), "logs/backup0", true)
+	rows := s.backupRows()
+
+	// The archive target is a directory, which fails the creation after its record.
+	s.Require().NoError(os.MkdirAll(s.archivePath(api.ProjectDefaultName, "bpool", "logs/backup0"), 0o700))
+
+	err := func() error {
+		mockMode := s.d.os.MockMode
+		s.d.os.MockMode = false
+		defer func() { s.d.os.MockMode = mockMode }()
+
+		return bucketBackupCreate(s.d.State(), db.StoragePoolBucketBackup{BucketID: bucketID, Name: "logs/backup0", CreationDate: time.Now(), CompressionAlgorithm: "none"}, api.ProjectDefaultName, "bpool", "logs", nil)
+	}()
+	s.ErrorIs(err, syscall.EISDIR)
+	s.Equal(rows, s.backupRows())
+	s.Equal("logs/backup0", s.archive(api.ProjectDefaultName, "opool", "logs/backup0"))
+}
+
+// TestPruneSameName checks that the expiry prune deletes only the expired backup when another bucket has a backup of that name.
+func (s *storageBucketBackupTestSuite) TestPruneSameName() {
+	// Pool-wide buckets "logs" on two pools, created in this order; each position holds the expired backup once.
+	rounds := []struct {
+		pools   [2]string
+		expired string
+		live    string
+	}{
+		{pools: [2]string{"a1", "a2"}, expired: "a1", live: "a2"},
+		{pools: [2]string{"b1", "b2"}, expired: "b2", live: "b1"},
+	}
+
+	for _, round := range rounds {
+		s.Run(round.expired, func() {
+			ids := map[string]int{}
+			for _, pool := range round.pools {
+				s.createPool(pool)
+
+				expiry := time.Now().Add(time.Hour)
+				if pool == round.expired {
+					expiry = time.Now().Add(-time.Hour)
+				}
+
+				ids[pool] = s.insertBackup(s.createBucket(api.ProjectDefaultName, pool, "logs", ""), "logs/backup0", expiry)
+				s.writeArchive(s.archivePath(api.ProjectDefaultName, pool, "logs/backup0"), pool)
+			}
+
+			expected := s.backupRows()
+			delete(expected, ids[round.expired])
+
+			s.Require().NoError(pruneExpiredStorageBucketBackups(context.Background(), s.d.State()))
+
+			s.Equal(expected, s.backupRows())
+			s.Equal("<missing>", s.archive(api.ProjectDefaultName, round.expired, "logs/backup0"))
+			s.Equal(round.live, s.archive(api.ProjectDefaultName, round.live, "logs/backup0"))
+		})
+	}
 }
 
 // TestRenameConflictOrphanArchive checks that a rename never overwrites an archive without a record.

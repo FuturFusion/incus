@@ -65,7 +65,7 @@ func (b *BucketBackup) Delete() error {
 
 	// Remove the database record.
 	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.DeleteStoragePoolBucketBackup(ctx, b.name)
+		return tx.DeleteStoragePoolBucketBackup(ctx, b.projectName, b.poolName, b.name)
 	})
 	if err != nil {
 		return err
@@ -87,11 +87,15 @@ func (b *BucketBackup) Rename(newName string) error {
 	newParentName, _, _ := api.GetParentAndSnapshotName(newName)
 	newParentBackupsPath := internalUtil.VarPath("backups", "buckets", b.poolName, project.StorageBucket(b.projectName, newParentName))
 
-	// Refuse a name that any bucket backup already has, as creation does, since the records are looked up by name.
+	// Refuse a backup name already used within its bucket.
 	var count int
 	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-		count, err = query.Count(ctx, tx.Tx(), "storage_buckets_backups", "name = ?", newName)
+		source, err := tx.GetStoragePoolBucketBackup(ctx, b.projectName, b.poolName, b.name)
+		if err != nil {
+			return err
+		}
+
+		count, err = query.Count(ctx, tx.Tx(), "storage_buckets_backups", "storage_bucket_id = ? AND name = ?", source.BucketID, newName)
 		return err
 	})
 	if err != nil {
@@ -137,7 +141,7 @@ func (b *BucketBackup) Rename(newName string) error {
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.RenameBucketBackup(ctx, b.name, newName)
+		return tx.RenameBucketBackup(ctx, b.projectName, b.poolName, b.name, newName)
 	})
 	if err != nil {
 		return err

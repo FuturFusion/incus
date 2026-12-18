@@ -751,7 +751,7 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 
 		reverter.Add(func() {
 			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.DeleteStoragePoolBucketBackup(ctx, args.Name)
+				return tx.DeleteStoragePoolBucketBackup(ctx, projectName, poolName, args.Name)
 			})
 		})
 

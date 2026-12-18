@@ -138,9 +138,14 @@ var backupPruneBuckets = backupPruneKind{
 		return tx.CreateStoragePoolBucketBackup(ctx, db.StoragePoolBucketBackup{BucketID: parentID, Name: fullName, CreationDate: created, ExpiryDate: expiry})
 	},
 	getParentID: func(ctx context.Context, tx *db.ClusterTx, fullName string) (int64, error) {
-		b, err := tx.GetStoragePoolBucketBackup(ctx, api.ProjectDefaultName, daemonTestSuiteDefaultStoragePool, fullName)
+		// Read the record on any member: GetStoragePoolBucketBackup only sees this member's and pool-wide buckets.
+		var bucketID int64
+		err := tx.Tx().QueryRowContext(ctx, "SELECT storage_bucket_id FROM storage_buckets_backups WHERE name=?", fullName).Scan(&bucketID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return -1, api.StatusErrorf(http.StatusNotFound, "Storage bucket backup not found")
+		}
 
-		return b.BucketID, err
+		return bucketID, err
 	},
 	path: func(fullName string) string {
 		return internalUtil.VarPath("backups", "buckets", daemonTestSuiteDefaultStoragePool, project.StorageBucket(api.ProjectDefaultName, fullName))
