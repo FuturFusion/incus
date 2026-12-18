@@ -1499,6 +1499,19 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 		var volumeMembers map[customVolumeSnapshotKey]map[string]struct{}
 
 		err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			allVolumes, err := tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeCustom, true)
+			if err != nil {
+				return fmt.Errorf("Failed getting volumes for auto custom volume snapshot task: %w", err)
+			}
+
+			// Dependent volume snapshots are managed with their instance snapshots.
+			dependentVolumes := map[customVolumeSnapshotKey]struct{}{}
+			for _, v := range allVolumes {
+				if util.IsTrue(v.Config["dependent"]) {
+					dependentVolumes[customVolumeSnapshotKeyFor(v)] = struct{}{}
+				}
+			}
+
 			// Get the list of expired custom volume snapshots for this member (or remote).
 			allExpiredSnapshots, err := tx.GetExpiredStorageVolumeSnapshots(ctx, true)
 			if err != nil {
@@ -1506,6 +1519,11 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 			}
 
 			for _, v := range allExpiredSnapshots {
+				_, dependent := dependentVolumes[customVolumeSnapshotKeyFor(v)]
+				if dependent {
+					continue
+				}
+
 				if v.NodeID < 0 {
 					// Keep a separate list of remote volumes in order to select a member to
 					// perform the snapshot expiry on later.
@@ -1530,12 +1548,12 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 				}
 			}
 
-			allVolumes, err := tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeCustom, true)
-			if err != nil {
-				return fmt.Errorf("Failed getting volumes for auto custom volume snapshot task: %w", err)
-			}
-
 			for _, v := range allVolumes {
+				_, dependent := dependentVolumes[customVolumeSnapshotKeyFor(v)]
+				if dependent {
+					continue
+				}
+
 				err = project.AllowSnapshotCreation(projects[v.ProjectName])
 				if err != nil {
 					continue

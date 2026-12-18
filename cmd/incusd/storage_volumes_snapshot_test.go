@@ -303,6 +303,195 @@ func (s *storageVolumesSnapshotTestSuite) checkSnapshotTaskPlacement(expiry bool
 	}
 }
 
+func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskDependentVolumes() {
+	ctx := context.Background()
+	_, err := dbStoragePoolCreateAndUpdateCache(ctx, s.d.State(), "otherPool", "", "mock", map[string]string{})
+	s.Require().NoError(err)
+
+	err = s.d.State().DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		ownID, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "own"})
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), ownID, map[string]string{"features.profiles": "false", "features.storage.volumes": "true"})
+	})
+	s.Require().NoError(err)
+
+	type volumeFixture struct {
+		projectName     string
+		poolName        string
+		name            string
+		config          map[string]string
+		expiredSnapshot bool
+		snapshotConfig  map[string]string
+		poolWide        bool
+	}
+
+	cases := []struct {
+		name    string
+		opType  operationtype.Type
+		volumes []volumeFixture
+		want    int
+	}{
+		{
+			name:   "expiry-dependent-local",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "true"}, expiredSnapshot: true},
+			},
+			want: 0,
+		},
+		{
+			name:   "expiry-dependent-pool-wide",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "true"}, expiredSnapshot: true, poolWide: true},
+			},
+			want: 0,
+		},
+		{
+			name:   "expiry-plain",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{expiredSnapshot: true},
+			},
+			want: 1,
+		},
+		{
+			name:   "expiry-false-parent-true-snapshot",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "false"}, expiredSnapshot: true, snapshotConfig: map[string]string{"dependent": "true"}},
+			},
+			want: 1,
+		},
+		{
+			name:   "expiry-project-isolation",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{expiredSnapshot: true},
+				{projectName: "own", config: map[string]string{"dependent": "true"}},
+			},
+			want: 1,
+		},
+		{
+			name:   "expiry-pool-isolation",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{expiredSnapshot: true},
+				{poolName: "otherPool", config: map[string]string{"dependent": "true"}},
+			},
+			want: 1,
+		},
+		{
+			name:   "expiry-name-isolation",
+			opType: operationtype.CustomVolumeSnapshotsExpire,
+			volumes: []volumeFixture{
+				{expiredSnapshot: true},
+				{name: "vol2", config: map[string]string{"dependent": "true"}},
+			},
+			want: 1,
+		},
+		{
+			name:   "creation-dependent-local",
+			opType: operationtype.VolumeSnapshotCreate,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "true", "snapshots.schedule": "* * * * *"}},
+			},
+			want: 0,
+		},
+		{
+			name:   "creation-dependent-pool-wide",
+			opType: operationtype.VolumeSnapshotCreate,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "true", "snapshots.schedule": "* * * * *"}, poolWide: true},
+			},
+			want: 0,
+		},
+		{
+			name:   "creation-plain",
+			opType: operationtype.VolumeSnapshotCreate,
+			volumes: []volumeFixture{
+				{config: map[string]string{"snapshots.schedule": "* * * * *"}},
+			},
+			want: 1,
+		},
+		{
+			name:   "creation-false",
+			opType: operationtype.VolumeSnapshotCreate,
+			volumes: []volumeFixture{
+				{config: map[string]string{"dependent": "false", "snapshots.schedule": "* * * * *"}},
+			},
+			want: 1,
+		},
+	}
+
+	for _, c := range cases {
+		s.Run(c.name, func() {
+			now := time.Now().UTC()
+			err := s.d.State().DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, "DELETE FROM storage_volumes WHERE type = ?", db.StoragePoolVolumeTypeCustom)
+				if err != nil {
+					return err
+				}
+
+				// Write records directly to include dependent volumes with a snapshot schedule.
+				for _, v := range c.volumes {
+					if v.projectName == "" {
+						v.projectName = api.ProjectDefaultName
+					}
+
+					if v.poolName == "" {
+						v.poolName = daemonTestSuiteDefaultStoragePool
+					}
+
+					if v.name == "" {
+						v.name = "vol1"
+					}
+
+					if v.config == nil {
+						v.config = map[string]string{}
+					}
+
+					poolID, err := tx.GetStoragePoolID(ctx, v.poolName)
+					if err != nil {
+						return err
+					}
+
+					volID, err := tx.CreateStoragePoolVolume(ctx, v.projectName, v.name, "", db.StoragePoolVolumeTypeCustom, poolID, v.config, db.StoragePoolVolumeContentTypeFS, now.Add(-2*time.Hour))
+					if err != nil {
+						return err
+					}
+
+					if v.expiredSnapshot {
+						snapshotConfig := v.snapshotConfig
+						if snapshotConfig == nil {
+							snapshotConfig = map[string]string{}
+						}
+
+						_, err = tx.CreateStorageVolumeSnapshot(ctx, v.projectName, v.name+"/snap0", "", db.StoragePoolVolumeTypeCustom, poolID, snapshotConfig, now.Add(-time.Hour), now.Add(-30*time.Minute))
+						if err != nil {
+							return err
+						}
+					}
+
+					if v.poolWide {
+						_, err = tx.Tx().ExecContext(ctx, "UPDATE storage_volumes SET node_id = NULL WHERE id = ?", volID)
+						if err != nil {
+							return err
+						}
+					}
+				}
+
+				return nil
+			})
+			s.Require().NoError(err)
+			s.Require().Equal(c.want, s.runSnapshotTask(c.opType))
+		})
+	}
+}
+
 func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskCreationPlacement() {
 	s.checkSnapshotTaskPlacement(false, operationtype.VolumeSnapshotCreate)
 }
