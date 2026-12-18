@@ -1474,7 +1474,7 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	"volatile.vm.needs_reset": validate.Optional(validate.IsBool),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.vm.rtc_adjustment)
-	// Real Time Clock adjustment time to allow virtual machines to run on a different base than the host.
+	// Real Time Clock adjustment in seconds at virtual machine startup; positive values move the RTC forward and negative values move it backward.
 	// ---
 	//  type: int64
 	//  shortdesc: Real Time Clock change adjustment

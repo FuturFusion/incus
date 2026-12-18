@@ -4203,7 +4203,7 @@
 					},
 					{
 						"volatile.vm.rtc_adjustment": {
-							"longdesc": "Real Time Clock adjustment time to allow virtual machines to run on a different base than the host.",
+							"longdesc": "Real Time Clock adjustment in seconds at virtual machine startup; positive values move the RTC forward and negative values move it backward.",
 							"shortdesc": "Real Time Clock change adjustment",
 							"type": "int64"
 						}

@@ -127,8 +127,19 @@ This notably will cause:
  - On Windows:
 
    - Some unsupported virtual devices to be disabled
-   - The {abbr}`RTC (Real Time Clock)` clock to start from the host's local time and retain that UTC offset on later starts, including after a move to another host
+   - The {abbr}`RTC (Real Time Clock)` clock to start from the host's local time by default and retain that UTC offset on later starts, including after a move to another host
    - IOMMU handling to switch to an Intel IOMMU controller
+
+By default, a new Windows VM's RTC starts from the host's local time, which Windows normally interprets as its own local time; different UTC offsets therefore produce an incorrect clock.
+The Incus agent can correct a clock that is behind the host's, but does not correct one that is ahead.
+To give a new Windows VM on a UTC host the correct time, set `volatile.vm.rtc_adjustment` before its first start to the UTC offset in seconds of the time zone Windows will use at that start.
+For example, add `-c volatile.vm.rtc_adjustment=-18000` to the creation command for UTC-5, or `-c volatile.vm.rtc_adjustment=3600` for UTC+1.
+Use the guest's UTC offset in effect at the first start, including daylight saving time.
+For a first start on a non-UTC host, subtract the host's UTC offset at the start time shifted by the adjustment from the guest's offset.
+This instance setting works without the agent or network time and cannot be set in a profile.
+It only sets the RTC: for an ISO installation, use the installer's initial time zone, which may differ from the zone you configure later, and check the time once Windows is installed.
+For a VM that has already started with the wrong time, correct its time inside Windows.
+Incus records RTC changes made by the guest and applies them on later starts.
 ```
 
 To launch a VM that boots from an ISO, you must first create a VM.
