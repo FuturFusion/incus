@@ -6902,6 +6902,9 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 			return err
 		}
 
+		// The qcow2 image is grown here unless a running QEMU may hold it, which grows it over QMP.
+		growImage := true
+
 		for _, entry := range instDevices {
 			c, err := ConnectIfInstanceIsRemote(b.state, entry.args.Project, entry.args.Name, nil)
 			if err != nil {
@@ -6909,6 +6912,9 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 			}
 
 			if c != nil {
+				// A VM on another member may be running there, so its image is not grown from here.
+				growImage = false
+
 				// Send a remote notification.
 				devs := []string{}
 				for _, devName := range entry.devices {
@@ -6928,8 +6934,15 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				}
 
 				if !inst.IsRunning() {
+					// A VM that is not cleanly stopped may still have a QEMU process holding the image.
+					if inst.State() != strings.ToUpper(api.Stopped.String()) {
+						growImage = false
+					}
+
 					continue
 				}
+
+				growImage = false
 
 				for _, devName := range entry.devices {
 					runConf := deviceConfig.RunConfig{}
@@ -6945,6 +6958,13 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 						return err
 					}
 				}
+			}
+		}
+
+		if growImage && drivers.IsQcow2Block(newVol) {
+			err = b.qcow2Resize(nil, newVol, newSize, op)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -9970,7 +9990,7 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	return nil
 }
 
-// qcow2Resize resizes a QCOW2 volume.
+// qcow2Resize resizes a QCOW2 volume; a nil instance means the caller found no running instance using it.
 func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size string, op *operations.Operation) error {
 	// Return if this is not a qcow2 image.
 	if !drivers.IsQcow2Block(vol) {
@@ -9978,7 +9998,7 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 	}
 
 	// For a running instance, the QMP command is used.
-	if inst.IsRunning() {
+	if inst != nil && inst.IsRunning() {
 		return nil
 	}
 
@@ -10008,7 +10028,12 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 			return err
 		}
 
-		if sizeBytes <= int64(imgInfo.VirtualSize) {
+		// An equal size needs no resize, as after an earlier attempt or with an equivalent size string.
+		if sizeBytes == int64(imgInfo.VirtualSize) {
+			return nil
+		}
+
+		if sizeBytes < int64(imgInfo.VirtualSize) {
 			return fmt.Errorf("Qcow2 volume cannot be shrunk")
 		}
 
