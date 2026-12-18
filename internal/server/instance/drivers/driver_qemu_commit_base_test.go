@@ -275,7 +275,7 @@ func TestIssue60MigrationSnapshotCommitBase(t *testing.T) {
 		greetingDone <- err
 	}()
 
-	finalize, err := d.sendMigrationSnapshot(ctx, root, source, false)
+	finalize, err := d.sendMigrationSnapshot(ctx, root, source, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}

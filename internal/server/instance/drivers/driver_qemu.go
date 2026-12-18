@@ -1030,7 +1030,7 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, nil, d.QMPLogFilePath(), qemuDetachDisk(d.state, d.id))
 	if err == nil {
 		// Preserve retained guest writes when QEMU responds, but allow cleanup after a monitor timeout or disconnect.
-		err = d.mergeRetainedEphemeralSnapshots(monitor)
+		err = d.mergeRetainedBeforeStop(monitor)
 		if err != nil && !errors.Is(err, qmp.ErrMonitorDisconnect) && !errors.Is(err, qmp.ErrMonitorTimeout) {
 			d.logger.Error("Refusing to stop the VM process", logger.Ctx{"target": target, "reason": reason, "err": err})
 			monitor.Disconnect()
@@ -8018,7 +8018,7 @@ func (d *qemu) Stop(stateful bool) error {
 	}
 
 	// Quitting would discard the guest writes a temporary migration snapshot still holds.
-	err = d.mergeRetainedEphemeralSnapshots(monitor)
+	err = d.mergeRetainedBeforeStop(monitor)
 	if err != nil {
 		if !errors.Is(err, qmp.ErrMonitorDisconnect) && !errors.Is(err, qmp.ErrMonitorTimeout) {
 			op.Done(err)
@@ -10615,7 +10615,7 @@ func (d *qemu) finishMigrationSend(op *operationlock.InstanceOperation, reverter
 			if unknownErr != nil {
 				reverter.Success()
 
-				err = fmt.Errorf("The live migration's outcome could not be established. The source instance was left as it is, and this migration will not automatically resume it. After making sure the target does not run the instance, recover the source cold with a forced stop and a start; a forced stop deletes an ephemeral instance: %w", unknownErr)
+				err = fmt.Errorf("The live migration's outcome could not be established. The source instance was left as it is, and this migration will not automatically resume it. After ensuring that the target does not run the instance, use a forced stop if needed to end the source QEMU. Start the source only after its disk data has been verified or recovered; a forced stop deletes an ephemeral instance: %w", unknownErr)
 				op.Done(err)
 				return err
 			}
@@ -10972,6 +10972,26 @@ func (d *qemu) mergeRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
 	return nil
 }
 
+// mergeRetainedBeforeStop merges back retained temporary snapshots before QEMU ends, except for a guest whose state went out in full.
+func (d *qemu) mergeRetainedBeforeStop(monitor *qmp.Monitor) error {
+	status, err := monitor.Status()
+	if err != nil || status != qemuPostMigrate {
+		return d.mergeRetainedEphemeralSnapshots(monitor)
+	}
+
+	// QEMU reports postmigrate, so leave the source snapshots and their markers alone here.
+	snapshots, err := d.retainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return fmt.Errorf("%w: %w", api.StatusErrorf(http.StatusLocked, "Operation refused: cannot inspect temporary migration snapshots; fix the storage and retry"), err)
+	}
+
+	if len(snapshots) > 0 {
+		d.logger.Warn("Ending QEMU without merging back temporary migration snapshots, the guest's state went out in a migration", logger.Ctx{"snapshots": fmt.Sprint(snapshots)})
+	}
+
+	return nil
+}
+
 // recoverRetainedEphemeralSnapshots leaves snapshots owned by an active live migration alone.
 func (d *qemu) recoverRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
 	snapshots, err := d.retainedEphemeralSnapshots(monitor)
@@ -11127,7 +11147,8 @@ func (d *qemu) createMigrationSnapshot(diskName string, diskSize int64, snapshot
 // sendMigrationSnapshot transfers the snapshot to the target.
 // If finalize is true, it performs cleanup after migration.
 // Otherwise, it returns a finalize function that can be called later.
-func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, filesystemConn io.ReadWriteCloser, finalize bool) (func() error, error) {
+// Without mergeSource the finalize leaves the snapshot attached instead of merging it back into the source disk.
+func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, filesystemConn io.ReadWriteCloser, finalize bool, mergeSource bool) (func() error, error) {
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return nil, err
@@ -11342,15 +11363,21 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 
 		d.logger.Debug("Removed NBD storage target device")
 
+		// The target holds the snapshot's writes now, the caller decides whether the source copy gets them too.
+		if !mergeSource {
+			return nil
+		}
+
 		// Merge snapshot back to the source disk so we don't lose the writes.
 		err = monitor.BlockCommit(snapshotDiskName, "", baseNode)
 		if err != nil {
 			return fmt.Errorf("Failed merging migration storage snapshot: %w", err)
 		}
 
+		// The writes are merged back, a failure to drop the node must not make a rollback merge them again.
 		err = monitor.RemoveBlockDevice(snapshotDiskName)
 		if err != nil {
-			return fmt.Errorf("Failed removing temporary snapshot disk device: %w", err)
+			d.logger.Warn("Temporary migration snapshot committed but cleanup failed", logger.Ctx{"overlay": snapshotDiskName, "err": err})
 		}
 
 		return nil
@@ -11879,6 +11906,9 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	rootTransferDone := false
 	dependentTransferDone := map[string]bool{}
 
+	// With a shared root the dependents' snapshots stay unmerged until the hand-over's outcome is known.
+	dependentMerged := map[string]bool{}
+
 	parameters := map[string]any{
 		"cpu-throttle-initial":       50,
 		"throttle-trigger-threshold": 20,
@@ -12162,7 +12192,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			}
 
 			reverter.Add(func() {
-				if !dependentTransferDone[diskName] {
+				if !dependentMerged[diskName] {
 					mergeOverlay(cleanup)
 				}
 			})
@@ -12276,7 +12306,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	var finalizeRootTransfer func() error
 	if !sameSharedStorage {
-		finalizeRootTransfer, err = d.sendMigrationSnapshot(ctx, rootDiskName, filesystemConn, false)
+		finalizeRootTransfer, err = d.sendMigrationSnapshot(ctx, rootDiskName, filesystemConn, false, true)
 		if err != nil {
 			return fmt.Errorf("Failed transferring snapshot disk: %w", err)
 		}
@@ -12295,7 +12325,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	if sameSharedStorage && len(volSourceArgs.DependentVolumes) > 0 {
 		earlyDependent = d.blockNodeName(linux.PathNameEncode(volSourceArgs.DependentVolumes[0].DeviceName))
 
-		finalizeEarlyDependent, err = d.sendMigrationSnapshot(ctx, earlyDependent, filesystemConn, false)
+		finalizeEarlyDependent, err = d.sendMigrationSnapshot(ctx, earlyDependent, filesystemConn, false, !sameSharedStorage)
 		if err != nil {
 			return fmt.Errorf("Failed transferring snapshot disk: %w", err)
 		}
@@ -12487,16 +12517,19 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 				continue
 			}
 
-			_, err = d.sendMigrationSnapshot(ctx, diskName, filesystemConn, true)
+			_, err = d.sendMigrationSnapshot(ctx, diskName, filesystemConn, true, !sameSharedStorage)
 			if err != nil {
 				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
 			}
 
 			dependentTransferDone[diskName] = true
+			dependentMerged[diskName] = !sameSharedStorage
 		}
 
-		// Every temporary snapshot of this attempt is merged back now.
-		d.removeMigrationMarker(migrationMarker)
+		// Every temporary snapshot of this attempt is merged back now, a shared root's dependents wait for the hand-over.
+		if !sameSharedStorage {
+			d.removeMigrationMarker(migrationMarker)
+		}
 	}
 
 	// With the guest paused, flush any pending config volume writes (TPM state, UEFI
@@ -12538,6 +12571,17 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		default:
 			// Neither resume nor merge back: the target may already run the guest.
 			reverter.Success()
+
+			// With a shared root the dependents' snapshots were not merged back, their source copies are stale.
+			if sameSharedStorage && len(volSourceArgs.DependentVolumes) > 0 {
+				disks := []string{}
+				for _, vol := range volSourceArgs.DependentVolumes {
+					disks = append(disks, vol.DeviceName)
+				}
+
+				err = fmt.Errorf("%w; the source copies of disks %s lack the guest writes made since their temporary migration snapshots were activated; starting from them without recovering those writes would use stale disks, and the target's disks may hold that data", err, strings.Join(disks, ", "))
+			}
+
 			return fmt.Errorf("%w: %w", errMigrationOutcomeUnknown, err)
 		}
 	}
@@ -12560,6 +12604,11 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	}
 
 	reverter.Success()
+
+	// The target holds the dependents' writes, this attempt's unmerged snapshots go with this QEMU.
+	if sameSharedStorage && len(volSourceArgs.DependentVolumes) > 0 {
+		d.removeMigrationMarker(migrationMarker)
+	}
 
 	if clusterMoveSourceName != "" || (move && !d.IsEphemeral()) {
 		// A moved instance gets deleted on the source, so stop it rather than ever running it here again.

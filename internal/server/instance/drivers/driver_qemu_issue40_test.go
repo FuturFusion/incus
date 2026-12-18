@@ -18,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 )
 
@@ -257,25 +259,84 @@ func issue40Index(commands []bug107Command, name string, node string, start int)
 	return -1
 }
 
+// TestIssue40PostMigrateStop leaves retained snapshots untouched after QEMU reports a hand-over.
+func TestIssue40PostMigrateStop(t *testing.T) {
+	for _, name := range []string{"stop", "stop_hook"} {
+		t.Run(name, func(t *testing.T) {
+			d, model := newIssue63Fixture(t, true)
+			if name == "stop_hook" {
+				issue37AttachDB(t, d)
+			}
+
+			marker := issue37Seed(t, d, issue37AttemptA, ".json")
+			model.mu.Lock()
+			// The real hook owns monitor cleanup; the harness only bounds its call.
+			if name == "stop_hook" {
+				model.quit = nil
+			}
+
+			model.status = qemuPostMigrate
+			for _, node := range model.nodes {
+				node.inactive = true
+			}
+
+			model.mu.Unlock()
+
+			err := bug109Run(t, d, model, func() error {
+				if name == "stop_hook" {
+					return d.onStop("stop", qmp.EventVMShutdownReasonGuestShutdown)
+				}
+
+				return d.Stop(false)
+			})
+			require.Equal(t, 0, issue63Count(model, "block-commit"))
+			require.Equal(t, 1, issue63Count(model, "quit"))
+			if name == "stop" {
+				require.NoError(t, err)
+				require.FileExists(t, marker)
+			} else {
+				require.ErrorIs(t, err, errIssue63Reached)
+				require.NoDirExists(t, issue37Dir(d.Name()))
+				rows := issue37Warnings(t, d.state)
+				require.Len(t, rows, 1)
+				require.Contains(t, rows[0].LastMessage, issue37AttemptA)
+				require.Contains(t, rows[0].LastMessage, "may be lost or only partly merged")
+				require.Equal(t, 1, rows[0].Count)
+			}
+		})
+	}
+}
+
 // TestIssue40EarlyDependent checks transfer ordering and recovery with real accepted NBD peer connections.
 func TestIssue40EarlyDependent(t *testing.T) {
-	for _, name := range []string{"one", "two", "transferred_root", "readiness_failure_settles", "abort_during_early_mirror", "failure_after_ready", "later_failure"} {
+	for _, name := range []string{"one", "two", "transferred_root", "readiness_failure_settles", "abort_during_early_mirror", "failure_after_ready", "later_failure", "continue_error_completed", "failed", "unknown", "cleanup_failure"} {
 		t.Run(name, func(t *testing.T) {
 			bug107FakeQemuImg(t)
 			d, model := newBug109Fixture(t)
 			connectPeer := issue40Peer(t, d)
 			filesystem := issue40NewFilesystem(t)
 
+			ctx, cancel := context.WithTimeout(context.Background(), 3*issue40Timeout)
+			defer cancel()
+			clusterMove := "source"
+			if name == "transferred_root" || name == "cleanup_failure" {
+				clusterMove = ""
+			}
+
 			devices := []string{"data"}
-			if name == "two" || name == "later_failure" {
+			if name == "two" || name == "later_failure" || name == "failed" || name == "unknown" {
 				devices = append(devices, "other")
+			}
+
+			if name == "unknown" {
+				slices.Reverse(devices)
 			}
 
 			root := d.blockNodeName("root")
 			data := d.blockNodeName("data")
 			overlay := ephemeralSnapshotName(data)
 			targets := map[string]bool{migrationNBDTarget(root): true}
-			overlays := map[string]bool{}
+			overlays := map[string]bool{ephemeralSnapshotName(root): true}
 			volumes := &localMigration.VolumeSourceArgs{}
 			volumes.DependentVolumes = slices.Grow(volumes.DependentVolumes, len(devices))[:len(devices)]
 
@@ -300,6 +361,21 @@ func TestIssue40EarlyDependent(t *testing.T) {
 				model.fail["migrate"] = errors.New("Injected state start failure")
 			}
 
+			switch name {
+			case "continue_error_completed":
+				model.fail["migrate-continue"] = errors.New("Injected lost continue reply")
+				model.migrationCancel = "completed"
+				model.statusCancel = qemuPostMigrate
+			case "failed":
+				model.migrationContinue = "failed"
+			case "unknown":
+				model.migrationContinue = "device"
+				model.migrationCancel = "cancelling"
+				model.statusCancel = "paused"
+			case "cleanup_failure":
+				model.fail["blockdev-del"] = errors.New("Injected node removal failure")
+			}
+
 			// The overlay whose mirror fails to report it is in sync, none when empty.
 			failing := ""
 			switch name {
@@ -311,6 +387,7 @@ func TestIssue40EarlyDependent(t *testing.T) {
 
 			readinessPending := false
 			readinessFailed := false
+			var markerAtContinueErr, markerAtQuitErr error
 			model.beforeReply = func(command bug107Command) bool {
 				var replyErr error
 				switch command.Execute {
@@ -352,6 +429,42 @@ func TestIssue40EarlyDependent(t *testing.T) {
 						model.mu.Unlock()
 					}
 
+				case "migrate-continue":
+					if clusterMove != "" {
+						_, markerAtContinueErr = os.Stat(issue37Dir(d.Name()))
+					}
+
+					if name == "unknown" {
+						cancel()
+					}
+
+					model.mu.Lock()
+					if model.status == qemuPostMigrate {
+						// Model the inactive source nodes after a completed live hand-over.
+						for _, node := range model.nodes {
+							node.inactive = true
+						}
+					}
+
+					model.mu.Unlock()
+
+				case "migrate_cancel":
+					model.mu.Lock()
+					if name == "unknown" {
+						model.fail["query-migrate"] = errors.New("Injected monitor failure")
+					}
+
+					if model.status == qemuPostMigrate {
+						for _, node := range model.nodes {
+							node.inactive = true
+						}
+					}
+
+					model.mu.Unlock()
+
+				case "quit":
+					_, markerAtQuitErr = os.Stat(issue37Dir(d.Name()))
+
 				case "stop":
 					model.mu.Lock()
 					model.status = "paused"
@@ -380,13 +493,6 @@ func TestIssue40EarlyDependent(t *testing.T) {
 
 			model.mu.Unlock()
 
-			clusterMove := "source"
-			if name == "transferred_root" {
-				clusterMove = ""
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 3*issue40Timeout)
-			defer cancel()
 			pool := &bug107Pool{check: func() error { return nil }}
 			committed := false
 			err := bug109Run(t, d, model, func() error {
@@ -398,23 +504,43 @@ func TestIssue40EarlyDependent(t *testing.T) {
 			mirror := issue40Index(commands, "blockdev-mirror", overlay, 0)
 			cancelJob := issue40Index(commands, "block-job-cancel", overlay, 0)
 			commit := issue40Index(commands, "block-commit", overlay, 0)
+			continued := issue40Index(commands, "migrate-continue", "", 0)
+			if clusterMove != "" && continued >= 0 {
+				require.NoError(t, markerAtContinueErr, "The live attempt must remain recorded until hand-over is confirmed")
+			}
 
 			switch name {
-			case "one", "two", "transferred_root":
+			case "one", "two", "transferred_root", "continue_error_completed", "cleanup_failure":
 				require.NoError(t, err)
 				require.Equal(t, clusterMove != "", committed)
 				require.GreaterOrEqual(t, migrate, 0)
 				require.GreaterOrEqual(t, mirror, 0)
 				require.Greater(t, cancelJob, migrate)
-				require.Greater(t, commit, cancelJob)
 
-				if name == "transferred_root" {
+				if clusterMove == "" {
+					require.Greater(t, commit, cancelJob)
 					rootMirror := issue40Index(commands, "blockdev-mirror", ephemeralSnapshotName(root), 0)
 					require.GreaterOrEqual(t, rootMirror, 0)
 					require.Less(t, rootMirror, migrate)
 					require.Greater(t, mirror, migrate)
 					require.Len(t, bug107Commands(commands, "blockdev-mirror"), 2)
+
+					rootCommits := 0
+					for i := issue40Index(commands, "block-commit", ephemeralSnapshotName(root), 0); i >= 0; i = issue40Index(commands, "block-commit", ephemeralSnapshotName(root), i+1) {
+						rootCommits++
+					}
+
+					require.Equal(t, 1, rootCommits)
+					model.mu.Lock()
+					rootWritten := model.nodes[root].written[42]
+					model.mu.Unlock()
+					require.True(t, rootWritten, "A transferred root must still be merged back")
 				} else {
+					require.Equal(t, -1, commit)
+					require.Empty(t, bug107Commands(commands, "block-commit"))
+					require.Greater(t, continued, cancelJob)
+					require.Greater(t, issue40Index(commands, "quit", "", 0), continued)
+					require.ErrorIs(t, markerAtQuitErr, os.ErrNotExist)
 					require.Less(t, mirror, migrate)
 					require.Len(t, bug107Commands(commands, "blockdev-mirror"), len(devices))
 				}
@@ -424,6 +550,29 @@ func TestIssue40EarlyDependent(t *testing.T) {
 					require.Greater(t, second, cancelJob)
 					require.Greater(t, second, migrate)
 				}
+
+			case "failed":
+				require.ErrorContains(t, err, "Migrate call failed")
+				require.False(t, committed)
+				require.Greater(t, continued, cancelJob)
+				resume := issue40Index(commands, "cont", "", 0)
+				require.Greater(t, resume, continued)
+				for _, device := range devices {
+					firstCommit := issue40Index(commands, "block-commit", ephemeralSnapshotName(d.blockNodeName(device)), 0)
+					require.Greater(t, firstCommit, resume)
+				}
+
+				require.Equal(t, -1, issue40Index(commands, "quit", "", 0))
+
+			case "unknown":
+				require.ErrorIs(t, err, errMigrationOutcomeUnknown)
+				require.ErrorContains(t, err, "the source copies of disks other, data lack the guest writes made since their temporary migration snapshots were activated")
+				require.ErrorContains(t, err, "starting from them without recovering those writes would use stale disks, and the target's disks may hold that data")
+				require.False(t, committed)
+				require.Greater(t, continued, cancelJob)
+				require.Empty(t, bug107Commands(commands, "block-commit"))
+				require.Equal(t, -1, issue40Index(commands, "cont", "", 0))
+				require.Equal(t, -1, issue40Index(commands, "quit", "", 0))
 
 			case "readiness_failure_settles":
 				require.ErrorContains(t, err, "Failed transferring migration storage snapshot")
@@ -465,7 +614,10 @@ func TestIssue40EarlyDependent(t *testing.T) {
 				require.Less(t, mirror, migrate)
 				require.Greater(t, issue40Index(commands, "block-commit", failing, 0), issue40Index(commands, "blockdev-mirror", failing, 0))
 
-				// The first dependent was finalized and merged back before the failure, the rollback leaves it alone.
+				// The first mirror was settled without merging, so rollback must recover its writes after resuming.
+				resume := issue40Index(commands, "cont", "", 0)
+				require.Greater(t, resume, issue40Index(commands, "blockdev-mirror", failing, 0))
+				require.Greater(t, commit, resume)
 				commits := 0
 				for i := issue40Index(commands, "block-commit", overlay, 0); i >= 0; i = issue40Index(commands, "block-commit", overlay, i+1) {
 					commits++
@@ -474,12 +626,70 @@ func TestIssue40EarlyDependent(t *testing.T) {
 				require.Equal(t, 1, commits)
 			}
 
-			model.mu.Lock()
-			written := model.nodes[data].written[42]
-			_, retained := model.nodes[overlay]
-			model.mu.Unlock()
-			require.True(t, written, "The source base must contain the guest write")
-			require.False(t, retained, "C2-lite must still merge and remove the overlay")
+			if name == "unknown" {
+				markers, globErr := filepath.Glob(filepath.Join(issue37Dir(d.Name()), "*.json"))
+				require.NoError(t, globErr)
+				require.Len(t, markers, 1)
+			} else {
+				require.NoDirExists(t, issue37Dir(d.Name()))
+			}
+
+			keepOverlays := committed || name == "unknown"
+			for _, device := range devices {
+				disk := d.blockNodeName(device)
+				snapshot := ephemeralSnapshotName(disk)
+				model.mu.Lock()
+				written := model.nodes[disk].written[42]
+				held, retained := model.nodes[snapshot]
+				overlayWritten := retained && held.written[42]
+				top := model.devices[device]
+				model.mu.Unlock()
+				if keepOverlays {
+					require.False(t, written, "The source base of %s must remain unchanged", device)
+					require.Equal(t, snapshot, top)
+					require.True(t, retained, "The source overlay of %s must remain attached", device)
+					require.True(t, overlayWritten, "The source overlay of %s must retain the guest write", device)
+				} else {
+					require.True(t, written, "The source base of %s must contain the guest write", device)
+					require.Equal(t, disk, top)
+					require.Equal(t, name == "cleanup_failure", retained, "Only failed node removal may leave the merged overlay of %s", device)
+				}
+			}
 		})
 	}
+}
+
+// TestIssue40StopWithoutRunState checks that a stop whose run state query fails still merges the retained snapshots back.
+func TestIssue40StopWithoutRunState(t *testing.T) {
+	d, model := newIssue63Fixture(t, true)
+	monitor, err := d.qmpConnect()
+	require.NoError(t, err)
+
+	model.mu.Lock()
+	model.fail["query-status"] = errors.New("Injected status failure")
+	model.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- d.Stop(false) }()
+	select {
+	case err = <-done:
+	case <-model.quit:
+		_ = os.Remove(d.monitorPath())
+		monitor.Disconnect()
+		operationlock.Get(d.Project().Name, d.Name()).Done(nil)
+		select {
+		case err = <-done:
+		case <-time.After(issue40Timeout):
+			t.Fatal("Stop did not return after the deliberate disconnect")
+		}
+
+	case <-time.After(issue40Timeout):
+		_ = os.Remove(d.monitorPath())
+		monitor.Disconnect()
+		operationlock.Get(d.Project().Name, d.Name()).Done(nil)
+		t.Fatal("Stop neither refused nor reached quit")
+	}
+
+	require.NoError(t, err)
+	issue63Order(t, model, "block-commit", "quit")
 }

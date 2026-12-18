@@ -47,7 +47,7 @@ func (d *qemu) recoverAdoptedMigrationSnapshots() error {
 
 	switch migration.Status {
 	case "", "none", "completed", "cancelled", "failed":
-		// No transfer in progress: the snapshots get merged before a hand-over, so a completed one was an earlier migration.
+		// No transfer is in progress; recovery still requires a safe run state.
 	case "setup", "active", "wait-unplug", "pre-switchover", "cancelling":
 		// Nobody continues the abandoned transfer, cancelling it gives a guest it stopped its earlier run state back.
 		outcome := d.settleOutgoingMigration(monitor, nil)

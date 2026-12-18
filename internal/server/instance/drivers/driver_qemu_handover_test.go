@@ -579,7 +579,7 @@ func TestBug109MigrationSendResult(t *testing.T) {
 					t.Errorf("Unknown outcome lost its sentinel: %v", err)
 				}
 
-				want := "The live migration's outcome could not be established. The source instance was left as it is, and this migration will not automatically resume it. After making sure the target does not run the instance, recover the source cold with a forced stop and a start; a forced stop deletes an ephemeral instance: " + unknownErr.Error()
+				want := "The live migration's outcome could not be established. The source instance was left as it is, and this migration will not automatically resume it. After ensuring that the target does not run the instance, use a forced stop if needed to end the source QEMU. Start the source only after its disk data has been verified or recovered; a forced stop deletes an ephemeral instance: " + unknownErr.Error()
 				if err == nil || err.Error() != want {
 					t.Errorf("Unknown outcome reported %v, want %q", err, want)
 				}

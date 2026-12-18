@@ -89,7 +89,7 @@ func TestIssue35MigrationSnapshotFinalize(t *testing.T) {
 				greetingDone <- err
 			}()
 
-			finalize, err := d.sendMigrationSnapshot(ctx, root, conn, false)
+			finalize, err := d.sendMigrationSnapshot(ctx, root, conn, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}
