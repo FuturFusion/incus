@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: incus\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-11-09 17:04-0500\n"
+"POT-Creation-Date: 2026-12-04 22:26+0000\n"
 "PO-Revision-Date: 2026-04-21 03:01+0000\n"
 "Last-Translator: Anonymous <noreply@weblate.org>\n"
 "Language-Team: Swedish <https://hosted.weblate.org/projects/incus/cli/sv/>\n"
@@ -772,7 +772,7 @@ msgstr "--target kan inte användas med instanser"
 msgid "--expanded cannot be used with a server"
 msgstr "--expanded kan inte användas med en server"
 
-#: cmd/incus/copy.go:197
+#: cmd/incus/copy.go:199
 msgid "--instance-only can't be passed when the source is a snapshot"
 msgstr "--instance-only kan inte anges när källan är en ögonblicksbild"
 
@@ -794,7 +794,7 @@ msgstr ""
 msgid "--no-profiles cannot be used together with other arguments"
 msgstr "--no-profiles kan inte användas tillsammans med andra argument"
 
-#: cmd/incus/copy.go:152
+#: cmd/incus/copy.go:153
 msgid "--no-profiles cannot be used with --refresh"
 msgstr "--no-profiles kan inte användas tillsammans med --refresh"
 
@@ -829,7 +829,7 @@ msgstr ""
 msgid "--refresh can only be used with --stateless"
 msgstr "--refresh kan endast användas med instanser"
 
-#: cmd/incus/copy.go:208
+#: cmd/incus/copy.go:210
 msgid "--refresh can only be used with instances"
 msgstr "--refresh kan endast användas med instanser"
 
@@ -1352,7 +1352,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:180 cmd/incus/create.go:209 cmd/incus/move.go:273
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:273
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1714,7 +1714,7 @@ msgid "Cluster member %s removed from group %s"
 msgstr "Klustermedlem %s borttagen från grupp %s"
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
-#: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:68
+#: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
 #: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:71
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
@@ -1818,7 +1818,7 @@ msgstr ""
 "Komprimeringsalgoritm som ska användas (ingen för okomprimerat, ignoreras "
 "för ISO-lagringsvolymer)"
 
-#: cmd/incus/copy.go:60 cmd/incus/create.go:62 cmd/incus/import.go:55
+#: cmd/incus/copy.go:61 cmd/incus/create.go:62 cmd/incus/import.go:55
 #, fuzzy
 msgid ""
 "Config key/value to apply to the new instance (may be passed multiple times)"
@@ -1906,7 +1906,7 @@ msgstr "Innehållstyp: %s"
 msgid "Control: %s (%s)"
 msgstr "Kontroll: %s (%s)"
 
-#: cmd/incus/copy.go:66 cmd/incus/move.go:69
+#: cmd/incus/copy.go:67 cmd/incus/move.go:69
 msgid "Copy a stateful instance stateless"
 msgstr "Kopiera en tillståndsberoende instans tillståndsfri"
 
@@ -1935,11 +1935,11 @@ msgstr ""
 "avbild\n"
 "uppdaterad. Det kräver att källan är ett alias och att den är offentlig."
 
-#: cmd/incus/copy.go:46
+#: cmd/incus/copy.go:47
 msgid "Copy instances within or in between servers"
 msgstr "Kopiera instanser inom eller mellan servrar"
 
-#: cmd/incus/copy.go:47
+#: cmd/incus/copy.go:48
 msgid ""
 "Copy instances within or in between servers\n"
 "\n"
@@ -1975,7 +1975,7 @@ msgstr "Kopiera profilärvda enheter och åsidosätt konfigurationsnycklar"
 msgid "Copy profiles"
 msgstr "Kopiera profiler"
 
-#: cmd/incus/copy.go:65
+#: cmd/incus/copy.go:66
 msgid "Copy the instance without its snapshots"
 msgstr "Kopiera instansen utan dess ögonblicksbilder"
 
@@ -1983,7 +1983,7 @@ msgstr "Kopiera instansen utan dess ögonblicksbilder"
 msgid "Copy the volume without its snapshots"
 msgstr "Kopiera volymen utan dess ögonblicksbilder"
 
-#: cmd/incus/copy.go:69 cmd/incus/image.go:184 cmd/incus/move.go:72
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:72
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr "Kopiera till ett annat projekt än källan"
@@ -2225,7 +2225,7 @@ msgstr "Skapa nya instansfilmallar"
 msgid "Create the custom storage volume if it doesn't already exist"
 msgstr "Skapa nya anpassade lagringsvolymer"
 
-#: cmd/incus/copy.go:70 cmd/incus/create.go:71
+#: cmd/incus/copy.go:71 cmd/incus/create.go:71
 msgid "Create the instance with no profiles applied"
 msgstr "Skapa instansen utan att tillämpa några profiler"
 
@@ -2727,7 +2727,7 @@ msgstr "Drivrutin: %v (%v)"
 msgid "Dump YAML config to stdout"
 msgstr "Skriv ut YAML-konfigurationen till stdout"
 
-#: cmd/incus/copy.go:72
+#: cmd/incus/copy.go:73
 msgid ""
 "During incremental copy, exclude source snapshots earlier than latest target "
 "snapshot"
@@ -2966,7 +2966,7 @@ msgid ""
 "times)"
 msgstr "Miljövariabel att ställa in (t.ex. HOME=/home/foo)"
 
-#: cmd/incus/copy.go:63 cmd/incus/create.go:65
+#: cmd/incus/copy.go:64 cmd/incus/create.go:65
 msgid "Ephemeral instance"
 msgstr "Tillfällig instans"
 
@@ -3636,7 +3636,7 @@ msgstr "Det gick inte att läsa från filen: %w"
 msgid "Failed to read from stdin: %w"
 msgstr "Läsning från stdin misslyckades: %w"
 
-#: cmd/incus/copy.go:391
+#: cmd/incus/copy.go:412
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr "Det gick inte att uppdatera målinstansen '%s': %v"
@@ -4451,7 +4451,7 @@ msgstr ""
 "Ignorera eventuella konfigurerade automatiska utgångsdatum för "
 "lagringsvolymen"
 
-#: cmd/incus/copy.go:73 cmd/incus/move.go:73
+#: cmd/incus/copy.go:74 cmd/incus/move.go:73
 msgid "Ignore copy errors for volatile files"
 msgstr "Ignorera kopieringsfel för flyktiga filer"
 
@@ -7472,7 +7472,7 @@ msgstr "Nytt alias att definiera vid målet"
 msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr "Nya alias att lägga till i avbildningen"
 
-#: cmd/incus/copy.go:61 cmd/incus/create.go:64 cmd/incus/import.go:56
+#: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
 #: cmd/incus/move.go:63
 #, fuzzy
 msgid ""
@@ -7795,7 +7795,7 @@ msgstr "Pausa instanser"
 msgid "Peer description"
 msgstr "Peer-beskrivning"
 
-#: cmd/incus/copy.go:71
+#: cmd/incus/copy.go:72
 msgid "Perform an incremental copy"
 msgstr "Utför en inkrementell kopiering"
 
@@ -7986,7 +7986,7 @@ msgstr "Profilbeskrivning"
 msgid "Profile to apply to the new image (may be passed multiple times)"
 msgstr "Profil som ska tillämpas på den nya avbildningen"
 
-#: cmd/incus/copy.go:62 cmd/incus/create.go:63
+#: cmd/incus/copy.go:63 cmd/incus/create.go:63
 #, fuzzy
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr "Profil som ska tillämpas på den nya instansen"
@@ -8200,7 +8200,7 @@ msgstr "Uppdatera och uppdatera befintliga kopior av lagringsvolymer"
 msgid "Refresh images"
 msgstr "Uppdatera avbildningar"
 
-#: cmd/incus/copy.go:436
+#: cmd/incus/copy.go:457
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "Uppdateringsinstans: %s"
@@ -9634,7 +9634,7 @@ msgstr "Lagringspool %s väntar på medlem %s"
 msgid "Storage pool description"
 msgstr "Beskrivning av lagringspool"
 
-#: cmd/incus/copy.go:67 cmd/incus/create.go:68 cmd/incus/import.go:54
+#: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
 #: cmd/incus/move.go:70
 msgid "Storage pool name"
 msgstr "Lagringspoolens namn"
@@ -10083,6 +10083,20 @@ msgstr "Servern implementerar inte den nyare v2-resurs-API:n"
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr "Servern implementerar inte den nyare v2-resurs-API:n"
 
+#: cmd/incus/copy.go:390
+msgid ""
+"The source may have handed its running state over to the target. Check both "
+"servers before recovery. Before starting or resuming a stopped or paused "
+"source, make sure the target is not running the instance."
+msgstr ""
+
+#: cmd/incus/copy.go:307
+msgid ""
+"The source server does not support stopping the source after the hand-over. "
+"Both instances may run until the source is stopped; an interrupted or failed "
+"move can leave both running."
+msgstr ""
+
 #: cmd/incus/network.go:537
 #, c-format
 msgid "The specified NIC does not point to the given network (found %s)"
@@ -10200,7 +10214,7 @@ msgstr ""
 "Eller för en virtuell maskin: incus launch images:%s --vm"
 
 #: cmd/incus/config.go:294 cmd/incus/config.go:480 cmd/incus/config.go:646
-#: cmd/incus/config.go:732 cmd/incus/copy.go:172 cmd/incus/info.go:407
+#: cmd/incus/config.go:732 cmd/incus/copy.go:173 cmd/incus/info.go:407
 #: cmd/incus/network.go:906 cmd/incus/storage.go:500
 msgid "To use --target, the destination remote must be a cluster"
 msgstr ""
@@ -10226,7 +10240,7 @@ msgstr "Transceivertyp: %s"
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr "Överföringsläge, ett av pull (standard), push eller relay"
 
-#: cmd/incus/copy.go:64 cmd/incus/image.go:183 cmd/incus/move.go:67
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:67
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr "Överföringsläge. Drag, tryck eller relä"
@@ -10242,7 +10256,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr "Överför avbildning: %s"
 
-#: cmd/incus/copy.go:369 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "Överföring av instans: %s"
@@ -11109,7 +11123,7 @@ msgstr "Du kan inte använda -t och -T samtidigt"
 msgid "You can't pass -t or -T at the same time as --mode"
 msgstr "Du kan inte ange -t eller -T samtidigt som --mode"
 
-#: cmd/incus/copy.go:159
+#: cmd/incus/copy.go:160
 msgid "You must specify a destination instance name"
 msgstr "Du måste ange ett namn på målinstansen"
 

@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: lxd\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-11-09 17:04-0500\n"
+"POT-Creation-Date: 2026-12-04 22:26+0000\n"
 "PO-Revision-Date: 2026-04-21 03:03+0000\n"
 "Last-Translator: meipeter <meipeter114514@outlook.com>\n"
 "Language-Team: Chinese (Simplified Han script) <https://hosted.weblate.org/"
@@ -768,7 +768,7 @@ msgstr "--target 不能与实例一起使用"
 msgid "--expanded cannot be used with a server"
 msgstr "--expanded 不能与服务器一起使用"
 
-#: cmd/incus/copy.go:197
+#: cmd/incus/copy.go:199
 msgid "--instance-only can't be passed when the source is a snapshot"
 msgstr "当来源是快照时，无法传递 --instance-only"
 
@@ -791,7 +791,7 @@ msgstr ""
 msgid "--no-profiles cannot be used together with other arguments"
 msgstr "--no-profiles 不能与 --refresh 一起使用"
 
-#: cmd/incus/copy.go:152
+#: cmd/incus/copy.go:153
 msgid "--no-profiles cannot be used with --refresh"
 msgstr "--no-profiles 不能与 --refresh 一起使用"
 
@@ -826,7 +826,7 @@ msgstr ""
 msgid "--refresh can only be used with --stateless"
 msgstr "--refresh 只能与实例一起使用"
 
-#: cmd/incus/copy.go:208
+#: cmd/incus/copy.go:210
 msgid "--refresh can only be used with instances"
 msgstr "--refresh 只能与实例一起使用"
 
@@ -1339,7 +1339,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:180 cmd/incus/create.go:209 cmd/incus/move.go:273
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:273
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1694,7 +1694,7 @@ msgid "Cluster member %s removed from group %s"
 msgstr "已从组 %s 中移除集群成员 %s"
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
-#: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:68
+#: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
 #: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:71
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
@@ -1796,7 +1796,7 @@ msgid ""
 "volumes)"
 msgstr "要使用的压缩算法（留空表示不压缩）"
 
-#: cmd/incus/copy.go:60 cmd/incus/create.go:62 cmd/incus/import.go:55
+#: cmd/incus/copy.go:61 cmd/incus/create.go:62 cmd/incus/import.go:55
 #, fuzzy
 msgid ""
 "Config key/value to apply to the new instance (may be passed multiple times)"
@@ -1883,7 +1883,7 @@ msgstr "内容类型：%s"
 msgid "Control: %s (%s)"
 msgstr "控制：%s（%s）"
 
-#: cmd/incus/copy.go:66 cmd/incus/move.go:69
+#: cmd/incus/copy.go:67 cmd/incus/move.go:69
 msgid "Copy a stateful instance stateless"
 msgstr "无状态复制有状态实例"
 
@@ -1912,11 +1912,11 @@ msgstr ""
 "auto-update 标志指示服务器保持此镜像的最新状态。\n"
 "需要源是别名，并且是公开的。"
 
-#: cmd/incus/copy.go:46
+#: cmd/incus/copy.go:47
 msgid "Copy instances within or in between servers"
 msgstr "在服务器内或服务器之间复制实例"
 
-#: cmd/incus/copy.go:47
+#: cmd/incus/copy.go:48
 msgid ""
 "Copy instances within or in between servers\n"
 "\n"
@@ -1949,7 +1949,7 @@ msgstr "复制配置文件继承的设备并覆盖配置密钥"
 msgid "Copy profiles"
 msgstr "复制配置文件"
 
-#: cmd/incus/copy.go:65
+#: cmd/incus/copy.go:66
 msgid "Copy the instance without its snapshots"
 msgstr "复制实例但不复制快照"
 
@@ -1957,7 +1957,7 @@ msgstr "复制实例但不复制快照"
 msgid "Copy the volume without its snapshots"
 msgstr "复制卷但不复制快照"
 
-#: cmd/incus/copy.go:69 cmd/incus/image.go:184 cmd/incus/move.go:72
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:72
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr "复制到与源不同的项目"
@@ -2200,7 +2200,7 @@ msgstr "创建新的实例文件模板"
 msgid "Create the custom storage volume if it doesn't already exist"
 msgstr "创建新的自定义存储卷"
 
-#: cmd/incus/copy.go:70 cmd/incus/create.go:71
+#: cmd/incus/copy.go:71 cmd/incus/create.go:71
 msgid "Create the instance with no profiles applied"
 msgstr "创建未应用配置文件的实例"
 
@@ -2701,7 +2701,7 @@ msgstr "驱动：%v（%v）"
 msgid "Dump YAML config to stdout"
 msgstr "将 YAML 配置转储到标准输出"
 
-#: cmd/incus/copy.go:72
+#: cmd/incus/copy.go:73
 msgid ""
 "During incremental copy, exclude source snapshots earlier than latest target "
 "snapshot"
@@ -2930,7 +2930,7 @@ msgid ""
 "times)"
 msgstr "要设置的环境变量（例如 HOME=/HOME/foo）"
 
-#: cmd/incus/copy.go:63 cmd/incus/create.go:65
+#: cmd/incus/copy.go:64 cmd/incus/create.go:65
 msgid "Ephemeral instance"
 msgstr "临时实例"
 
@@ -3580,7 +3580,7 @@ msgstr "无法从标准输入读取：%w"
 msgid "Failed to read from stdin: %w"
 msgstr "无法从标准输入读取：%w"
 
-#: cmd/incus/copy.go:391
+#: cmd/incus/copy.go:412
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr "刷新目标实例“%s”失败：%v"
@@ -4362,7 +4362,7 @@ msgstr "忽略该实例的任何自动过期时间配置"
 msgid "Ignore any configured auto-expiry for the storage volume"
 msgstr "忽略该存储卷的任何自动过期时间配置"
 
-#: cmd/incus/copy.go:73 cmd/incus/move.go:73
+#: cmd/incus/copy.go:74 cmd/incus/move.go:73
 msgid "Ignore copy errors for volatile files"
 msgstr "忽略易失性文件的复制错误"
 
@@ -6975,7 +6975,7 @@ msgstr ""
 msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr ""
 
-#: cmd/incus/copy.go:61 cmd/incus/create.go:64 cmd/incus/import.go:56
+#: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
 #: cmd/incus/move.go:63
 msgid ""
 "New key/value to apply to a specific device (may be passed multiple times)"
@@ -7284,7 +7284,7 @@ msgstr ""
 msgid "Peer description"
 msgstr ""
 
-#: cmd/incus/copy.go:71
+#: cmd/incus/copy.go:72
 msgid "Perform an incremental copy"
 msgstr ""
 
@@ -7472,7 +7472,7 @@ msgstr ""
 msgid "Profile to apply to the new image (may be passed multiple times)"
 msgstr ""
 
-#: cmd/incus/copy.go:62 cmd/incus/create.go:63
+#: cmd/incus/copy.go:63 cmd/incus/create.go:63
 #, fuzzy
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr "要应用于新实例的配置键/值"
@@ -7680,7 +7680,7 @@ msgstr ""
 msgid "Refresh images"
 msgstr "刷新镜像列表"
 
-#: cmd/incus/copy.go:436
+#: cmd/incus/copy.go:457
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "正在刷新实例: %s"
@@ -9012,7 +9012,7 @@ msgstr ""
 msgid "Storage pool description"
 msgstr ""
 
-#: cmd/incus/copy.go:67 cmd/incus/create.go:68 cmd/incus/import.go:54
+#: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
 #: cmd/incus/move.go:70
 msgid "Storage pool name"
 msgstr ""
@@ -9431,6 +9431,20 @@ msgstr ""
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr ""
 
+#: cmd/incus/copy.go:390
+msgid ""
+"The source may have handed its running state over to the target. Check both "
+"servers before recovery. Before starting or resuming a stopped or paused "
+"source, make sure the target is not running the instance."
+msgstr ""
+
+#: cmd/incus/copy.go:307
+msgid ""
+"The source server does not support stopping the source after the hand-over. "
+"Both instances may run until the source is stopped; an interrupted or failed "
+"move can leave both running."
+msgstr ""
+
 #: cmd/incus/network.go:537
 #, c-format
 msgid "The specified NIC does not point to the given network (found %s)"
@@ -9535,7 +9549,7 @@ msgid ""
 msgstr ""
 
 #: cmd/incus/config.go:294 cmd/incus/config.go:480 cmd/incus/config.go:646
-#: cmd/incus/config.go:732 cmd/incus/copy.go:172 cmd/incus/info.go:407
+#: cmd/incus/config.go:732 cmd/incus/copy.go:173 cmd/incus/info.go:407
 #: cmd/incus/network.go:906 cmd/incus/storage.go:500
 msgid "To use --target, the destination remote must be a cluster"
 msgstr ""
@@ -9560,7 +9574,7 @@ msgstr ""
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr ""
 
-#: cmd/incus/copy.go:64 cmd/incus/image.go:183 cmd/incus/move.go:67
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:67
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr ""
@@ -9576,7 +9590,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr ""
 
-#: cmd/incus/copy.go:369 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr ""
@@ -10391,7 +10405,7 @@ msgstr ""
 msgid "You can't pass -t or -T at the same time as --mode"
 msgstr ""
 
-#: cmd/incus/copy.go:159
+#: cmd/incus/copy.go:160
 msgid "You must specify a destination instance name"
 msgstr ""
 
