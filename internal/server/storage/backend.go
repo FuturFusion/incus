@@ -12175,7 +12175,8 @@ func (b *backend) GetCustomVolumeNBD(projectName string, volName string, writabl
 
 // connectOfflineNBD spawns qemu-nbd for the given volume.
 func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn, func(), error) {
-	socketPath := filepath.Join(internalUtil.RunPath(fmt.Sprintf("%s-nbd.sock", vol.Name())))
+	// Give each export its own socket and keep the name short.
+	socketPath := internalUtil.RunPath(fmt.Sprintf("nbd-%s.sock", rand.Text()))
 
 	cmd := exec.Command("qemu-nbd", fmt.Sprintf("--socket=%s", socketPath))
 	if !writable {
@@ -12293,7 +12294,7 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 		}
 	}
 
-	b.logger.Debug("Dial NBD server (offline mode)", logger.Ctx{"socketPath": socketPath})
+	b.logger.Debug("Dial NBD server (offline mode)", logger.Ctx{"volName": vol.Name(), "volType": vol.Type(), "socketPath": socketPath})
 	nbdConn, err := net.Dial("unix", socketPath)
 	if err != nil {
 		killNBD()

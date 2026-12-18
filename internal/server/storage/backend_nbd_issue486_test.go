@@ -83,7 +83,7 @@ type issue486Fixture struct {
 	b      *backend
 	d      *issue486Driver
 	vol    drivers.Volume
-	socket string
+	runDir string
 }
 
 // newIssue486Fixture creates the image, the run directory and a backend using an issue486Driver.
@@ -97,7 +97,13 @@ func newIssue486Fixture(t *testing.T) *issue486Fixture {
 		}
 	}
 
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("/tmp", "i486-")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, os.RemoveAll(dir))
+	})
+	require.LessOrEqual(t, len(dir), 40)
+
 	t.Setenv("INCUS_DIR", dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "run"), 0o700))
 
@@ -110,7 +116,7 @@ func newIssue486Fixture(t *testing.T) *issue486Fixture {
 		b:      &backend{name: "p486", driver: d, logger: logger.Log},
 		d:      d,
 		vol:    drivers.NewVolume(d, "p486", drivers.VolumeTypeCustom, drivers.ContentTypeBlock, "default_v1", nil, nil),
-		socket: filepath.Join(dir, "run", "default_v1-nbd.sock"),
+		runDir: filepath.Join(dir, "run"),
 	}
 }
 
@@ -144,7 +150,9 @@ func (f *issue486Fixture) connect(t *testing.T) {
 
 	disconnect()
 	require.NoError(t, f.taskResult(t))
-	require.NoFileExists(t, f.socket)
+	entries, err := os.ReadDir(f.runDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // issue486FakeQemuNBD puts a qemu-nbd shell script with the given body first on PATH.
@@ -188,10 +196,11 @@ func TestIssue486OfflineNBDSlowActivation(t *testing.T) {
 // TestIssue486OfflineNBDForeignSocketDuringActivation checks that a socket present before qemu-nbd starts is never dialed.
 func TestIssue486OfflineNBDForeignSocketDuringActivation(t *testing.T) {
 	f := newIssue486Fixture(t)
+	socketPath := filepath.Join(f.runDir, "default_v1-nbd.sock")
 
 	var accepted atomic.Bool
 	f.d.hook = func() error {
-		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: f.socket, Net: "unix"})
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
 		if err != nil {
 			return err
 		}
@@ -215,7 +224,7 @@ func TestIssue486OfflineNBDForeignSocketDuringActivation(t *testing.T) {
 		_ = listener.Close()
 		<-done
 
-		_, err = os.Stat(f.socket)
+		_, err = os.Stat(socketPath)
 		if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("Foreign socket still present: %v", err)
 		}
@@ -241,7 +250,9 @@ func TestIssue486OfflineNBDWorkerFailure(t *testing.T) {
 	require.Nil(t, disconnect)
 	issue486RequireStatus(t, err, http.StatusInternalServerError, "qemu-nbd failed: Failed when running qemu-nbd: activation failed")
 	require.ErrorIs(t, f.taskResult(t), errIssue486Activation)
-	require.NoFileExists(t, f.socket)
+	entries, err := os.ReadDir(f.runDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // TestIssue486OfflineNBDWorkerFailureAfterCleanup checks that a qemu-nbd failure reported after a slow cleanup is not a timeout.

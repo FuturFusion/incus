@@ -52,7 +52,9 @@ func TestIssue486OfflineNBDPreparationTimeout(t *testing.T) {
 
 	release()
 	require.EqualError(t, f.taskResult(t), "Request timed out before qemu-nbd could be started")
-	require.NoFileExists(t, f.socket)
+	entries, err := os.ReadDir(f.runDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // TestIssue486OfflineNBDSocketTimeoutKillsProcess checks that a qemu-nbd without a socket is refused as retryable and killed.
@@ -76,7 +78,9 @@ func TestIssue486OfflineNBDSocketTimeoutKillsProcess(t *testing.T) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	require.NoError(t, err)
 	require.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH)
-	require.NoFileExists(t, f.socket)
+	entries, err := os.ReadDir(f.runDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // TestIssue486OfflineNBDSocketPhaseOwnAllowance checks that a slow preparation does not shorten the wait for an error delayed by driver cleanup.
