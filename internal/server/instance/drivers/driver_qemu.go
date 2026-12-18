@@ -981,6 +981,15 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	// If QEMU is still running, stop it (handles reboot).
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, nil, d.QMPLogFilePath(), qemuDetachDisk(d.state, d.id))
 	if err == nil {
+		// Preserve retained guest writes when QEMU responds, but allow cleanup after a monitor timeout or disconnect.
+		err = d.mergeRetainedEphemeralSnapshots(monitor)
+		if err != nil && !errors.Is(err, qmp.ErrMonitorDisconnect) && !errors.Is(err, qmp.ErrMonitorTimeout) {
+			d.logger.Error("Refusing to stop the VM process", logger.Ctx{"target": target, "reason": reason, "err": err})
+			monitor.Disconnect()
+			op.Done(err)
+			return err
+		}
+
 		_ = monitor.Quit()
 	}
 
@@ -1147,19 +1156,26 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 		return err
 	}
 
+	// Connect to the monitor.
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
+	// The guest's poweroff would discard the guest writes a temporary migration snapshot still holds.
+	err = d.mergeRetainedEphemeralSnapshots(monitor)
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
 	// If frozen, resume so the signal can be handled.
 	if d.IsFrozen() {
 		err := d.Unfreeze()
 		if err != nil {
 			return err
 		}
-	}
-
-	// Connect to the monitor.
-	monitor, err := d.qmpConnect()
-	if err != nil {
-		op.Done(err)
-		return err
 	}
 
 	// Indicate to the onStop hook that if the VM stops it was due to a clean shutdown because the VM responded
@@ -3569,7 +3585,21 @@ func (d *qemu) RegisterDevices() {
 	d.devicesRegister(d)
 
 	if d.IsRunning() {
-		err := d.startNvramMirror(false)
+		monitor, err := d.qmpConnect()
+		if err == nil {
+			snapshots, discoverErr := d.retainedEphemeralSnapshots(monitor)
+			err = discoverErr
+			if err == nil && len(snapshots) > 0 {
+				err = monitor.SetAction(map[string]string{"shutdown": "pause"})
+				d.logger.Warn("Adopting retained temporary migration snapshots", logger.Ctx{"snapshots": fmt.Sprint(snapshots)})
+			}
+		}
+
+		if err != nil {
+			d.logger.Error("Failed protecting retained temporary migration snapshots", logger.Ctx{"err": err})
+		}
+
+		err = d.startNvramMirror(false)
 		if err != nil {
 			d.logger.Error("Failed mirroring UEFI variables", logger.Ctx{"err": err})
 		}
@@ -7720,6 +7750,17 @@ func (d *qemu) Stop(stateful bool) error {
 		return nil
 	}
 
+	// Quitting would discard the guest writes a temporary migration snapshot still holds.
+	err = d.mergeRetainedEphemeralSnapshots(monitor)
+	if err != nil {
+		if !errors.Is(err, qmp.ErrMonitorDisconnect) && !errors.Is(err, qmp.ErrMonitorTimeout) {
+			op.Done(err)
+			return err
+		}
+
+		d.logger.Warn("Failed recovering temporary migration snapshots, continuing stop", logger.Ctx{"err": err})
+	}
+
 	// Handle stateful stop.
 	if stateful {
 		// Dump the state.
@@ -7830,6 +7871,24 @@ func (d *qemu) IsPrivileged() bool {
 func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 	var err error
 	var monitor *qmp.Monitor
+
+	// The snapshot would miss the guest writes a temporary migration snapshot still holds.
+	if d.IsRunning() {
+		monitor, err = d.qmpConnect()
+		if err != nil {
+			return err
+		}
+
+		err = d.recoverRetainedEphemeralSnapshots(monitor)
+		if err != nil {
+			return err
+		}
+	} else {
+		err = d.refuseRetainedEphemeralSnapshots()
+		if err != nil {
+			return err
+		}
+	}
 
 	// Deal with state.
 	if stateful {
@@ -8056,6 +8115,12 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 
 	if d.IsRunning() {
 		return errors.New("Renaming of running instance not allowed")
+	}
+
+	// A VM process whose stop was refused still holds guest writes, a rename would hide it from the later checks.
+	err = d.refuseRetainedEphemeralSnapshots()
+	if err != nil {
+		return err
 	}
 
 	// Clean things up.
@@ -9256,6 +9321,12 @@ func (d *qemu) Delete(force bool, cleanupDependencies bool) error {
 
 	defer func() { op.Done(err) }()
 
+	// A VM process whose stop was refused still holds guest writes the instance's storage misses.
+	err = d.refuseRetainedEphemeralSnapshots()
+	if err != nil {
+		return err
+	}
+
 	if d.IsRunning() {
 		err = api.StatusErrorf(http.StatusBadRequest, "Instance is running")
 		return err
@@ -9693,6 +9764,15 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
 	if err != nil {
 		return err
+	}
+
+	// A cluster move would hand over storage missing the guest writes a VM process whose stop was refused still holds.
+	if !args.Live && args.ClusterMoveSourceName != "" {
+		err = d.refuseRetainedEphemeralSnapshots()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
 	}
 
 	// Let a guest stopping during the transfer abort the migration, its stop hook then waits for the cleanup.
@@ -10266,11 +10346,18 @@ func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 // mergeEphemeralSnapshot merges an ephemeral snapshot of a disk back into the node it was taken of and removes it.
 // On merge failure the overlay is kept attached as it still holds the guest's writes.
 func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, diskName string, overlayNode string, baseNode string) error {
-	// Resume guest (this is needed as it will prevent merging the snapshot if paused).
+	// Resume the guest the migration paused.
 	err := d.resumeGuest(monitor)
 	if err != nil {
 		d.logger.Warn("Failed resuming instance", logger.Ctx{"err": err})
 	}
+
+	return d.commitEphemeralSnapshot(monitor, diskName, overlayNode, baseNode)
+}
+
+// commitEphemeralSnapshot commits an attached temporary snapshot without changing the guest's run state.
+func (d *qemu) commitEphemeralSnapshot(monitor *qmp.Monitor, diskName string, overlayNode string, baseNode string) error {
+	var err error
 
 	// Merge the snapshot back into the source disk so we don't lose writes,
 	// retrying as failures can be transient.
@@ -10301,6 +10388,136 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, diskName string, ove
 	if err != nil {
 		d.logger.Error("Failed removing temporary snapshot disk device", logger.Ctx{"err": err})
 		return err
+	}
+
+	return nil
+}
+
+type qemuRetainedSnapshot struct {
+	disk    string
+	overlay string
+	base    string
+}
+
+// retainedEphemeralSnapshots finds temporary snapshots that currently receive guest writes.
+func (d *qemu) retainedEphemeralSnapshots(monitor *qmp.Monitor) ([]qemuRetainedSnapshot, error) {
+	nodes, err := monitor.QueryBlockNodes()
+	if err != nil {
+		return nil, err
+	}
+
+	diskNodes := d.diskBlockNodes()
+	snapshots := []qemuRetainedSnapshot{}
+	for _, disk := range diskNodes {
+		for _, overlay := range ephemeralSnapshotNames(disk) {
+			if slices.Contains(diskNodes, overlay) || !slices.Contains(nodes, overlay) {
+				continue
+			}
+
+			chain, err := d.fetchBlockDeviceChain(monitor, disk)
+			if err != nil {
+				return nil, fmt.Errorf("Failed inspecting disk %q: %w", disk, err)
+			}
+
+			if len(chain) == 0 {
+				return nil, fmt.Errorf("No block device found for disk %q", disk)
+			}
+
+			snapshots = append(snapshots, qemuRetainedSnapshot{disk: disk, overlay: overlay, base: chain[len(chain)-1]})
+		}
+	}
+
+	return snapshots, nil
+}
+
+// mergeRetainedEphemeralSnapshots recovers guest writes before an operation can discard their temporary storage.
+func (d *qemu) mergeRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
+	snapshots, err := d.retainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return fmt.Errorf("%w: %w", api.StatusErrorf(http.StatusLocked, "Operation refused: cannot inspect temporary migration snapshots; fix the storage and retry"), err)
+	}
+
+	if len(snapshots) == 0 {
+		return nil
+	}
+
+	for _, snapshot := range snapshots {
+		err = monitor.BlockJobCancelWait(snapshot.overlay)
+		if err != nil {
+			d.logger.Debug("Failed cancelling retained snapshot block job", logger.Ctx{"overlay": snapshot.overlay, "err": err})
+		}
+
+		_ = monitor.RemoveBlockDevice(migrationNBDTarget(snapshot.disk))
+	}
+
+	snapshots, err = d.retainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return fmt.Errorf("%w: %w", api.StatusErrorf(http.StatusLocked, "Operation refused: cannot inspect temporary migration snapshots; fix the storage and retry"), err)
+	}
+
+	for _, snapshot := range snapshots {
+		err = d.commitEphemeralSnapshot(monitor, snapshot.disk, snapshot.overlay, snapshot.base)
+		if err != nil {
+			remaining, discoverErr := d.retainedEphemeralSnapshots(monitor)
+			if discoverErr != nil {
+				return fmt.Errorf("%w: %w", api.StatusErrorf(http.StatusLocked, "Operation refused: cannot inspect temporary migration snapshots; fix the storage and retry"), discoverErr)
+			}
+
+			if slices.ContainsFunc(remaining, func(s qemuRetainedSnapshot) bool { return s.overlay == snapshot.overlay }) {
+				return api.StatusErrorf(http.StatusLocked, "Guest writes remain in temporary migration snapshot %q of disk %q; the operation was refused; fix the storage and retry: %v", snapshot.overlay, snapshot.disk, err)
+			}
+
+			d.logger.Warn("Temporary migration snapshot committed but cleanup failed", logger.Ctx{"disk": snapshot.disk, "overlay": snapshot.overlay, "err": err})
+		}
+
+		d.logger.Warn("Merged retained temporary migration snapshot", logger.Ctx{"disk": snapshot.disk, "overlay": snapshot.overlay})
+	}
+
+	return nil
+}
+
+// recoverRetainedEphemeralSnapshots leaves snapshots owned by an active live migration alone.
+func (d *qemu) recoverRetainedEphemeralSnapshots(monitor *qmp.Monitor) error {
+	snapshots, err := d.retainedEphemeralSnapshots(monitor)
+	if err != nil || len(snapshots) == 0 {
+		return err
+	}
+
+	qemuLiveMigrationsMu.Lock()
+	liveMigration := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
+	qemuLiveMigrationsMu.Unlock()
+
+	if liveMigration != nil {
+		select {
+		case <-liveMigration.handedOver:
+		default:
+			return nil
+		}
+	}
+
+	return d.mergeRetainedEphemeralSnapshots(monitor)
+}
+
+// refuseRetainedEphemeralSnapshots protects destructive operations while this instance's QEMU is still alive.
+func (d *qemu) refuseRetainedEphemeralSnapshots() error {
+	pid, _ := d.pid()
+	if pid <= 0 {
+		return nil
+	}
+
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return nil
+	}
+
+	snapshots, err := d.retainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return api.StatusErrorf(http.StatusLocked, "Operation refused: cannot inspect temporary migration snapshots; fix the storage and retry: %v", err)
+	}
+
+	if len(snapshots) > 0 {
+		snapshot := snapshots[0]
+		return api.StatusErrorf(http.StatusLocked, "Guest writes remain in temporary migration snapshot %q of disk %q; the operation was refused; fix the storage and retry stopping the instance first", snapshot.overlay, snapshot.disk)
 	}
 
 	return nil
@@ -10689,6 +10906,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		return err
 	}
 
+	// The transfer would miss the guest writes a temporary snapshot of an earlier migration still holds.
+	err = d.mergeRetainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return err
+	}
+
 	// Get the root disk device config.
 	rootDiskName, _, err := d.getRootDiskDevice()
 	if err != nil {
@@ -10793,7 +11016,14 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		}
 
 		reverter.Add(func() {
-			err := monitor.SetAction(map[string]string{"shutdown": "poweroff"})
+			// Keep QEMU around on a guest poweroff while a snapshot still holds guest writes, so the stop hook can merge them.
+			snapshots, err := d.retainedEphemeralSnapshots(monitor)
+			if err != nil || len(snapshots) > 0 {
+				d.logger.Warn("Keeping shutdown paused after failed migration", logger.Ctx{"snapshots": fmt.Sprint(snapshots), "err": err})
+				return
+			}
+
+			err = monitor.SetAction(map[string]string{"shutdown": "poweroff"})
 			if err != nil {
 				d.logger.Debug("Failed restoring the shutdown action", logger.Ctx{"err": err})
 			}
@@ -14719,6 +14949,12 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 		return nil, nil, fmt.Errorf("Another NBD operation is already in progress for: %s", blocks[0].NodeName)
 	}
 
+	// The disk's nodes below a temporary migration snapshot miss the guest writes it holds.
+	err = d.recoverRetainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), 1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed starting NBD server: %w", err)
@@ -14873,6 +15109,12 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		return nil, nil, fmt.Errorf("Another NBD operation is already in progress for: %s", blocks[0].NodeName)
 	}
 
+	// A frozen view below a temporary migration snapshot would miss the guest writes it holds.
+	err = d.recoverRetainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Determine the set of block-backed disks that can be exported.
 	namedNodes, err := monitor.QueryNamedBlockNodes()
 	if err != nil {
@@ -14927,6 +15169,11 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 
 		// Also look for the name used before the dash separated scheme.
 		for _, overlayNode := range []string{ephemeralSnapshotName(nodeName), nodeName + "_snap"} {
+			// Another disk's own node is no leftover.
+			if slices.Contains(d.diskBlockNodes(), overlayNode) {
+				continue
+			}
+
 			_, ok := nodeSet[overlayNode]
 			if !ok {
 				continue

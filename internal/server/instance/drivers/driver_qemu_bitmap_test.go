@@ -14,7 +14,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
 	"github.com/lxc/incus/v7/internal/server/db"
@@ -62,6 +64,7 @@ type bug107Arguments struct {
 	ID       string           `json:"id"`
 	Options  []map[string]any `json:"options"`
 	Actions  []bug107Action   `json:"actions"`
+	Shutdown string           `json:"shutdown"`
 }
 
 type bug107Command struct {
@@ -89,9 +92,14 @@ type bug107Monitor struct {
 	failBackingFile      bool
 	readOnlyOnParameters string
 	reverseNodeOrder     bool
+	devices              map[string]string
+	status               string
+	fail                 map[string]error
+	quit                 chan struct{}
+	beforeReply          func(bug107Command) bool
 }
 
-func newBug107Fixture(t *testing.T) (*qemu, *bug107Monitor) {
+func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
 	t.Helper()
 
 	// A runtime directory of its own keeps the monitor socket path short and the cached monitor apart.
@@ -111,6 +119,10 @@ func newBug107Fixture(t *testing.T) (*qemu, *bug107Monitor) {
 		expandedDevices: deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "test"}},
 		state:           &state.State{},
 	}}
+	if len(names) > 0 {
+		d.name = names[0]
+	}
+
 	model := &bug107Monitor{
 		nodes: map[string]*bug107Node{},
 		jobs:  map[string]*bug107Job{},
@@ -143,13 +155,39 @@ func newBug107Fixture(t *testing.T) (*qemu, *bug107Monitor) {
 		t.Fatal(err)
 	}
 
+	// Let the monitor's own initial ring buffer read finish first, a disconnect racing it trips the race detector.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		model.mu.Lock()
+		read := len(bug107Commands(model.commands, "ringbuf-read")) > 0
+		model.mu.Unlock()
+
+		if read {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("Timed out waiting for the monitor's initial ring buffer read")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	// Commands run one at a time, so this one completes after that read.
+	_, err = monitor.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	t.Cleanup(func() {
 		// Disconnect on purpose, so no shutdown event gets handled.
 		monitor.Disconnect()
 
 		_ = listener.Close()
 		err := <-done
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+
+		// A reply to the monitor's own initial ring buffer read can race the disconnect.
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 			t.Error(err)
 		}
 	})
@@ -183,7 +221,12 @@ func (m *bug107Monitor) serve(conn net.Conn) error {
 		m.mu.Lock()
 		m.commands = append(m.commands, command)
 		result, commandErr := m.handle(command)
+		beforeReply := m.beforeReply
 		m.mu.Unlock()
+
+		if beforeReply != nil && !beforeReply(command) {
+			continue
+		}
 
 		response := map[string]any{"id": command.ID}
 		if commandErr != nil {
@@ -195,6 +238,13 @@ func (m *bug107Monitor) serve(conn net.Conn) error {
 		err = encoder.Encode(response)
 		if err != nil {
 			return err
+		}
+
+		if command.Execute == "quit" && m.quit != nil {
+			select {
+			case m.quit <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
@@ -222,6 +272,12 @@ func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
 	}
 
 	overlay.backing = nodeName
+	for device, node := range m.devices {
+		if node == nodeName {
+			m.devices[device] = overlayName
+		}
+	}
+
 	if node.bitmap && node.persistent {
 		node.damaged = true
 	}
@@ -230,6 +286,12 @@ func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
 }
 
 func (m *bug107Monitor) finish(job *bug107Job) {
+	for device, node := range m.devices {
+		if node == job.top {
+			m.devices[device] = job.base
+		}
+	}
+
 	for _, node := range m.nodes {
 		if node.backing == job.top {
 			node.backing = job.base
@@ -238,10 +300,32 @@ func (m *bug107Monitor) finish(job *bug107Job) {
 }
 
 func (m *bug107Monitor) handle(command bug107Command) (any, error) {
+	err := m.fail[command.Execute]
+	if err != nil {
+		return nil, err
+	}
+
 	args := command.Arguments
 	switch command.Execute {
 	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "set-action":
 		return map[string]any{}, nil
+	case "quit", "system_powerdown", "stop", "cont", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
+		return map[string]any{}, nil
+	case "query-block-exports":
+		return []map[string]any{}, nil
+	case "query-block":
+		result := []map[string]any{}
+		for _, device := range slices.Sorted(maps.Keys(m.devices)) {
+			node := m.devices[device]
+			entry := map[string]any{"device": device}
+			if node != "" {
+				entry["inserted"] = map[string]string{"node-name": node}
+			}
+
+			result = append(result, entry)
+		}
+
+		return result, nil
 	case "change-backing-file":
 		if m.failBackingFile {
 			return nil, errors.New("Injected backing file failure")
@@ -260,7 +344,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		return map[string]any{}, nil
 	case "ringbuf-read":
 		return "", nil
+	case "query-chardev":
+		return []map[string]any{{"label": "console", "filename": "ringbuf"}}, nil
 	case "query-status":
+		if m.status != "" {
+			return map[string]string{"status": m.status}, nil
+		}
+
 		return map[string]string{"status": "shutdown"}, nil
 	case "migrate-set-parameters":
 		if m.readOnlyOnParameters != "" {
@@ -312,6 +402,10 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		return result, nil
 	case "transaction":
 		for _, action := range args.Actions {
+			if action.Type == "blockdev-backup" {
+				continue
+			}
+
 			if action.Type != "blockdev-snapshot" {
 				return nil, fmt.Errorf("Unexpected transaction action %q", action.Type)
 			}
@@ -415,6 +509,12 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		delete(m.jobs, args.ID)
 		return map[string]any{}, nil
 	case "blockdev-del":
+		for _, node := range m.devices {
+			if node == args.NodeName {
+				return nil, fmt.Errorf("Node %s is in use", node)
+			}
+		}
+
 		delete(m.nodes, args.NodeName)
 		return map[string]any{}, nil
 	default:

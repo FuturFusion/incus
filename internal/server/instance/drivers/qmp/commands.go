@@ -1364,6 +1364,31 @@ func (m *Monitor) QueryNBDBlockExports() ([]BlockExport, error) {
 	return result, nil
 }
 
+// QueryBlockNodes returns the block nodes currently inserted into guest devices.
+func (m *Monitor) QueryBlockNodes() ([]string, error) {
+	var resp struct {
+		Return []struct {
+			Inserted struct {
+				NodeName string `json:"node-name"`
+			} `json:"inserted"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-block", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	nodes := []string{}
+	for _, block := range resp.Return {
+		if block.Inserted.NodeName != "" {
+			nodes = append(nodes, block.Inserted.NodeName)
+		}
+	}
+
+	return nodes, nil
+}
+
 // QueryNamedBlockNodes returns block nodes names.
 func (m *Monitor) QueryNamedBlockNodes() ([]string, error) {
 	var resp struct {
