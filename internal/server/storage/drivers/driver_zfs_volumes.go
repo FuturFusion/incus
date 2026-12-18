@@ -1172,26 +1172,61 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 			}
 
 			if commonSrcIdx >= 0 {
+				// Names of the snapshots the target holds after the transfer.
+				availableSnapshots := make(map[string]struct{}, len(migrationHeader.SnapshotDatasets))
+
 				// Send only snapshots strictly newer than the common base.
 				for _, dataset := range migrationHeader.SnapshotDatasets[commonSrcIdx+1:] {
 					syncSnapshots = append(syncSnapshots, &migration.Snapshot{Name: &dataset.Name})
+					availableSnapshots[dataset.Name] = struct{}{}
 				}
 
 				// Keep target snapshots whose GUID matches a source snapshot
 				// up to the common base; delete the rest.
 				keepGUIDs := make(map[string]struct{}, commonSrcIdx+1)
+				sourcePrefixByName := make(map[string]string, commonSrcIdx+1)
 				for _, src := range migrationHeader.SnapshotDatasets[:commonSrcIdx+1] {
 					keepGUIDs[src.GUID] = struct{}{}
+					sourcePrefixByName[src.Name] = src.GUID
 				}
 
+				// Check the whole plan before deleting anything, so that a refusal leaves the target as it is.
 				var keptRespSnapshots []ZFSDataset
+				var deleteSnapshots []Volume
 				for i, snapVol := range snapshots {
-					_, keep := keepGUIDs[respSnapshots[i].GUID]
+					target := respSnapshots[i]
+
+					_, keep := keepGUIDs[target.GUID]
 					if keep {
-						keptRespSnapshots = append(keptRespSnapshots, respSnapshots[i])
+						keptRespSnapshots = append(keptRespSnapshots, target)
+
+						guid, ok := sourcePrefixByName[target.Name]
+						if ok && guid == target.GUID {
+							availableSnapshots[target.Name] = struct{}{}
+						}
+
 						continue
 					}
 
+					// A source snapshot up to the common base is not sent again, so deleting
+					// its namesake on the target would leave that snapshot's record without data.
+					_, ok := sourcePrefixByName[target.Name]
+					if ok {
+						return fmt.Errorf("Cannot refresh volume %q: target snapshot %q differs from the source snapshot of the same name (different ZFS GUID)", vol.Name(), target.Name)
+					}
+
+					deleteSnapshots = append(deleteSnapshots, snapVol)
+				}
+
+				// A requested snapshot that is neither sent nor already on the target would get a record without data.
+				for _, snapshot := range volTargetArgs.Snapshots {
+					_, ok := availableSnapshots[snapshot.GetName()]
+					if !ok {
+						return fmt.Errorf("Cannot refresh volume %q: requested snapshot %q would not be transferred and is not already present on the target with the source snapshot's name and ZFS GUID", vol.Name(), snapshot.GetName())
+					}
+				}
+
+				for _, snapVol := range deleteSnapshots {
 					err = d.DeleteVolume(snapVol, op)
 					if err != nil {
 						return err
@@ -1739,6 +1774,29 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		return err
 	}
 
+	targetSnap, err := vol.NewSnapshot(snapUUID)
+	if err != nil {
+		return err
+	}
+
+	// Remove both temporary snapshots on every exit but success, also when creating the source one fails part-way.
+	removeTemporarySnapshots := true
+	defer func() {
+		if !removeTemporarySnapshots {
+			return
+		}
+
+		err := d.DeleteVolumeSnapshot(srcSnap, op)
+		if err != nil {
+			d.logger.Warn("Failed deleting temporary source snapshot for refresh", logger.Ctx{"snapshot": srcSnap.Name(), "err": err})
+		}
+
+		err = d.DeleteVolumeSnapshot(targetSnap, op)
+		if err != nil {
+			d.logger.Warn("Failed deleting temporary target snapshot for refresh", logger.Ctx{"snapshot": targetSnap.Name(), "err": err})
+		}
+	}()
+
 	err = d.CreateVolumeSnapshot(srcSnap, op)
 	if err != nil {
 		return err
@@ -1801,15 +1859,12 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 	}
 
 	// Delete temporary target snapshot.
-	targetSnap, err := vol.NewSnapshot(snapUUID)
-	if err != nil {
-		return err
-	}
-
 	err = d.DeleteVolumeSnapshot(targetSnap, op)
 	if err != nil {
 		return err
 	}
+
+	removeTemporarySnapshots = false
 
 	return restoreQuota()
 }
