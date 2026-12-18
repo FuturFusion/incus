@@ -12765,7 +12765,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		receivedVolumes.Add(instance.DiskVolume{Pool: volWithType.Volume.GetPool(), Name: volWithType.Volume.GetName()}, instance.DiskVolume{Pool: vol.Pool, Name: vol.Name})
 	}
 
-	if args.Refresh {
+	// An instance-only refresh keeps the target's own snapshots, as it does on one member.
+	if args.Refresh && args.Snapshots {
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
 		sourceSnapshotComparable := make([]storagePools.ComparableSnapshot, 0, len(sourceSnapshots))

@@ -255,11 +255,12 @@ func TestIssue533RefreshKeepsTargetSnapshots(t *testing.T) {
 
 func TestIssue533ReceiveVolumeOnlyRefusesTargetSnapshots(t *testing.T) {
 	rows := []struct {
-		name    string
-		kind    string
-		source  []ZFSDataset
-		target  map[string]string
-		refused string
+		name      string
+		kind      string
+		source    []ZFSDataset
+		target    map[string]string
+		refused   string
+		wantError string
 	}{
 		// A source without snapshots must not delete the target's snapshot.
 		{name: "source-without-block", kind: "block", refused: "0"},
@@ -271,19 +272,29 @@ func TestIssue533ReceiveVolumeOnlyRefusesTargetSnapshots(t *testing.T) {
 		{name: "target-only-snapshot", kind: "block", source: []ZFSDataset{{Name: "0", GUID: "g0"}}, target: map[string]string{"1own": "g1"}, refused: "1own"},
 		// An empty requested list with every target snapshot on the source still refreshes.
 		{name: "control-all-on-source", kind: "block", source: []ZFSDataset{{Name: "0", GUID: "g0"}}},
-		// Matching snapshot names allow a volume-only refresh even when their GUIDs differ.
-		{name: "control-same-name-different-guid", kind: "block", source: []ZFSDataset{{Name: "0", GUID: "g0"}}, target: map[string]string{"0": "gX"}},
+		// Matching names are insufficient when the snapshot GUIDs differ.
+		{name: "same-name-different-guid", kind: "block", source: []ZFSDataset{{Name: "0", GUID: "g0"}}, target: map[string]string{"0": "gX"}, refused: "0", wantError: "Cannot refresh volume \"default_vol\" without snapshot transfer: latest target snapshot \"0\" does not match latest source snapshot \"0\" (ZFS GUID)"},
 	}
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			f := issue533Setup(t, row.kind)
 			components := f.components()
+			before := map[string]string{}
+			beforeSnapshots := map[string][]string{}
 			for _, vol := range components {
 				f.seed(vol, "OLD", "OLD")
 				for name, guid := range row.target {
 					p := f.file(f.d.dataset(vol, false)) + "@snapshot-" + name
 					require.NoError(t, os.WriteFile(p, []byte(guid+"\n"+issue531Data(vol, "OWN")), 0o600))
+				}
+
+				dataset := f.d.dataset(vol, false)
+				p := f.file(dataset)
+				before[p] = f.read(p)
+				beforeSnapshots[dataset] = issue533Snapshots(t, f, dataset)
+				for _, snapshotPath := range beforeSnapshots[dataset] {
+					before[snapshotPath] = f.read(snapshotPath)
 				}
 			}
 
@@ -293,6 +304,8 @@ func TestIssue533ReceiveVolumeOnlyRefusesTargetSnapshots(t *testing.T) {
 			for i := len(components) - 1; i >= 0; i-- {
 				conn.frames = append(conn.frames, []byte("migration-x gm\n"+issue531Data(components[i], "NEW")))
 			}
+
+			dataFrames := append([][]byte(nil), conn.frames[1:]...)
 
 			args := localMigration.VolumeTargetArgs{
 				Name:          f.vol.Name(),
@@ -325,22 +338,30 @@ func TestIssue533ReceiveVolumeOnlyRefusesTargetSnapshots(t *testing.T) {
 				return
 			}
 
-			require.EqualError(t, err, `Cannot refresh volume "default_vol" without snapshot transfer: target snapshot "`+row.refused+`" is absent from the source`, "calls:\n%s", calls)
+			wantError := row.wantError
+			if wantError == "" {
+				wantError = `Cannot refresh volume "default_vol" without snapshot transfer: target snapshot "` + row.refused + `" is absent from the source`
+			}
+
+			require.EqualError(t, err, wantError, "calls:\n%s", calls)
 
 			// Nothing was deleted, rolled back, answered or received.
 			require.Zero(t, conn.writes)
 			require.Zero(t, conn.closes)
+			require.Nil(t, conn.current)
+			require.Equal(t, dataFrames, conn.frames)
 			require.NotContains(t, calls, "zfs destroy")
 			require.NotContains(t, calls, "zfs rollback")
 			require.NotContains(t, calls, "zfs receive")
 			require.NotContains(t, calls, "zfs rename")
+			require.NotContains(t, calls, "zfs set")
+			for path, contents := range before {
+				require.Equal(t, contents, f.read(path))
+			}
+
 			for _, vol := range components {
-				p := f.file(f.d.dataset(vol, false))
-				require.Equal(t, issue531Data(vol, "OLD"), f.read(p))
-				require.Equal(t, "g0\n"+issue531Data(vol, "OLD"), f.read(p+"@snapshot-0"))
-				for name, guid := range row.target {
-					require.Equal(t, guid+"\n"+issue531Data(vol, "OWN"), f.read(p+"@snapshot-"+name))
-				}
+				dataset := f.d.dataset(vol, false)
+				require.Equal(t, beforeSnapshots[dataset], issue533Snapshots(t, f, dataset))
 			}
 
 			require.Empty(t, f.asides())

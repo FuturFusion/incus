@@ -1150,6 +1150,15 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 					return fmt.Errorf("Cannot refresh volume %q without snapshot transfer: target snapshot %q is absent from the source", vol.Name(), snapName)
 				}
 			}
+
+			// The source sends the head incrementally from its latest snapshot.
+			if len(respSnapshots) > 0 {
+				targetLatest := respSnapshots[len(respSnapshots)-1]
+				sourceLatest := migrationHeader.SnapshotDatasets[len(migrationHeader.SnapshotDatasets)-1]
+				if targetLatest.GUID == "" || targetLatest.GUID != sourceLatest.GUID {
+					return fmt.Errorf("Cannot refresh volume %q without snapshot transfer: latest target snapshot %q does not match latest source snapshot %q (ZFS GUID)", vol.Name(), targetLatest.Name, sourceLatest.Name)
+				}
+			}
 		} else {
 			// Find the latest source snapshot that also exists on the target
 			// by matching GUIDs, scanning from newest to oldest. Anything

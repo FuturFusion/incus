@@ -402,7 +402,10 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 		}
 
 		createsVolume = response.IsNotFoundError(err)
+	}
 
+	// A volume-only refresh keeps the target's own snapshots, as it does on one member.
+	if c.refresh && !c.volumeOnly {
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
 		sourceSnapshotComparable := make([]storagePools.ComparableSnapshot, 0, len(sourceSnapshots))
