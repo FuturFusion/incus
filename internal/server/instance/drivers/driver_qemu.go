@@ -2481,20 +2481,22 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		return err
 	}
 
-	// Snapshot if needed.
-	snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
-	if err != nil {
-		err = fmt.Errorf("Failed getting startup snapshot info: %w", err)
-		op.Done(err)
-		return err
-	}
-
-	if snapName != "" && expiry != nil {
-		err := d.snapshot(snapName, *expiry, false)
+	// Snapshot if needed, a migration target continues the source's guest so it takes no startup snapshot.
+	if executionCommitted == nil {
+		snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
 		if err != nil {
-			err = fmt.Errorf("Failed taking startup snapshot: %w", err)
+			err = fmt.Errorf("Failed getting startup snapshot info: %w", err)
 			op.Done(err)
 			return err
+		}
+
+		if snapName != "" && expiry != nil {
+			err := d.snapshot(snapName, *expiry, false)
+			if err != nil {
+				err = fmt.Errorf("Failed taking startup snapshot: %w", err)
+				op.Done(err)
+				return err
+			}
 		}
 	}
 
@@ -12535,15 +12537,11 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 					// before passing the data to the CreateInternal method.
 					delete(snapArgs.Config, "size")
 
-					// Ensure that snapshot and parent instance have the same storage pool in
-					// their local root disk device. If the root disk device for the snapshot
-					// comes from a profile on the new instance as well we don't need to do
-					// anything.
-					if snapArgs.Devices != nil {
-						snapLocalRootDiskDeviceKey, _, _ := internalInstance.GetRootDiskDevice(snapArgs.Devices.CloneNative())
-						if snapLocalRootDiskDeviceKey != "" {
-							snapArgs.Devices[snapLocalRootDiskDeviceKey]["pool"] = parentStoragePool
-						}
+					// The snapshot's root, local or from the parent's profiles, must name the pool its volume is received into.
+					snapRootDiskDeviceKey, snapRootDiskDevice, err := internalInstance.GetRootDiskDevice(db.ExpandInstanceDevices(snapArgs.Devices, d.Profiles()).CloneNative())
+					if err == nil && snapRootDiskDevice["pool"] != parentStoragePool {
+						snapRootDiskDevice["pool"] = parentStoragePool
+						snapArgs.Devices[snapRootDiskDeviceKey] = snapRootDiskDevice
 					}
 
 					// Create the snapshot instance.
@@ -12646,9 +12644,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			}
 		}
 
-		// Only delete all instance volumes on error if the pool volume creation has succeeded to
-		// avoid deleting an existing conflicting volume.
-		if !volTargetArgs.Refresh && !isRemoteClusterMove {
+		// Revert only successfully received volumes, including copies created by storage moves on shared pools.
+		if !volTargetArgs.Refresh && (!isRemoteClusterMove || storageMove) {
 			reverter.Add(func() {
 				snapshots, _ := d.Snapshots()
 				snapshotCount := len(snapshots)

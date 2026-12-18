@@ -2139,7 +2139,7 @@ func (d *lxc) selinuxLabelFiles(contextIsNew bool) error {
 }
 
 // Start functions.
-func (d *lxc) startCommon() (string, []func() error, error) {
+func (d *lxc) startCommon(migrationReceive bool) (string, []func() error, error) {
 	postStartHooks := []func() error{}
 
 	reverter := revert.New()
@@ -3008,16 +3008,18 @@ ff02::2 ip6-allrouters
 		_ = os.RemoveAll(d.StatePath())
 	}
 
-	// Snapshot if needed.
-	snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
-	if err != nil {
-		return "", nil, fmt.Errorf("Failed getting startup snapshot info: %w", err)
-	}
-
-	if snapName != "" && expiry != nil {
-		err := d.snapshot(snapName, *expiry, false)
+	// Snapshot if needed, a migration target continues the source's container so it takes no startup snapshot.
+	if !migrationReceive {
+		snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
 		if err != nil {
-			return "", nil, fmt.Errorf("Failed taking startup snapshot: %w", err)
+			return "", nil, fmt.Errorf("Failed getting startup snapshot info: %w", err)
+		}
+
+		if snapName != "" && expiry != nil {
+			err := d.snapshot(snapName, *expiry, false)
+			if err != nil {
+				return "", nil, fmt.Errorf("Failed taking startup snapshot: %w", err)
+			}
 		}
 	}
 
@@ -3209,7 +3211,7 @@ func (d *lxc) start(stateful bool, op *operationlock.InstanceOperation) error {
 	}
 
 	// Run the shared start code.
-	configPath, postStartHooks, err := d.startCommon()
+	configPath, postStartHooks, err := d.startCommon(false)
 	if err != nil {
 		op.Done(err)
 		return err
@@ -7088,19 +7090,26 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	// record because it may be associated to the wrong cluster member. Instead we ascertain the pool to load
 	// using the instance's root disk device.
 	if args.ClusterMoveSourceName == d.name {
-		_, rootDiskDevice, err := d.getRootDiskDevice()
-		if err != nil {
-			return fmt.Errorf("Failed getting root disk: %w", err)
-		}
+		if args.StoragePool != "" {
+			d.storagePool, err = storagePools.LoadByName(d.state, args.StoragePool)
+			if err != nil {
+				return fmt.Errorf("Failed loading storage pool: %w", err)
+			}
+		} else {
+			_, rootDiskDevice, err := d.getRootDiskDevice()
+			if err != nil {
+				return fmt.Errorf("Failed getting root disk: %w", err)
+			}
 
-		if rootDiskDevice["pool"] == "" {
-			return errors.New("The instance's root device is missing the pool property")
-		}
+			if rootDiskDevice["pool"] == "" {
+				return errors.New("The instance's root device is missing the pool property")
+			}
 
-		// Initialize the storage pool cache.
-		d.storagePool, err = storagePools.LoadByName(d.state, rootDiskDevice["pool"])
-		if err != nil {
-			return fmt.Errorf("Failed loading storage pool: %w", err)
+			// Initialize the storage pool cache.
+			d.storagePool, err = storagePools.LoadByName(d.state, rootDiskDevice["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed loading storage pool: %w", err)
+			}
 		}
 	}
 
@@ -7396,15 +7405,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 					// The snapshot's disks follow their dependent volumes to the names they're received under.
 					receivedVolumes.Remap(snapArgs.Devices)
 
-					// Ensure that snapshot and parent container have the same
-					// storage pool in their local root disk device. If the root
-					// disk device for the snapshot comes from a profile on the
-					// new instance as well we don't need to do anything.
-					if snapArgs.Devices != nil {
-						snapLocalRootDiskDeviceKey, _, _ := internalInstance.GetRootDiskDevice(snapArgs.Devices.CloneNative())
-						if snapLocalRootDiskDeviceKey != "" {
-							snapArgs.Devices[snapLocalRootDiskDeviceKey]["pool"] = parentStoragePool
-						}
+					// The snapshot's root, local or from the parent's profiles, must name the pool its volume is received into.
+					snapRootDiskDeviceKey, snapRootDiskDevice, err := internalInstance.GetRootDiskDevice(db.ExpandInstanceDevices(snapArgs.Devices, d.Profiles()).CloneNative())
+					if err == nil && snapRootDiskDevice["pool"] != parentStoragePool {
+						snapRootDiskDevice["pool"] = parentStoragePool
+						snapArgs.Devices[snapRootDiskDeviceKey] = snapRootDiskDevice
 					}
 
 					// Create the snapshot instance.
@@ -7431,9 +7436,8 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			reverter.Add(func() { storagePools.DeleteDependentVolumesFromMigration(d.state, d, dependentVolumes) })
 		}
 
-		// Only delete all instance volumes on error if the pool volume creation has succeeded to
-		// avoid deleting an existing conflicting volume.
-		if !volTargetArgs.Refresh && !isRemoteClusterMove {
+		// Revert only successfully received volumes, including copies created by storage moves on shared pools.
+		if !volTargetArgs.Refresh && (!isRemoteClusterMove || storageMove) {
 			reverter.Add(func() {
 				snapshots, _ := d.Snapshots()
 				snapshotCount := len(snapshots)
@@ -7696,7 +7700,7 @@ func (d *lxc) migrate(args *instance.CriuMigrationArgs) error {
 		}
 
 		// Run the shared start code.
-		configPath, postStartHooks, err := d.startCommon()
+		configPath, postStartHooks, err := d.startCommon(args.Function == "migration")
 		if err != nil {
 			if args.Op != nil {
 				args.Op.Done(err)
