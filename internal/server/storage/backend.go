@@ -3431,7 +3431,7 @@ func (b *backend) MigrateInstance(inst instance.Instance, conn io.ReadWriteClose
 			}
 		}
 
-		err = b.qcow2CheckRunningChain(parent, vol, inst.Project().Name, parentName)
+		err = b.qcow2CheckRunningChain(parent, vol, inst.Project().Name, parentName, "")
 		if err != nil {
 			return err
 		}
@@ -4462,7 +4462,7 @@ func (b *backend) RenameInstanceSnapshot(inst instance.Instance, newName string,
 
 	// A running instance keeps its qcow2 snapshots mounted under their name.
 	if running {
-		err = b.qcow2CheckRunningChain(parentInst, snapVol, inst.Project().Name, parentName)
+		err = b.qcow2CheckRunningChain(parentInst, snapVol, inst.Project().Name, parentName, "")
 		if err != nil {
 			return err
 		}
@@ -6905,12 +6905,12 @@ func (b *backend) MigrateCustomVolume(projectName string, conn io.ReadWriteClose
 	// QEMU selects the block devices of a running instance by position, so check the chain before the target starts receiving.
 	if qcow2Transfer {
 		parentName, _, _ := api.GetParentAndSnapshotName(args.Name)
-		inst, _, err := InstanceByVolumeName(b.state, b.name, projectName, parentName, db.StoragePoolVolumeTypeCustom)
+		inst, devName, err := InstanceByVolumeName(b.state, b.name, projectName, parentName, db.StoragePoolVolumeTypeCustom)
 		if err != nil && !errors.Is(err, ErrVolumeNotAttachedToRunningInstance) {
 			return err
 		}
 
-		err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName)
+		err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName, devName)
 		if err != nil {
 			return err
 		}
@@ -8289,7 +8289,7 @@ func (b *backend) RenameCustomVolumeSnapshot(projectName, volName string, newSna
 		// A running instance keeps its qcow2 snapshots mounted under their name.
 		running = inst != nil
 		if running {
-			err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName)
+			err = b.qcow2CheckRunningChain(inst, vol, projectName, parentName, devName)
 			if err != nil {
 				return err
 			}
@@ -10521,6 +10521,27 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			}
 		}
 
+		// A later snapshot's unfinished deletion doesn't move this snapshot's nodes, so it's left out of the count.
+		err = qcow2CheckBlockCount(inst, devName, volName, len(volSnaps), func() (int, error) {
+			missing := 0
+			for _, snap := range volSnaps[snapIndex+1:] {
+				laterVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snap.Name, vol.Type()), nil)
+				exists, err := b.driver.HasVolume(laterVol)
+				if err != nil {
+					return 0, err
+				}
+
+				if !exists {
+					missing++
+				}
+			}
+
+			return missing, nil
+		})
+		if err != nil {
+			return err
+		}
+
 		if snapIndex+1 < len(volSnaps) {
 			tmpVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, volSnaps[snapIndex+1].Name, vol.Type()), nil)
 			diskPath, err := b.driver.GetQcow2BackingFilePath(tmpVol)
@@ -10825,8 +10846,8 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 	return backingPaths, nil
 }
 
-// qcow2CheckRunningChain refuses while a snapshot deletion of a running instance's qcow2 volume is unfinished, as it shifted the chain positions QEMU selects block devices by.
-func (b *backend) qcow2CheckRunningChain(inst instance.Instance, vol drivers.Volume, projectName string, volName string) error {
+// qcow2CheckRunningChain checks snapshot LVs and the running block-node count.
+func (b *backend) qcow2CheckRunningChain(inst instance.Instance, vol drivers.Volume, projectName string, volName string, devName string) error {
 	if inst == nil || !inst.IsRunning() {
 		return nil
 	}
@@ -10846,6 +10867,39 @@ func (b *backend) qcow2CheckRunningChain(inst instance.Instance, vol drivers.Vol
 		if !exists {
 			return fmt.Errorf("Cannot use live qcow2 volume %q while the deletion of snapshot %q is unfinished, retry its deletion first", volName, snap.Name)
 		}
+	}
+
+	// A VM volume is the instance's root disk.
+	if devName == "" && vol.IsVMBlock() {
+		devName, _, err = internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+		if err != nil {
+			return err
+		}
+	}
+
+	return qcow2CheckBlockCount(inst, devName, volName, len(volSnaps), nil)
+}
+
+// qcow2CheckBlockCount refuses when a running disk's qcow2 block-node count differs from its snapshots plus head.
+func qcow2CheckBlockCount(inst instance.Instance, devName string, volName string, snapshotCount int, unfinished func() (int, error)) error {
+	blockCount, err := inst.Qcow2BlockCount(devName)
+	if err != nil {
+		return fmt.Errorf("Failed checking running qcow2 block chain for volume %q: %w", volName, err)
+	}
+
+	// Snapshots whose deletion is unfinished have already left the chain, they're only looked up on a mismatch.
+	if blockCount != snapshotCount+1 && unfinished != nil {
+		missing, err := unfinished()
+		if err != nil {
+			return err
+		}
+
+		snapshotCount -= missing
+	}
+
+	expectedCount := snapshotCount + 1
+	if blockCount != expectedCount {
+		return fmt.Errorf("Cannot use live qcow2 volume %q: running block chain has %d nodes, expected %d for %d snapshots", volName, blockCount, expectedCount, snapshotCount)
 	}
 
 	return nil
@@ -11384,7 +11438,7 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 	}
 
 	// QEMU selects the block devices of a running instance by position.
-	err = b.qcow2CheckRunningChain(inst, vol, projectName, dbVol.Name)
+	err = b.qcow2CheckRunningChain(inst, vol, projectName, dbVol.Name, deviceName)
 	if err != nil {
 		return err
 	}

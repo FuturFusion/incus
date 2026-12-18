@@ -117,6 +117,7 @@ type Instance interface {
 	PrepareQcow2Snapshot(diskPath string, devName string) (Qcow2SnapshotSwitch, revert.Hook, error)
 	SwitchQcow2Snapshots(switches []Qcow2SnapshotSwitch) error
 	ExportQcow2Block(diskName string, blockIndex int) (func(), string, error)
+	Qcow2BlockCount(devName string) (int, error)
 	ConnectNBD(diskName string, diskSize int64, writable bool) (net.Conn, func(), error)
 	ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error)
 

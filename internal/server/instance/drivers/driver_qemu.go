@@ -16145,6 +16145,22 @@ func (d *qemu) ExportQcow2Block(diskName string, blockIndex int) (func(), string
 	}, exportDiskPath, nil
 }
 
+// Qcow2BlockCount returns the number of qcow2 block nodes positional snapshot operations select from.
+func (d *qemu) Qcow2BlockCount(devName string) (int, error) {
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return 0, err
+	}
+
+	nodeName := d.blockNodeName(linux.PathNameEncode(devName))
+	blockDevs, err := d.fetchBlockDeviceChain(monitor, nodeName)
+	if err != nil {
+		return 0, err
+	}
+
+	return len(blockDevs), nil
+}
+
 func (d *qemu) isQCOW2(devPath string) (bool, error) {
 	imgInfo, err := storageDrivers.Qcow2Info(devPath)
 	if err != nil {

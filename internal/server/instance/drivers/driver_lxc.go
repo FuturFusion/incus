@@ -10194,6 +10194,11 @@ func (d *lxc) ExportQcow2Block(diskName string, diskIndex int) (func(), string, 
 	return nil, "", instance.ErrNotImplemented
 }
 
+// Qcow2BlockCount counts the qcow2 block nodes of a disk. Not supported by containers.
+func (d *lxc) Qcow2BlockCount(devName string) (int, error) {
+	return 0, instance.ErrNotImplemented
+}
+
 // ConnectNBD exports a disk over NBD. Not supported by containers.
 func (d *lxc) ConnectNBD(diskName string, volSize int64, writable bool) (net.Conn, func(), error) {
 	return nil, nil, instance.ErrNotImplemented

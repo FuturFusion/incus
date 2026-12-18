@@ -195,8 +195,9 @@ func (d *issue153Driver) UnmountVolumeSnapshot(vol drivers.Volume, op *operation
 // issue153Instance is the running VM vm1, or its snapshot, whose live commit runs the test's function.
 type issue153Instance struct {
 	instance.Instance
-	name   string
-	commit func() error
+	name      string
+	commit    func() error
+	committed bool
 }
 
 // IsRunning returns true.
@@ -231,7 +232,22 @@ func (i *issue153Instance) ExpandedDevices() deviceConfig.Devices {
 
 // DeleteQcow2Snapshot runs the test's commit.
 func (i *issue153Instance) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFile string) error {
-	return i.commit()
+	err := i.commit()
+	if err != nil {
+		return err
+	}
+
+	i.committed = true
+	return nil
+}
+
+// Qcow2BlockCount reports the single-snapshot fixture's remaining nodes.
+func (i *issue153Instance) Qcow2BlockCount(_ string) (int, error) {
+	if i.committed {
+		return 1, nil
+	}
+
+	return 2, nil
 }
 
 // issue153Fixture is the qcow2 fixture on the real lvmcluster driver over fake LVM commands.
