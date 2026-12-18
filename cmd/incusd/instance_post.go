@@ -347,6 +347,8 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	var targetMemberInfo *db.NodeInfo
 	var targetCandidates []db.NodeInfo
 	if s.ServerClustered && (target != "" || req.Project != "") {
+		var profileProjectName string
+
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 			var targetGroupName string
 
@@ -360,6 +362,8 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			if err != nil {
 				return err
 			}
+
+			profileProjectName = project.ProfileProjectFromRecord(targetProject)
 
 			// Load the cluster members.
 			allMembers, err := tx.GetNodes(ctx)
@@ -419,7 +423,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 					profileFilters := make([]dbCluster.ProfileFilter, 0, len(profileNames))
 					for _, profileName := range profileNames {
 						profileFilters = append(profileFilters, dbCluster.ProfileFilter{
-							Project: &instProject,
+							Project: &profileProjectName,
 							Name:    &profileName,
 						})
 					}
