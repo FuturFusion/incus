@@ -127,7 +127,7 @@ This notably will cause:
  - On Windows:
 
    - Some unsupported virtual devices to be disabled
-   - The {abbr}`RTC (Real Time Clock)` clock to be based on system local time rather than UTC
+   - The {abbr}`RTC (Real Time Clock)` clock to start from the host's local time and retain that UTC offset on later starts, including after a move to another host
    - IOMMU handling to switch to an Intel IOMMU controller
 ```
 

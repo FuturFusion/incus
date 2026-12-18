@@ -95,6 +95,7 @@ import (
 	"github.com/lxc/incus/v7/shared/uefi"
 	"github.com/lxc/incus/v7/shared/units"
 	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 // incus-agent files
@@ -2120,7 +2121,7 @@ func (d *qemu) startupHook(monitor *qmp.Monitor, stage string) error {
 }
 
 // start starts the instance, can use an existing InstanceOperation lock and marks executionCommitted once the guest may run.
-func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executionCommitted *bool) error {
+func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executionCommitted *bool) (retErr error) {
 	d.logger.Debug("Start started", logger.Ctx{"stateful": stateful})
 	defer d.logger.Debug("Start finished", logger.Ctx{"stateful": stateful})
 
@@ -2145,7 +2146,10 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		}
 	}
 
-	defer op.Done(err)
+	// Complete the operation with the error returned by start.
+	defer func() {
+		op.Done(retErr)
+	}()
 
 	// Record (or load) boot state.
 	bs := &qemuBootState{
@@ -2751,14 +2755,8 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	adjustment := d.getStartupRTCAdjustment()
 
 	if d.GuestOS() == osinfo.Windows || adjustment != 0 {
-		base := time.Now().Add(adjustment)
-		if d.GuestOS() == osinfo.Windows {
-			// set base to localtime on windows.
-			base = base.Local()
-		} else {
-			// set base to UTC on !windows.
-			base = base.UTC()
-		}
+		// The adjustment is from UTC, it includes the UTC offset a Windows guest keeps its RTC in.
+		base := time.Now().Add(adjustment).UTC()
 
 		d.conf = append(d.conf, cfg.Section{
 			Name:    "rtc",
@@ -5154,6 +5152,7 @@ func (d *qemu) deviceBootPriorities(base int) (map[string]int, error) {
 	return sortedDevs, nil
 }
 
+// getStartupRTCAdjustment folds the guest's RTC changes into its adjustment and returns the RTC base offset from UTC.
 func (d *qemu) getStartupRTCAdjustment() time.Duration {
 	// Get the current values.
 	adjustment := d.parseRTC("volatile.vm.rtc_adjustment")
@@ -5173,7 +5172,65 @@ func (d *qemu) getStartupRTCAdjustment() time.Duration {
 		d.logger.Error("Failed to set RTC change offset", logger.Ctx{"changes": changes, "err": err})
 	}
 
-	return time.Duration(adjustment) * time.Second
+	startupAdjustment := time.Duration(adjustment) * time.Second
+
+	// A Windows guest keeps its RTC in local time, so keep the UTC offset it was first started with.
+	if d.GuestOS() == osinfo.Windows {
+		startupAdjustment += d.rtcBaseOffset(startupAdjustment)
+	}
+
+	return startupAdjustment
+}
+
+// rtcBaseOffset returns the UTC offset a Windows guest keeps its RTC in, recording the host's on first use.
+func (d *qemu) rtcBaseOffset(adjustment time.Duration) time.Duration {
+	path := filepath.Join(d.Path(), "qemu.rtc")
+
+	// Without a record, start from the host's local time as the RTC of a Windows guest always did.
+	_, hostOffset := time.Now().Add(adjustment).Zone()
+
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		d.logger.Error("Failed reading RTC base offset, using the host's", logger.Ctx{"path": path, "err": err})
+		return time.Duration(hostOffset) * time.Second
+	}
+
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			d.logger.Error("RTC base offset is not a regular file, using the host's", logger.Ctx{"path": path})
+			return time.Duration(hostOffset) * time.Second
+		}
+
+		// A signed int32 and its trailing newline fit in 12 bytes.
+		if info.Size() > 12 {
+			d.logger.Warn("Replacing oversized RTC base offset", logger.Ctx{"path": path, "size": info.Size()})
+		} else {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				d.logger.Error("Failed reading RTC base offset, using the host's", logger.Ctx{"path": path, "err": err})
+				return time.Duration(hostOffset) * time.Second
+			}
+
+			offset, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 32)
+			if err == nil {
+				return time.Duration(offset) * time.Second
+			}
+
+			d.logger.Warn("Replacing invalid RTC base offset", logger.Ctx{"path": path, "err": err})
+		}
+	}
+
+	// Remove any existing entry first so we never write through a planted hard link.
+	err = os.Remove(path)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		err = os.WriteFile(path, []byte(strconv.Itoa(hostOffset)+"\n"), 0o600)
+	}
+
+	if err != nil {
+		d.logger.Error("Failed recording RTC base offset", logger.Ctx{"path": path, "err": err})
+	}
+
+	return time.Duration(hostOffset) * time.Second
 }
 
 func (d *qemu) parseRTC(key string) int {
@@ -13172,14 +13229,10 @@ func (d *qemu) renderState(statusCode api.StatusCode) (*api.InstanceState, error
 	status.TPM = d.tpmState()
 
 	// Populate the CPU time allocation.
-	limitsCPU, ok := d.expandedConfig["limits.cpu"]
-	if ok {
-		cpuCount, err := strconv.ParseInt(limitsCPU, 10, 64)
-		if err != nil {
-			status.CPU.AllocatedTime = cpuCount * 1_000_000_000
-		}
-	} else {
-		status.CPU.AllocatedTime = qemudefault.CPUCores * 1_000_000_000
+	status.CPU.AllocatedTime = 0
+	cpuCount, err := qemuCPUCount(d.expandedConfig["limits.cpu"])
+	if err == nil {
+		status.CPU.AllocatedTime = cpuCount * 1_000_000_000
 	}
 
 	// Populate host_name for network devices.
@@ -13223,6 +13276,34 @@ func (d *qemu) renderState(statusCode api.StatusCode) (*api.InstanceState, error
 	status.StartedAt = startedAt
 
 	return status, nil
+}
+
+// qemuCPUCount returns the number of vCPUs a limits.cpu value gives a VM.
+func qemuCPUCount(limit string) (int64, error) {
+	if limit == "" {
+		return qemudefault.CPUCores, nil
+	}
+
+	if strings.Contains(limit, "=") {
+		sockets, cores, threads, err := validate.ParseCPUTopology(limit)
+		if err != nil {
+			return 0, err
+		}
+
+		return int64(sockets) * int64(cores) * int64(threads), nil
+	}
+
+	count, err := strconv.ParseInt(limit, 10, 64)
+	if err == nil {
+		return count, nil
+	}
+
+	pins, err := resources.ParseCpuset(limit)
+	if err != nil {
+		return 0, err
+	}
+
+	return int64(len(pins)), nil
 }
 
 // RenderState returns just state info about the instance.
