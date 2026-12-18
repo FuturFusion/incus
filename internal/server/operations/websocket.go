@@ -61,6 +61,8 @@ func (r *forwardedOperationWebSocket) Render(w http.ResponseWriter) error {
 	// Upgrade target connection to websocket.
 	target, err := ws.Upgrader.Upgrade(w, r.req, nil)
 	if err != nil {
+		// The upstream connection will never be proxied, close it now.
+		_ = r.source.Close()
 		return err
 	}
 
