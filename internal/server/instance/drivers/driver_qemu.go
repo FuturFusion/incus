@@ -2015,6 +2015,35 @@ func (d *qemu) validateStartup(stateful bool, statusCode api.StatusCode) error {
 	return nil
 }
 
+// validateLiveMigrationReceive checks what the start at the end of a live migration receive requires of this server.
+func (d *qemu) validateLiveMigrationReceive() error {
+	// The same checks as validateStartup for a stateful start.
+	if !slices.Contains(d.state.OS.Architectures, d.architecture) {
+		return errors.New("Requested architecture isn't supported by this host")
+	}
+
+	if util.IsTrue(d.expandedConfig["security.protection.start"]) {
+		return errors.New("Instance has startup protection enabled")
+	}
+
+	if util.IsFalseOrEmpty(d.expandedConfig["migration.stateful"]) {
+		return errors.New("Stateful start requires migration.stateful to be set to true")
+	}
+
+	// Attached bridged NICs need their parent on this server, as their device start checks.
+	for _, dev := range d.expandedDevices.Sorted() {
+		if dev.Config["type"] != "nic" || dev.Config["network"] != "" || dev.Config["nictype"] != "bridged" || !util.IsTrueOrEmpty(dev.Config["attached"]) {
+			continue
+		}
+
+		if !network.InterfaceExists(dev.Config["parent"]) {
+			return fmt.Errorf("Parent device %q of device %q doesn't exist", dev.Config["parent"], dev.Name)
+		}
+	}
+
+	return nil
+}
+
 func (d *qemu) checkStateStorage() error {
 	// For some operations, the "size.state" of the instance root disk device must be larger than the instance memory.
 	// Otherwise, there will not be enough disk space to write the instance state to disk during any subsequent stops.
@@ -12172,6 +12201,14 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		return fmt.Errorf("Failed receiving migration offer from source: %w", err)
 	}
 
+	// A live receive ends with a start, so refuse it before any data or snapshot changes when that start can't work here.
+	if args.Live {
+		err = d.validateLiveMigrationReceive()
+		if err != nil {
+			return err
+		}
+	}
+
 	// When doing a cluster same-name move we cannot load the storage pool using the instance's volume DB
 	// record because it may be associated to the wrong cluster member. Instead we ascertain the pool to load
 	// using the instance's root disk device.
@@ -12523,10 +12560,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				// Only create snapshot instance DB records if not doing a cluster same-name move.
 				// As otherwise the DB records will already exist.
 				if args.ClusterMoveSourceName != d.name {
-					snapArgs, err := instance.SnapshotProtobufToInstanceArgs(d.state, d, snap)
-					if err != nil {
-						return err
-					}
+					snapArgs := instance.SnapshotProtobufToInstanceArgs(d, snap)
 
 					// The snapshot's disks follow their dependent volumes to the names they're received under.
 					receivedVolumes.Remap(snapArgs.Devices)

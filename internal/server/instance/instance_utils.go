@@ -1231,7 +1231,7 @@ func SnapshotToProtobuf(snap *api.InstanceSnapshot) *migration.Snapshot {
 }
 
 // SnapshotProtobufToInstanceArgs converts a migration snapshot record to DB instance record format.
-func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migration.Snapshot) (*db.InstanceArgs, error) {
+func SnapshotProtobufToInstanceArgs(inst Instance, snap *migration.Snapshot) *db.InstanceArgs {
 	snapConfig := snap.GetLocalConfig()
 	config := make(map[string]string, len(snapConfig))
 	for _, ent := range snapConfig {
@@ -1250,19 +1250,7 @@ func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migrati
 		devices[ent.GetName()] = props
 	}
 
-	var profiles []api.Profile
-
-	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-
-		profiles, err = tx.GetProfiles(ctx, inst.Project().Name, snap.Profiles)
-
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
+	// Snapshots use their parent's profiles, as when they're loaded.
 	args := db.InstanceArgs{
 		Architecture: int(snap.GetArchitecture()),
 		Config:       config,
@@ -1272,7 +1260,7 @@ func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migrati
 		Devices:      devices,
 		Ephemeral:    snap.GetEphemeral(),
 		Name:         inst.Name() + instance.SnapshotDelimiter + snap.GetName(),
-		Profiles:     profiles,
+		Profiles:     inst.Profiles(),
 		Stateful:     snap.GetStateful(),
 		Project:      inst.Project().Name,
 	}
@@ -1289,7 +1277,7 @@ func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migrati
 		args.ExpiryDate = time.Unix(snap.GetExpiryDate(), 0)
 	}
 
-	return &args, nil
+	return &args
 }
 
 // CPUUsage returns an instance's expected CPU usage.

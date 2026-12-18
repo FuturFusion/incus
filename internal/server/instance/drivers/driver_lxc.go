@@ -7397,10 +7397,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				// Only create snapshot instance DB records if not doing a cluster same-name move.
 				// As otherwise the DB records will already exist.
 				if args.ClusterMoveSourceName != d.name {
-					snapArgs, err := instance.SnapshotProtobufToInstanceArgs(d.state, d, snap)
-					if err != nil {
-						return err
-					}
+					snapArgs := instance.SnapshotProtobufToInstanceArgs(d, snap)
 
 					// The snapshot's disks follow their dependent volumes to the names they're received under.
 					receivedVolumes.Remap(snapArgs.Devices)
