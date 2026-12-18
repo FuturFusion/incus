@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
 
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
-	"github.com/lxc/incus/v7/internal/version"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 )
 
 // issue58PatchTestSuite runs the block format check patch on the mock daemon.
@@ -25,9 +24,7 @@ func TestIssue58PatchTestSuite(t *testing.T) {
 // TestBlockFormatCheckPatchWaitsForEveryMember checks that the block format check patch is retried at the next start while a cluster member doesn't support the check yet, and recorded as applied once every member does.
 func (s *issue58PatchTestSuite) TestBlockFormatCheckPatchWaitsForEveryMember() {
 	const patchName = "fincus_storage_lvmcluster_block_format_check"
-
-	required := slices.Index(version.APIExtensions, "fincus_storage_block_format_check") + 1
-	s.Require().Positive(required)
+	const required = storagePools.BlockFormatCheckMinAPIExtensions
 
 	// A fresh database records every patch as applied without running it, so forget this one.
 	_, err := s.d.db.Node.Exec("DELETE FROM patches WHERE name = ?", patchName)

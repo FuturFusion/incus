@@ -164,8 +164,9 @@ func setBlockFormatTestMemberExtensions(t *testing.T, b *backend, count int) {
 // TestBlockFormatCheckReady checks that the block format check is enabled only once every member supports it.
 func TestBlockFormatCheckReady(t *testing.T) {
 	b, _ := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeCustom, map[string]string{})
-	required := slices.Index(version.APIExtensions, "fincus_storage_block_format_check") + 1
-	require.Positive(t, required)
+	const required = BlockFormatCheckMinAPIExtensions
+	require.Equal(t, 584, required)
+	require.GreaterOrEqual(t, slices.Index(version.APIExtensions, "fincus_storage_block_format_check")+1, required)
 
 	setBlockFormatTestMemberExtensions(t, b, required-1)
 	ready, err := BlockFormatCheckReady(b.state)
@@ -182,7 +183,7 @@ func TestBlockFormatCheckReady(t *testing.T) {
 // keeps its raw format but isn't marked while a cluster member doesn't support the block format check yet.
 func TestBackupImportWaitsForBlockFormatCheckReady(t *testing.T) {
 	b, d := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeCustom, map[string]string{})
-	setBlockFormatTestMemberExtensions(t, b, slices.Index(version.APIExtensions, "fincus_storage_block_format_check"))
+	setBlockFormatTestMemberExtensions(t, b, BlockFormatCheckMinAPIExtensions-1)
 
 	optimized := false
 	err := b.CreateCustomVolumeFromBackup(backup.Info{
@@ -209,10 +210,22 @@ func TestBackupImportWaitsForBlockFormatCheckReady(t *testing.T) {
 func TestRefreshWaitsForBlockFormatCheckReady(t *testing.T) {
 	b, d := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeCustom, map[string]string{"block.type": "raw", testFormatCheckKey: "true"})
 	addBlockFormatTestVolume(t, b, "dst", db.StoragePoolVolumeTypeCustom, db.StoragePoolVolumeContentTypeBlock, map[string]string{"block.type": "raw"})
-	setBlockFormatTestMemberExtensions(t, b, slices.Index(version.APIExtensions, "fincus_storage_block_format_check"))
+	setBlockFormatTestMemberExtensions(t, b, BlockFormatCheckMinAPIExtensions-1)
 
 	err := b.RefreshCustomVolume(api.ProjectDefaultName, "", "dst", "", nil, b.Name(), "vol", false, false, nil)
 	require.ErrorIs(t, err, errFormatRecorded)
 	require.Len(t, d.recorded, 1)
 	require.Empty(t, d.database[0][testFormatCheckKey])
+}
+
+// TestRefreshInheritsBlockFormatCheckAt584 pins the first supporting release across upstream insertions.
+func TestRefreshInheritsBlockFormatCheckAt584(t *testing.T) {
+	b, d := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeCustom, map[string]string{"block.type": "raw", testFormatCheckKey: "true"})
+	addBlockFormatTestVolume(t, b, "dst", db.StoragePoolVolumeTypeCustom, db.StoragePoolVolumeContentTypeBlock, map[string]string{"block.type": "raw"})
+	setBlockFormatTestMemberExtensions(t, b, 584)
+
+	err := b.RefreshCustomVolume(api.ProjectDefaultName, "", "dst", "", nil, b.Name(), "vol", false, false, nil)
+	require.ErrorIs(t, err, errFormatRecorded)
+	require.Len(t, d.recorded, 1)
+	require.Equal(t, "true", d.database[0][testFormatCheckKey])
 }

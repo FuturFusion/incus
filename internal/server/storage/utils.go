@@ -36,7 +36,6 @@ import (
 	"github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/sys"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
-	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
 	"github.com/lxc/incus/v7/shared/ioprogress"
@@ -1975,10 +1974,14 @@ func UnmountStaleSnapshots(pool Pool) error {
 	return nil
 }
 
+// BlockFormatCheckMinAPIExtensions is the API extension count of the first release with the
+// fincus_storage_block_format_check extension. Releases only add extensions and upstream ones are inserted before the
+// fincus_ entries, which moves the index of this extension but keeps it in every release at or above this count.
+const BlockFormatCheckMinAPIExtensions = 584
+
 // BlockFormatCheckReady returns whether every cluster member supports the block format check, so that marking a
 // volume for it can't make an operation fail on a member still running an earlier version.
 func BlockFormatCheckReady(s *state.State) (bool, error) {
-	required := slices.Index(version.APIExtensions, "fincus_storage_block_format_check") + 1
 	ready := true
 
 	err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
@@ -1988,7 +1991,7 @@ func BlockFormatCheckReady(s *state.State) (bool, error) {
 		}
 
 		for _, member := range members {
-			if member.APIExtensions < required {
+			if member.APIExtensions < BlockFormatCheckMinAPIExtensions {
 				ready = false
 			}
 		}
