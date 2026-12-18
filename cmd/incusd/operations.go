@@ -26,6 +26,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/task"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/util"
@@ -161,6 +162,7 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
 		projectName = api.ProjectDefaultName
 	}
 
+	checked := map[auth.Object]bool{}
 	for _, v := range op.Resources() {
 		for _, u := range v {
 			// When dealing with specific objects, get the arguments from the URL.
@@ -169,7 +171,7 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
 			if objectType != auth.ObjectTypeProject {
 				var err error
 
-				_, _, _, pathArgs, err = dbCluster.URLToEntityType(u.String())
+				pathArgs, err = operationResourceArgs(objectType, u)
 				if err != nil {
 					return fmt.Errorf("Unable to parse operation resource URL: %w", err)
 				}
@@ -181,6 +183,13 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
 				return fmt.Errorf("Unable to create authorization object for operation: %w", err)
 			}
 
+			// A backup or snapshot URL names the same object as its parent URL.
+			if checked[object] {
+				continue
+			}
+
+			checked[object] = true
+
 			err = s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
 			if err != nil {
 				return err
@@ -189,6 +198,35 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
 	}
 
 	return nil
+}
+
+// operationResourceIdentifiers maps each permission object type to the URL entity types naming its objects or their backups and snapshots, with the number of identifiers that name the object.
+var operationResourceIdentifiers = map[auth.ObjectType]map[int]int{
+	auth.ObjectTypeImage:         {dbCluster.TypeImage: 1},
+	auth.ObjectTypeInstance:      {dbCluster.TypeContainer: 1, dbCluster.TypeInstance: 1, dbCluster.TypeInstanceBackup: 1, dbCluster.TypeInstanceSnapshot: 1},
+	auth.ObjectTypeStorageBucket: {dbCluster.TypeStorageBucket: 2},
+	auth.ObjectTypeStorageVolume: {dbCluster.TypeStorageVolume: 3, dbCluster.TypeStorageVolumeBackup: 3, dbCluster.TypeStorageVolumeSnapshot: 3},
+}
+
+// operationResourceArgs returns the identifiers of the object of the given type that an operation resource URL names or belongs to.
+func operationResourceArgs(objectType auth.ObjectType, u api.URL) ([]string, error) {
+	entityType, _, _, pathArgs, err := dbCluster.URLToEntityType(u.String())
+	if err != nil {
+		// Bucket backups have no entity type, so their URL is matched on its decoded path.
+		parts := strings.Split(u.URL.Path, "/")
+		if objectType == auth.ObjectTypeStorageBucket && len(parts) == 8 && parts[0] == "" && parts[1] == version.APIVersion && parts[2] == "storage-pools" && parts[3] != "" && parts[4] == "buckets" && parts[5] != "" && parts[6] == "backups" && parts[7] != "" {
+			return []string{parts[3], parts[5]}, nil
+		}
+
+		return nil, err
+	}
+
+	count, ok := operationResourceIdentifiers[objectType][entityType]
+	if !ok {
+		return nil, fmt.Errorf("Resource %q does not belong to an object of type %q", u.String(), objectType)
+	}
+
+	return pathArgs[:count], nil
 }
 
 // operationRequestorTrusted returns false if the operation's TLS requestor is gone from the trust store.
