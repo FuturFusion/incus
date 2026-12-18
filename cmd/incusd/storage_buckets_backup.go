@@ -27,6 +27,7 @@ import (
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
@@ -631,9 +632,15 @@ func storagePoolBucketBackupGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	fullName := bucketName + internalInstance.SnapshotDelimiter + backupName
+
+	// A member looking for the holder of the backup's archive asks every member: answer from the local archive only.
+	if isClusterNotification(r) {
+		return backupFileProbeResponse(internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, fullName)))
+	}
+
 	memberSpecific := request.QueryParam(r, "target") != ""
 
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
+	entry, _, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -739,6 +746,27 @@ func storagePoolBucketBackupPost(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
+	oldName := bucketName + internalInstance.SnapshotDelimiter + backupName
+	memberSpecific := request.QueryParam(r, "target") != ""
+
+	entry, bucket, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, oldName, memberSpecific)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// A pool-wide bucket's archive is on the member that created it: rename it there, before the body is read.
+	if bucket.Location == "" {
+		probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName).Project(request.ProjectParam(r)).String()
+		holderResp, missing, unchecked := backupHolderResponse(s, r, internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, oldName)), probeURL)
+		if holderResp != nil {
+			return holderResp
+		}
+
+		if missing {
+			return backupFileMissingResponse(unchecked)
+		}
+	}
+
 	req := api.StorageBucketBackupPost{}
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
@@ -749,14 +777,6 @@ func storagePoolBucketBackupPost(d *Daemon, r *http.Request) response.Response {
 	err = validate.IsAPIName(req.Name, false)
 	if err != nil {
 		return response.BadRequest(fmt.Errorf("Invalid storage bucket backup name: %w", err))
-	}
-
-	oldName := bucketName + internalInstance.SnapshotDelimiter + backupName
-	memberSpecific := request.QueryParam(r, "target") != ""
-
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, oldName, memberSpecific)
-	if err != nil {
-		return response.SmartError(err)
 	}
 
 	newName := bucketName + internalInstance.SnapshotDelimiter + req.Name
@@ -879,9 +899,19 @@ func storagePoolBucketBackupDelete(d *Daemon, r *http.Request) response.Response
 	fullName := bucketName + internalInstance.SnapshotDelimiter + backupName
 	memberSpecific := request.QueryParam(r, "target") != ""
 
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
+	entry, bucket, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// A pool-wide bucket's archive is on the member that created it: delete it there.
+	var unchecked []string
+	if bucket.Location == "" {
+		probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName).Project(request.ProjectParam(r)).String()
+		resp, _, unchecked = backupHolderResponse(s, r, internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, fullName)), probeURL)
+		if resp != nil {
+			return resp
+		}
 	}
 
 	remove := func(op *operations.Operation) error {
@@ -889,6 +919,8 @@ func storagePoolBucketBackupDelete(d *Daemon, r *http.Request) response.Response
 		if err != nil {
 			return err
 		}
+
+		warnBackupFileUnchecked(projectName, fullName, unchecked)
 
 		s.Events.SendLifecycle(projectName, lifecycle.StorageBucketBackupDeleted.Event(poolName, fullName, projectName, op.Requestor(), nil))
 
@@ -1004,16 +1036,38 @@ func storagePoolBucketBackupExportGet(d *Daemon, r *http.Request) response.Respo
 	fullName := bucketName + internalInstance.SnapshotDelimiter + backupName
 
 	// Ensure the bucket exists
+	var bucket *db.StorageBucket
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		_, err = tx.GetStoragePoolBucket(ctx, pool.ID(), projectName, memberSpecific, bucketName)
+		bucket, err = tx.GetStoragePoolBucket(ctx, pool.ID(), projectName, memberSpecific, bucketName)
 		return err
 	})
 	if err != nil {
 		return response.SmartError(err)
 	}
 
+	archivePath := internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, fullName))
+
+	// A pool-wide bucket's archive is on the member that created it: export it from there.
+	if bucket.Location == "" && !util.PathExists(archivePath) {
+		// Look for the archive of an existing backup only, never for one left behind by a delete.
+		_, _, err = storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName).Project(request.ProjectParam(r)).String()
+		holderResp, missing, unchecked := backupHolderResponse(s, r, archivePath, probeURL)
+		if holderResp != nil {
+			return holderResp
+		}
+
+		if missing {
+			return backupFileMissingResponse(unchecked)
+		}
+	}
+
 	ent := response.FileResponseEntry{
-		Path: internalUtil.VarPath("backups", "buckets", poolName, project.StorageBucket(projectName, fullName)),
+		Path: archivePath,
 	}
 
 	s.Events.SendLifecycle(projectName, lifecycle.StorageBucketBackupRetrieved.Event(poolName, fullName, projectName, request.CreateRequestor(r), nil))
@@ -1021,10 +1075,12 @@ func storagePoolBucketBackupExportGet(d *Daemon, r *http.Request) response.Respo
 	return response.FileResponse(r, []response.FileResponseEntry{ent}, nil)
 }
 
-func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, projectName, poolName, backupName string, memberSpecific bool) (*backup.BucketBackup, error) {
+// storagePoolBucketBackupLoadByName loads a bucket backup by its full name, with the bucket that owns it.
+func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, projectName, poolName, backupName string, memberSpecific bool) (*backup.BucketBackup, *db.StorageBucket, error) {
 	bucketName, _, _ := api.GetParentAndSnapshotName(backupName)
 
 	var b db.StoragePoolBucketBackup
+	var bucket *db.StorageBucket
 
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		poolID, err := tx.GetStoragePoolID(ctx, poolName)
@@ -1032,7 +1088,7 @@ func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, proj
 			return err
 		}
 
-		bucket, err := tx.GetStoragePoolBucket(ctx, poolID, projectName, memberSpecific, bucketName)
+		bucket, err = tx.GetStoragePoolBucket(ctx, poolID, projectName, memberSpecific, bucketName)
 		if err != nil {
 			return err
 		}
@@ -1050,10 +1106,10 @@ func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, proj
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	entry := backup.NewBucketBackup(s, projectName, poolName, bucketName, b.ID, b.Name, b.CreationDate, b.ExpiryDate)
 
-	return entry, nil
+	return entry, bucket, nil
 }

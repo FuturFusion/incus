@@ -553,6 +553,13 @@ func instanceBackupGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	fullName := name + internalInstance.SnapshotDelimiter + backupName
+
+	// A member looking for the holder of the backup's file asks every member: answer from the local file only.
+	if isClusterNotification(r) {
+		return backupFileProbeResponse(internalUtil.VarPath("backups", "instances", project.Instance(projectName, fullName)))
+	}
+
 	// Handle requests targeted to a container on a different node
 	resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name)
 	if err != nil {
@@ -563,7 +570,6 @@ func instanceBackupGet(d *Daemon, r *http.Request) response.Response {
 		return resp
 	}
 
-	fullName := name + internalInstance.SnapshotDelimiter + backupName
 	backup, err := instance.BackupLoadByName(s, projectName, fullName)
 	if err != nil {
 		return response.SmartError(err)
@@ -759,14 +765,16 @@ func instanceBackupDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// Handle requests targeted to a container on a different node
-	resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name)
-	if err != nil {
-		return response.SmartError(err)
-	}
+	// Handle requests targeted to a container on a different node, unless handed over to the holder of the backup's file.
+	if !isClusterNotification(r) {
+		resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name)
+		if err != nil {
+			return response.SmartError(err)
+		}
 
-	if resp != nil {
-		return resp
+		if resp != nil {
+			return resp
+		}
 	}
 
 	fullName := name + internalInstance.SnapshotDelimiter + backupName
@@ -775,11 +783,20 @@ func instanceBackupDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Delete the backup on the member that holds its file, which may differ from the instance's member.
+	probeURL := api.NewURL().Path(version.APIVersion, "instances", name, "backups", backupName).Project(projectName).String()
+	resp, _, unchecked := backupHolderResponse(s, r, internalUtil.VarPath("backups", "instances", project.Instance(projectName, fullName)), probeURL)
+	if resp != nil {
+		return resp
+	}
+
 	remove := func(op *operations.Operation) error {
 		err := backup.Delete()
 		if err != nil {
 			return err
 		}
+
+		warnBackupFileUnchecked(projectName, fullName, unchecked)
 
 		return nil
 	}

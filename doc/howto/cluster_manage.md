@@ -109,6 +109,7 @@ An instance whose {config:option}`instance-miscellaneous:cluster.evacuate` setti
 The backups present when the instance is relocated remain in the offline server's local backup storage.
 They're lost if that server's disk is lost.
 These backups remain listed, but can't be exported or renamed through the API while the instance is located on another server, even after the old server returns.
+Deleting a retained backup removes its file on the old server when that server is reachable, and only its record while that server is unreachable.
 After the old server returns, recover the retained backups through direct access to its local backup storage.
 Healing logs a warning and records a persistent warning for each such instance, naming the server holding the retained backups.
 View these warnings with `incus warning list`, and the instance and the server holding its backups with `incus warning show <UUID>`.
