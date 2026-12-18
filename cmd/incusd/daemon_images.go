@@ -181,7 +181,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 	if args.PreferCached && interval > 0 && alias != fp {
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 			for _, architecture := range s.OS.Architectures {
-				cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, args.Server, args.Protocol, alias, args.Type, architecture)
+				cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, args.Server, protocol, alias, args.Type, architecture)
 				if err == nil && cachedFingerprint != fp {
 					fp = cachedFingerprint
 					break
@@ -264,6 +264,8 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 
 		if err == nil && imgInfo != nil {
 			var nodeAddress string
+			var imageID int
+			var targetInfo *api.Image
 
 			err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 				// Check if the image is available locally or it's on another node. Do this before creating
@@ -287,25 +289,36 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 					}
 				}
 
-				var id int
-
-				id, imgInfo, err = tx.GetImage(ctx, fp, cluster.ImageFilter{Project: &args.ProjectName})
+				// Keep the source image unchanged when a reload fails and the transaction is retried.
+				imageID, targetInfo, err = tx.GetImage(ctx, fp, cluster.ImageFilter{Project: &args.ProjectName})
 				if err != nil {
 					return err
 				}
 
-				return tx.CreateImageSource(ctx, id, args.Server, args.Protocol, args.Certificate, alias)
+				return tx.CreateImageSource(ctx, imageID, args.Server, protocol, args.Certificate, alias)
 			})
 			if err != nil {
 				return nil, false, err
 			}
+
+			imgInfo = targetInfo
 
 			// Transfer image if needed (after database record has been created above).
 			if nodeAddress != "" {
 				// The image is available from another node, let's try to import it.
 				err = instanceImageTransfer(s, r, args.ProjectName, imgInfo.Fingerprint, nodeAddress)
 				if err != nil {
-					return nil, false, fmt.Errorf("Failed transferring image: %w", err)
+					transferErr := fmt.Errorf("Failed transferring image: %w", err)
+
+					// Remove the record created above, as it claims this member holds the image.
+					cleanupErr := s.DB.Cluster.Transaction(context.WithoutCancel(ctx), func(ctx context.Context, tx *db.ClusterTx) error {
+						return tx.DeleteImage(ctx, imageID)
+					})
+					if cleanupErr != nil {
+						return nil, false, errors.Join(transferErr, fmt.Errorf("Failed deleting image record after failed transfer: %w", cleanupErr))
+					}
+
+					return nil, false, transferErr
 				}
 			}
 		}
