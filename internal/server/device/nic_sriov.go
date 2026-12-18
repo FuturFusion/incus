@@ -183,7 +183,7 @@ func (d *nicSRIOV) validateConfig(instConf instance.ConfigReader, partialValidat
 		}
 
 		// If network property is specified, lookup network settings and apply them to the device's config.
-		// api.ProjectDefaultName is used here as macvlan networks don't support projects.
+		// api.ProjectDefaultName is used here as sriov networks don't support projects.
 		var err error
 		d.network, err = network.LoadByName(d.state, api.ProjectDefaultName, d.config["network"])
 		if err != nil {
@@ -195,7 +195,7 @@ func (d *nicSRIOV) validateConfig(instConf instance.ConfigReader, partialValidat
 		}
 
 		if d.network.Type() != "sriov" {
-			return errors.New("Specified network must be of type macvlan")
+			return errors.New("Specified network must be of type sriov")
 		}
 
 		netConfig := d.network.Config()
