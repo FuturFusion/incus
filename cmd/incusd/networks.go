@@ -1336,7 +1336,45 @@ func networkDelete(d *Daemon, r *http.Request) response.Response {
 	// Get the existing network.
 	n, err := network.LoadByName(s, projectName, networkName)
 	if err != nil {
-		return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
+		loadErr := fmt.Errorf("Failed loading network: %w", err)
+
+		// The member serving the request must load the network to clean it up everywhere.
+		if !isClusterNotification(r) {
+			return response.SmartError(loadErr)
+		}
+
+		// A member that cannot load an OVN network (for example while its OVN service is disabled) skips the local
+		// cleanup of a network that isn't created cluster-wide and whose local state never reached created, as a
+		// member that can load it does for a pending network, so that it doesn't block the deletion everywhere.
+		var netInfo *api.Network
+		var netNodes map[int64]db.NetworkNode
+		var localNodeID int64
+
+		lookupErr := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			_, netInfo, netNodes, err = tx.GetNetworkInAnyState(ctx, projectName, networkName)
+			localNodeID = tx.GetNodeID()
+
+			return err
+		})
+		if lookupErr != nil || netInfo.Type != "ovn" || !slices.Contains([]string{api.NetworkStatusPending, api.NetworkStatusErrored}, netInfo.Status) {
+			return response.SmartError(loadErr)
+		}
+
+		localNode, found := netNodes[localNodeID]
+		if found && db.NetworkStateToAPIStatus(localNode.State) != api.NetworkStatusPending {
+			return response.SmartError(loadErr)
+		}
+
+		// Check if project allows access to network.
+		if !project.NetworkAllowed(reqProject.Config, networkName, netInfo.Managed) {
+			return response.SmartError(api.StatusErrorf(http.StatusNotFound, "Network not found"))
+		}
+
+		logger.Warn("Acknowledging OVN network delete notification without local cleanup", logger.Ctx{"project": projectName, "network": networkName, "err": err})
+
+		return response.EmptySyncResponse
 	}
 
 	// Check if project allows access to network.
