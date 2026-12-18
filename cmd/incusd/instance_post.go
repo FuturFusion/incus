@@ -1324,6 +1324,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return fmt.Errorf("Failed setting up instance migration on source: %w", err)
 		}
 
+		// A move never resumes the guest on the source after the hand-over, also when a project change creates a new target record.
+		sourceMigration.move = true
+
 		run := func(_ *operations.Operation) error {
 			return sourceMigration.do(op)
 		}
