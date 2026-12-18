@@ -958,6 +958,9 @@ func IsYAML(value string) error {
 	return nil
 }
 
+// MaxCPUSetID is the largest allowed end of a CPU or NUMA range.
+const MaxCPUSetID int64 = 65535
+
 // IsValidCPUSet checks value is a valid CPU set.
 func IsValidCPUSet(value string) error {
 	// Validate the CPU set syntax.
@@ -1002,8 +1005,18 @@ func IsValidCPUSet(value string) error {
 				return fmt.Errorf("Invalid CPU range %q: start must not exceed end", chunk)
 			}
 
+			// Refuse the range before expanding it.
+			if high > MaxCPUSetID {
+				return fmt.Errorf("Invalid CPU range %q: end exceeds maximum ID %d", chunk, MaxCPUSetID)
+			}
+
 			for i := low; i <= high; i++ {
-				cpus[i]++
+				// The CPU was specified more than once, e.g. 1-3,3.
+				if cpus[i] != 0 {
+					return errors.New("Cannot define CPU multiple times")
+				}
+
+				cpus[i] = 1
 			}
 		} else {
 			// Simple entry
@@ -1012,14 +1025,11 @@ func IsValidCPUSet(value string) error {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
 			}
 
-			cpus[nr]++
-		}
-	}
+			if cpus[nr] != 0 {
+				return errors.New("Cannot define CPU multiple times")
+			}
 
-	for i := range cpus {
-		// The CPU was specified more than once, e.g. 1-3,3.
-		if cpus[i] > 1 {
-			return errors.New("Cannot define CPU multiple times")
+			cpus[nr] = 1
 		}
 	}
 

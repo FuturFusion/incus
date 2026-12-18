@@ -124,6 +124,18 @@ func ExampleIsValidCPUSet() {
 		"1-2,5-3", // invalid: Descending range after a valid one
 		"0-0",     // valid: CPU zero in a range
 		"0",       // invalid: Zero CPU count
+
+		"0-65536",         // invalid: Range end above the maximum ID
+		"65536-65536",     // invalid: Single-ID range above the maximum ID
+		"0-0,65535-65536", // invalid: Range end above the maximum ID in a list
+		"9223372036854775806-9223372036854775806", // invalid: Range end near the int64 limit
+		"1,1,3-1",             // invalid: Duplicate CPU refused before a later error
+		"0-1,1-2,3-1",         // invalid: Duplicate CPU in a range refused before a later error
+		"65535-65535",         // valid: Range end at the maximum ID
+		"0,65536",             // valid: A single ID is not expanded
+		"65536",               // valid: CPU count
+		"9223372036854775807", // valid: CPU count
+		"65537-65536",         // invalid: Descending range reported first
 	}
 
 	for _, t := range tests {
@@ -149,6 +161,17 @@ func ExampleIsValidCPUSet() {
 	// Invalid CPU range "5-3": start must not exceed end
 	// <nil>
 	// Invalid cpuset value: 0
+	// Invalid CPU range "0-65536": end exceeds maximum ID 65535
+	// Invalid CPU range "65536-65536": end exceeds maximum ID 65535
+	// Invalid CPU range "65535-65536": end exceeds maximum ID 65535
+	// Invalid CPU range "9223372036854775806-9223372036854775806": end exceeds maximum ID 65535
+	// Cannot define CPU multiple times
+	// Cannot define CPU multiple times
+	// <nil>
+	// <nil>
+	// <nil>
+	// <nil>
+	// Invalid CPU range "65537-65536": start must not exceed end
 }
 
 func ExampleIsBGPCommunity() {
