@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
@@ -1191,6 +1194,66 @@ func OVNApplyNetworkBaselineRules(client *ovn.NB, switchName ovn.OVNSwitch, rout
 	return nil
 }
 
+// OVNInstanceSiblingACLs returns the IDs of the OVN networks on which the instance's in-memory NICs other than nicName use each ACL.
+func OVNInstanceSiblingACLs(s *state.State, aclProjectName string, inst instance.ConfigReader, nicName string) (map[string][]int64, error) {
+	var siblings []deviceConfig.Device
+	for devName, devConfig := range inst.ExpandedDevices() {
+		if devName == nicName || devConfig["type"] != "nic" || devConfig["network"] == "" || len(util.SplitNTrimSpace(devConfig["security.acls"], ",", -1, true)) == 0 {
+			continue
+		}
+
+		siblings = append(siblings, devConfig)
+	}
+
+	if len(siblings) == 0 {
+		return nil, nil
+	}
+
+	_, instProject, err := project.NetworkProject(s.DB.Cluster, inst.Project().Name)
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading project %q: %w", inst.Project().Name, err)
+	}
+
+	var siblingACLs map[string][]int64
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		siblingACLs = map[string][]int64{}
+
+		for _, devConfig := range siblings {
+			// ACL names are per project, and a network shared from the default project resolves there.
+			if project.NetworkProjectForNameFromRecord(instProject, devConfig["network"]) != aclProjectName {
+				continue
+			}
+
+			netID, network, _, err := tx.GetNetworkInAnyState(ctx, aclProjectName, devConfig["network"])
+			if err != nil {
+				// A device being applied may name a missing network (snapshot restore), it then uses nothing in OVN.
+				if api.StatusErrorCheck(err, http.StatusNotFound) {
+					continue
+				}
+
+				return fmt.Errorf("Failed to load network %q: %w", devConfig["network"], err)
+			}
+
+			if network.Type != "ovn" {
+				continue
+			}
+
+			for _, aclName := range util.SplitNTrimSpace(devConfig["security.acls"], ",", -1, true) {
+				if !slices.Contains(siblingACLs[aclName], netID) {
+					siblingACLs[aclName] = append(siblingACLs[aclName], netID)
+				}
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return siblingACLs, nil
+}
+
 // OVNPortGroupDeleteIfUnused deletes unused port groups. Accepts optional ignoreUsageType and ignoreUsageNicName
 // arguments, allowing the used by logic to ignore an instance/profile NIC or network (useful if config not
 // applied to database yet). Also accepts optional list of ACLs to explicitly consider in use by OVN.
@@ -1388,6 +1451,31 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 	}, aclNames...)
 	if err != nil && !errors.Is(err, db.ErrInstanceListStop) {
 		return fmt.Errorf("Failed getting ACL usage: %w", err)
+	}
+
+	// During an instance update its other NICs may use ACLs that its database record does not show yet.
+	ignoreInst, isIgnoreInst := ignoreUsageType.(instance.Instance)
+	if isIgnoreInst {
+		siblingACLs, err := OVNInstanceSiblingACLs(s, aclProjectName, ignoreInst, ignoreUsageNicName)
+		if err != nil {
+			return fmt.Errorf("Failed getting ACL usage of the instance's other NICs: %w", err)
+		}
+
+		for aclName, netIDs := range siblingACLs {
+			aclID, found := aclNameIDs[aclName]
+			if !found {
+				continue
+			}
+
+			ovnUsedACLs[aclName] = struct{}{} // Record as in use by OVN entity.
+
+			// Delete entries (if exist) for ACL and per-ACL-per-network port groups.
+			dPortGroups := OVNACLDirectionalPortGroups(aclID)
+			dPortGroups.Remove(removeACLPortGroups)
+			for _, netID := range netIDs {
+				delete(removeACLPortGroups, OVNACLNetworkPortGroupName(aclID, netID))
+			}
+		}
 	}
 
 	// usedByOvn checks if any of the aclNames are in use by an OVN entity (network or instance/profile NIC).

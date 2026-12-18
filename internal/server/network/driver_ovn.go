@@ -97,6 +97,9 @@ type OVNInstanceNICSetupOpts struct {
 	DNSName                  string
 	LastStateIPs             []net.IP
 	RemovedExternalAddresses []net.IP
+
+	// The instance whose in-memory devices the cleanups must respect (nil if none).
+	Instance instance.ConfigReader
 }
 
 // OVNInstanceNICStopOpts options for stopping an OVN Instance NIC.
@@ -6662,7 +6665,18 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 			return "", nil, fmt.Errorf("Failed clearing OVN default ACL rules for instance NIC: %w", err)
 		}
 
-		err := addressset.OVNAddressSetsDeleteIfUnused(n.state, n.logger, n.ovnnb, n.Project())
+		// The instance's other NICs may use ACLs that its database record does not show yet.
+		var keepACLs []string
+		if opts.Instance != nil {
+			siblingACLs, err := acl.OVNInstanceSiblingACLs(n.state, n.Project(), opts.Instance, opts.DeviceName)
+			if err != nil {
+				return "", nil, fmt.Errorf("Failed getting ACL usage of the instance's other NICs: %w", err)
+			}
+
+			keepACLs = slices.Collect(maps.Keys(siblingACLs))
+		}
+
+		err := addressset.OVNAddressSetsDeleteIfUnused(n.state, n.logger, n.ovnnb, n.Project(), keepACLs...)
 		if err != nil {
 			return "", nil, fmt.Errorf("Failed removing unused OVN address sets: %w", err)
 		}

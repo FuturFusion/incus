@@ -375,8 +375,8 @@ func OVNAddressSetDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB
 	return nil
 }
 
-// OVNAddressSetsDeleteIfUnused remove all address sets in OVN that are not used.
-func OVNAddressSetsDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB, projectName string) error {
+// OVNAddressSetsDeleteIfUnused remove all address sets in OVN that are not used, keeping those named by keepACLs.
+func OVNAddressSetsDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB, projectName string, keepACLs ...string) error {
 	var Sets []dbCluster.NetworkAddressSet
 	l.Debug("Removing remaining sets ...")
 	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -392,7 +392,21 @@ func OVNAddressSetsDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.N
 		return fmt.Errorf("Failed loading address set names for project %q: %w", projectName, err)
 	}
 
+	// The caller's ACLs are in use even if the database does not show it yet.
+	var keepSets []string
+	if len(keepACLs) > 0 {
+		keepSets, err = GetAddressSetsForACLs(s, projectName, keepACLs)
+		if err != nil {
+			return fmt.Errorf("Failed getting address sets of ACLs to keep: %w", err)
+		}
+	}
+
 	for _, set := range Sets {
+		if slices.Contains(keepSets, set.Name) {
+			l.Debug("Address set still in use, skipping removal", logger.Ctx{"project": projectName, "addressSet": set.Name})
+			continue
+		}
+
 		_, _, err := client.GetAddressSet(context.TODO(), ovn.OVNAddressSet(fmt.Sprintf("incus_set%d", set.ID)))
 
 		// If address sets do not exist, continue.

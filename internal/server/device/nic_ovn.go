@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -1098,6 +1099,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 		DeviceConfig: portConfig,
 		UplinkConfig: uplinkConfig,
 		LastStateIPs: lastStateIPs, // Pass in volatile last state IPs for use with sticky DHCPv4 hint.
+		Instance:     d.inst,
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Failed setting up OVN port: %w", err)
@@ -1336,6 +1338,7 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 				DeviceConfig:             nicNormalizedAddressConfig(d.config),
 				UplinkConfig:             uplinkConfig,
 				RemovedExternalAddresses: removedExternalIPs,
+				Instance:                 d.inst,
 			}, removedACLs)
 			if err != nil {
 				return fmt.Errorf("Failed updating OVN port: %w", err)
@@ -1343,7 +1346,14 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		}
 
 		if len(removedACLs) > 0 {
-			err := addressset.OVNDeleteAddressSetsViaACLs(d.state, d.logger, d.ovnnb, d.network.Project(), removedACLs, d.inst, d.name, newACLs...)
+			// The instance's other NICs may use ACLs that its database record does not show yet.
+			siblingACLs, err := acl.OVNInstanceSiblingACLs(d.state, d.network.Project(), d.inst, d.name)
+			if err != nil {
+				return fmt.Errorf("Failed getting ACL usage of the instance's other NICs: %w", err)
+			}
+
+			keepACLs := slices.Concat(newACLs, slices.Collect(maps.Keys(siblingACLs)))
+			err = addressset.OVNDeleteAddressSetsViaACLs(d.state, d.logger, d.ovnnb, d.network.Project(), removedACLs, d.inst, d.name, keepACLs...)
 			if err != nil {
 				return fmt.Errorf("Failed removing unused OVN address sets: %w", err)
 			}
