@@ -1198,6 +1198,14 @@ func (m *Monitor) SEVCapabilities() (AMDSEVCapabilities, error) {
 
 // NBDServerStart starts internal NBD server and returns a connection to it.
 func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Conn, error) {
+	var args struct {
+		Addr struct {
+			Data map[string]any `json:"data"`
+			Type string         `json:"type"`
+		} `json:"addr"`
+		MaxConnections int `json:"max-connections"`
+	}
+
 	// QEMU may have dropped privileges, bind the socket ourselves and pass the FD.
 	err := os.Remove(listenPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -1224,7 +1232,14 @@ func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Con
 		return nil, fmt.Errorf("Failed sending listener file descriptor: %w", err)
 	}
 
-	err = m.nbdServerStart(listenPath, maxConnections)
+	args.Addr.Type = "fd"
+	args.Addr.Data = map[string]any{
+		"str": listenPath,
+	}
+
+	args.MaxConnections = maxConnections
+
+	err = m.Run("nbd-server-start", args, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1240,30 +1255,26 @@ func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Con
 
 // NBDUnixServerStart starts an internal NBD server listening on the specified Unix socket.
 func (m *Monitor) NBDUnixServerStart(path string) error {
-	return m.nbdServerStart(path, 1)
-}
-
-// nbdServerStart starts the internal NBD server on a previously sent file descriptor.
-// Clients connect before the exports are ready, so QEMU's 10s handshake limit is turned off.
-func (m *Monitor) nbdServerStart(fdName string, maxConnections int) error {
-	args := map[string]any{
-		"addr": map[string]any{
-			"type": "fd",
-			"data": map[string]any{"str": fdName},
-		},
-		"max-connections":       maxConnections,
-		"handshake-max-seconds": 0,
+	var args struct {
+		Addr struct {
+			Data struct {
+				Str string `json:"str"`
+			} `json:"data"`
+			Type string `json:"type"`
+		} `json:"addr"`
+		MaxConnections int `json:"max-connections"`
 	}
+
+	args.Addr.Type = "fd"
+	args.Addr.Data.Str = path
+	args.MaxConnections = 1
 
 	err := m.Run("nbd-server-start", args, nil)
-	if err != nil && strings.Contains(err.Error(), "handshake-max-seconds") {
-		// QEMU versions before 9.2 have no handshake limit.
-		delete(args, "handshake-max-seconds")
-
-		err = m.Run("nbd-server-start", args, nil)
+	if err != nil {
+		return err
 	}
 
-	return err
+	return nil
 }
 
 // NBDServerStop stops the internal NBD server.
@@ -1533,41 +1544,6 @@ func (m *Monitor) BlockNodeDirtyBitmaps(nodeName string) ([]BlockDirtyInfo, erro
 	}
 
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
-}
-
-// BlockNodeChildren returns the driver of the given block node and its child node names by role.
-// QEMU versions before 10.1 don't report the children.
-func (m *Monitor) BlockNodeChildren(nodeName string) (string, map[string]string, error) {
-	var resp struct {
-		Return []struct {
-			NodeName string `json:"node-name"`
-			Driver   string `json:"drv"`
-			Children []struct {
-				NodeName string `json:"node-name"`
-				Child    string `json:"child"`
-			} `json:"children"`
-		} `json:"return"`
-	}
-
-	err := m.Run("query-named-block-nodes", nil, &resp)
-	if err != nil {
-		return "", nil, err
-	}
-
-	for _, node := range resp.Return {
-		if node.NodeName != nodeName {
-			continue
-		}
-
-		children := make(map[string]string, len(node.Children))
-		for _, child := range node.Children {
-			children[child.Child] = child.NodeName
-		}
-
-		return node.Driver, children, nil
-	}
-
-	return "", nil, fmt.Errorf("Block node %q not found", nodeName)
 }
 
 // BlockNodeProtocol represents the protocol node holding the data of a block node.

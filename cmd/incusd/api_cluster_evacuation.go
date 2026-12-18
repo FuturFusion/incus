@@ -947,13 +947,7 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 		return fmt.Errorf("Failed to update instance %q: %w", inst.Name(), err)
 	}
 
-	// A live migrated instance is still running.
-	if isRunning && liveOrNearLive {
-		return nil
-	}
-
-	// Also start instances that a failed evacuation left stopped.
-	if !isRunning && config["volatile.last_state.power"] != instance.PowerStateRunning {
+	if !isRunning || liveOrNearLive {
 		return nil
 	}
 

@@ -10740,11 +10740,6 @@ paths:
                   in: query
                   name: all-projects
                   type: boolean
-                - description: Cluster member
-                  in: query
-                  name: target
-                  type: string
-                  x-example: default
             produces:
                 - application/json
             responses:
@@ -18791,7 +18786,7 @@ paths:
                 - operations
     /1.0/operations?recursion=1:
         get:
-            description: Returns the operations (structs), grouped by status.
+            description: Returns a list of operations (structs).
             operationId: operations_get_recursion1
             parameters:
                 - description: Project name
@@ -18812,12 +18807,10 @@ paths:
                         description: Sync response
                         properties:
                             metadata:
-                                additionalProperties:
-                                    items:
-                                        $ref: '#/definitions/Operation'
-                                    type: array
-                                description: JSON object of operation statuses to operations
-                                type: object
+                                description: List of operations
+                                items:
+                                    $ref: '#/definitions/Operation'
+                                type: array
                             status:
                                 description: Status description
                                 example: Success
