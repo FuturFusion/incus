@@ -539,7 +539,8 @@ func deviceTaskBalance(s *state.State) {
 			// Pinned
 			containerCpus, err := resources.ParseCpuset(cpulimit)
 			if err != nil {
-				return
+				logger.Warn("balance: Skipping container with unusable CPU set", logger.Ctx{"project": c.Project().Name, "name": c.Name(), "value": cpulimit, "numaNodes": cpuNodes, "err": err})
+				continue
 			}
 
 			if conf["limits.cpu"] != "" && len(numaCpus) > 0 {
