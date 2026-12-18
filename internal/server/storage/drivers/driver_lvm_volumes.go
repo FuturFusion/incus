@@ -1510,7 +1510,8 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 	snapPath := snapVol.MountPath()
 
 	if d.isRemote() && snapVol.ContentType() == ContentTypeBlock {
-		if util.IsTrue(snapVol.ExpandedConfig("security.shared")) {
+		// Determine sharing from the volume's own configuration.
+		if util.IsTrue(snapVol.config["security.shared"]) {
 			return fmt.Errorf(`Snapshots of shared custom storage volumes aren't supported on "lvmcluster"`)
 		}
 

@@ -13,7 +13,7 @@ import (
 	"github.com/lxc/incus/v7/shared/logger"
 )
 
-// fakeLVMChange records each lvchange call and fails a shared activation while the fail-sy file exists.
+// fakeLVMChange records each lvchange call and fails activations selected by flag files.
 const fakeLVMChange = `#!/bin/sh
 mode=
 prev=
@@ -28,6 +28,12 @@ done
 if [ "$mode" = "sy" ] && [ -e "${INCUS_LVM_TEST_DIR}/fail-sy" ]; then
 	echo "fail:$mode $arg" >> "${INCUS_LVM_TEST_DIR}/requests"
 	echo "failed to find logical volume: injected restore failure" >&2
+	exit 5
+fi
+
+if [ "$mode" = "ey" ] && [ -e "${INCUS_LVM_TEST_DIR}/fail-ey" ]; then
+	echo "fail:$mode $arg" >> "${INCUS_LVM_TEST_DIR}/requests"
+	echo "failed to find logical volume: injected exclusive activation failure" >&2
 	exit 5
 fi
 
