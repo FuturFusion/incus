@@ -1396,7 +1396,11 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		// Wait for the migration to complete, letting the destination clean up after a source failure.
 		err = sourceOp.Wait(context.Background())
 		if err != nil {
-			_ = destOp.Wait()
+			// Keep the receiver's error when its disconnect reaches the source first.
+			destErr := destOp.Wait()
+			if destErr != nil {
+				return fmt.Errorf("Instance move to destination failed: %w (on source: %w)", destErr, err)
+			}
 
 			return fmt.Errorf("Instance move to destination failed on source: %w", err)
 		}

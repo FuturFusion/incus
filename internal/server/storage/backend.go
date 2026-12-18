@@ -11055,6 +11055,7 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 
 		_, err = util.SafeCopy(to, fromPipe)
 		if err != nil {
+			_ = to.Close()
 			return fmt.Errorf("Error copying %q to migration connection: %w", nbdPath, err)
 		}
 
