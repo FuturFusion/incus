@@ -85,6 +85,11 @@ func (d *qemu) cpuTopology() (*qemuCPUTopology, error) {
 		return nil, err
 	}
 
+	// Reject empty pin sets from previously accepted configuration.
+	if len(pins) == 0 {
+		return nil, fmt.Errorf("Invalid CPU pinning configuration %q: no CPUs selected", limit)
+	}
+
 	// Match tracking.
 	vcpus := map[uint64]uint64{}
 	sockets := map[uint64][]string{}
