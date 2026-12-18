@@ -576,7 +576,7 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //
 //  Get the operations
 //
-//  Returns a JSON object of operation type to operation list (URLs).
+//  Returns a JSON object mapping lowercase operation status names (such as running or success) to lists of operation URLs.
 //
 //  ---
 //  produces:
@@ -616,7 +616,7 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //              type: array
 //              items:
 //                type: string
-//            description: JSON object of operation types to operation URLs
+//            description: JSON object mapping lowercase operation status names to lists of operation URLs
 //            example:
 //              running:
 //                - /1.0/operations/6916c8a6-9b7d-4abd-90b3-aedfec7ec7da
@@ -635,7 +635,7 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //
 //	Get the operations
 //
-//	Returns a list of operations (structs).
+//	Returns a JSON object mapping lowercase operation status names (such as running or success) to lists of operations.
 //
 //	---
 //	produces:
@@ -670,10 +670,12 @@ func operationCancel(s *state.State, r *http.Request, projectName string, op *ap
 //	          description: Status code
 //	          example: 200
 //	        metadata:
-//	          type: array
-//	          description: List of operations
-//	          items:
-//	            $ref: "#/definitions/Operation"
+//	          type: object
+//	          description: JSON object mapping lowercase operation status names to lists of operations
+//	          additionalProperties:
+//	            type: array
+//	            items:
+//	              $ref: "#/definitions/Operation"
 //	  "400":
 //	    $ref: "#/responses/BadRequest"
 //	  "403":
