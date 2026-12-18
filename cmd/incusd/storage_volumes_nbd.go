@@ -111,8 +111,8 @@ func storagePoolVolumeTypeNBDHandler(d *Daemon, r *http.Request) response.Respon
 		return response.SmartError(err)
 	}
 
-	// Forward the request if the instance is remote.
-	c, err := cluster.ConnectIfVolumeIsRemote(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
+	// Forward the request if the target member or the volume's member is remote.
+	c, err := cluster.ConnectIfVolumeIsRemoteWithTarget(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
 	if err != nil {
 		return response.SmartError(err)
 	}

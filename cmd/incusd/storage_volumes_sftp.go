@@ -98,8 +98,8 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 	// Redirect to correct server if needed.
 	var conn net.Conn
 
-	// Forward the request if the instance is remote.
-	client, err := cluster.ConnectIfVolumeIsRemote(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
+	// Forward the request if the target member or the volume's member is remote.
+	client, err := cluster.ConnectIfVolumeIsRemoteWithTarget(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
 	if err != nil {
 		return response.SmartError(err)
 	}

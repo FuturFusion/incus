@@ -109,6 +109,7 @@ incus file create --type=symlink foo bar/baz qux
 	cli.AddIntFlag(cmd.Flags(), &c.storageVolumeFile.flagUID, "uid", i18n.G("Set the file's uid on create"), -1)
 	cli.AddStringFlag(cmd.Flags(), &c.storageVolumeFile.flagMode, "mode", "", "", i18n.G("Set the file's perms on create"))
 	cli.AddStringFlag(cmd.Flags(), &c.flagType, "type|t", "file", "", i18n.G("The type to create (file, symlink, or directory)"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -130,6 +131,10 @@ func (c *cmdStorageVolumeFileCreate) run(cmd *cobra.Command, args []string) erro
 	}
 
 	d := parsed[0].RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsed[0].RemoteObject.String
 	volName := parsed[1].List[0].String
 	targetPath, isDir := normalizePath(parsed[1].List[1].String)
@@ -265,6 +270,7 @@ func (c *cmdStorageVolumeFileDelete) command() *cobra.Command {
 	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Delete files in custom volume`))
 
 	cli.AddBoolFlag(cmd.Flags(), &c.flagForce, "force|f", i18n.G("Force deleting files, directories, and subdirectories"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -282,6 +288,10 @@ func (c *cmdStorageVolumeFileDelete) run(cmd *cobra.Command, args []string) erro
 	}
 
 	d := parsed[0].RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsed[0].RemoteObject.String
 	volName := parsed[1].List[0].String
 	fPath := parsed[1].List[1].String
@@ -342,6 +352,7 @@ incus storage volume file mount mypool myvolume
 	cli.AddStringFlag(cmd.Flags(), &c.flagListen, "listen", "", "", i18n.G("Setup SSH SFTP listener on address:port instead of mounting"))
 	cli.AddBoolFlag(cmd.Flags(), &c.flagAuthNone, "no-auth", i18n.G("Disable authentication when using SSH SFTP listener"))
 	cli.AddStringFlag(cmd.Flags(), &c.flagAuthUser, "auth-user", "", "", i18n.G("Set authentication user when using SSH SFTP listener"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -372,6 +383,10 @@ func (c *cmdStorageVolumeFileMount) run(cmd *cobra.Command, args []string) error
 	}
 
 	d := parsed[0].RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsed[0].RemoteObject.String
 	volName := parsed[1].String
 	hasTargetPath := !parsed[2].Skipped
@@ -430,6 +445,8 @@ func (c *cmdStorageVolumeFileEdit) command() *cobra.Command {
 	cmd.Use = cli.U("edit", cmdStorageVolumeFileEditUsage...)
 	cmd.Short = i18n.G("Edit files in storage volumes")
 	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Edit files in storage volumes`))
+
+	cli.AddStringFlag(cmd.Flags(), &c.filePull.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -519,6 +536,7 @@ incus file pull local v1 foo/etc/hosts -
 	cli.AddBoolFlag(cmd.Flags(), &c.puller.flagNoDereference, "no-dereference|P", i18n.G("Never follow symbolic links in source path"))
 	cli.AddBoolFlag(cmd.Flags(), &c.puller.flagFollow, "follow|H", i18n.G("Follow command-line symbolic links in source path"))
 	cli.AddBoolFlag(cmd.Flags(), &c.puller.flagDereference, "dereference|L", i18n.G("Always follow symbolic links in source path"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -536,6 +554,10 @@ incus file pull local v1 foo/etc/hosts -
 // pull runs the post-parsing command logic.
 func (c *cmdStorageVolumeFilePull) pull(parsedPool *u.Parsed, parsedPath *u.Parsed, target string) error {
 	d := parsedPool.RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsedPool.RemoteObject.String
 	volName := parsedPath.List[0].String
 	fPath := "/" + parsedPath.List[1].String
@@ -716,6 +738,7 @@ echo "Hello world" | incus storage volume file push - local v1 test
 	cli.AddBoolFlag(cmd.Flags(), &c.pusher.flagNoDereference, "no-dereference|P", i18n.G("Never follow symbolic links in source path"))
 	cli.AddBoolFlag(cmd.Flags(), &c.pusher.flagFollow, "follow|H", i18n.G("Follow command-line symbolic links in source path"))
 	cli.AddBoolFlag(cmd.Flags(), &c.pusher.flagDereference, "dereference|L", i18n.G("Always follow symbolic links in source path"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.run
 
@@ -733,6 +756,10 @@ echo "Hello world" | incus storage volume file push - local v1 test
 // push runs the post-parsing command logic.
 func (c *cmdStorageVolumeFilePush) push(srcFile string, parsedPool *u.Parsed, parsedTarget *u.Parsed) error {
 	d := parsedPool.RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsedPool.RemoteObject.String
 	volName := parsedTarget.List[0].String
 	target, targetIsDir := normalizePath(parsedTarget.List[1].String)

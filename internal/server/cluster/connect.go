@@ -260,6 +260,52 @@ func ConnectIfVolumeIsRemote(s *state.State, poolName string, projectName string
 	return client, nil
 }
 
+// ConnectIfVolumeIsRemoteWithTarget honors targets only for clustered member-local custom volumes; otherwise it uses ConnectIfVolumeIsRemote.
+func ConnectIfVolumeIsRemoteWithTarget(s *state.State, poolName string, projectName string, volumeName string, volumeType int, networkCert *localtls.CertInfo, serverCert *localtls.CertInfo, r *http.Request) (incus.InstanceServer, error) {
+	target := request.QueryParam(r, "target")
+	if !s.ServerClustered || target == "" || volumeType != db.StoragePoolVolumeTypeCustom {
+		return ConnectIfVolumeIsRemote(s, poolName, projectName, volumeName, volumeType, networkCert, serverCert, r)
+	}
+
+	var remote bool
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		remote, err = tx.IsRemoteStorage(ctx, poolID)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Shared volumes have no member and keep their attachment routing.
+	if remote {
+		return ConnectIfVolumeIsRemote(s, poolName, projectName, volumeName, volumeType, networkCert, serverCert, r)
+	}
+
+	address, err := ResolveTarget(r.Context(), s, target)
+	if err != nil {
+		return nil, err
+	}
+
+	// Use the local member's volume if this member is the target.
+	if address == "" {
+		return nil, nil
+	}
+
+	client, err := Connect(address, networkCert, serverCert, r, false)
+	if err != nil {
+		return nil, err
+	}
+
+	// Keep the target so the receiving member uses its own volume.
+	return client.UseProject(projectName).UseTarget(target), nil
+}
+
 // ConnectIfBucketIsRemote figures out the address of the cluster member on which the bucket with the given name
 // is defined. If it's not the local cluster member it will connect to it and return the connected client,
 // otherwise it just returns nil. If there is more than one cluster member with a matching bucket name, an error

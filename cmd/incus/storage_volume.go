@@ -2623,6 +2623,7 @@ func (c *cmdStorageVolumeNBD) Command() *cobra.Command {
 
 	cli.AddStringFlag(cmd.Flags(), &c.flagAddress, "address", "", "", i18n.G("Specific address to listen on"))
 	cli.AddBoolFlag(cmd.Flags(), &c.flagWritable, "writable", i18n.G("Get write access to the disk"))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
 
 	cmd.RunE = c.Run
 
@@ -2650,6 +2651,10 @@ func (c *cmdStorageVolumeNBD) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	d := parsed[0].RemoteServer
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
 	poolName := parsed[0].RemoteObject.String
 	volType := parsed[1].List[0].Get("custom")
 	volName := parsed[1].List[1].String
