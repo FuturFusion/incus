@@ -1847,6 +1847,19 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 		return err
 	}
 
+	// Remove an unsuccessful save's partial file after closing it to release its space.
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+
+		errRemove := os.Remove(statePath)
+		if errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+			d.logger.Warn("Failed removing partial state file", logger.Ctx{"path": statePath, "err": errRemove})
+		}
+	}()
+
 	defer logger.WarnOnError(stateFile.Close, "Failed to close state file")
 
 	compressedState, err := pgzip.NewWriterLevel(stateFile, pgzip.BestSpeed)
@@ -1854,12 +1867,12 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 		return err
 	}
 
+	defer logger.WarnOnError(compressedState.Close, "Failed to close state writer")
+
 	err = compressedState.SetConcurrency(1<<20, archive.CompressionThreads())
 	if err != nil {
 		return err
 	}
-
-	defer logger.WarnOnError(compressedState.Close, "Failed to close state writer")
 
 	pipeRead, pipeWrite, err := d.statePipe()
 	if err != nil {
@@ -1871,18 +1884,41 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 		_ = pipeWrite.Close()
 	}()
 
-	go func() { _, _ = util.SafeCopy(compressedState, pipeRead) }()
+	// Ending the stream when the copy stops makes QEMU fail the save on a write error, instead of blocking.
+	copyDone := make(chan error, 1)
+	go func() {
+		_, err := util.SafeCopy(compressedState, pipeRead)
+		_ = pipeRead.Close()
+		copyDone <- err
+	}()
 
 	err = d.saveStateHandle(monitor, pipeWrite)
 	if err != nil {
+		// A refused migration can retain QEMU's write end, so joining the copy here could block.
 		return fmt.Errorf("Failed initializing state save to %q: %w", stateFile.Name(), err)
 	}
 
 	err = monitor.MigrateWait(context.Background(), "completed")
 	if err != nil {
+		// End the copy before the writer is closed, keeping its write error as a cause.
+		_ = pipeRead.Close()
+		_ = pipeWrite.Close()
+		errCopy := <-copyDone
+		if errCopy != nil && !errors.Is(errCopy, os.ErrClosed) {
+			return fmt.Errorf("Failed saving state to %q: %w: %w", stateFile.Name(), err, errCopy)
+		}
+
 		return fmt.Errorf("Failed saving state to %q: %w", stateFile.Name(), err)
 	}
 
+	// QEMU released its write end once the save completed, so the copy drains the stream once ours is closed.
+	_ = pipeWrite.Close()
+	errCopy := <-copyDone
+	if errCopy != nil {
+		d.logger.Warn("Failed writing state file after the state save completed", logger.Ctx{"path": statePath, "err": errCopy})
+	}
+
+	completed = true
 	return nil
 }
 
