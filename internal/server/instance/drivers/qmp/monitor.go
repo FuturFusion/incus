@@ -61,6 +61,12 @@ var EventRTCChange = "RTC_CHANGE"
 // EventMigration is the event sent on migration status changes.
 var EventMigration = "MIGRATION"
 
+// EventBlockIOError is the event sent when a guest disk request fails.
+var EventBlockIOError = "BLOCK_IO_ERROR"
+
+// EventVMStop is the event sent when the guest is paused.
+var EventVMStop = "STOP"
+
 // ExcludedCommands is used to filter verbose commands from the QMP logs.
 var ExcludedCommands = []string{"ringbuf-read"}
 
@@ -572,6 +578,11 @@ func (m *Monitor) listenForEvent(name string) (chan map[string]any, func()) {
 
 		delete(m.listeners, id)
 	}
+}
+
+// ListenForEvent registers a listener for the named event, returning its channel and a function to unregister it.
+func (m *Monitor) ListenForEvent(name string) (<-chan map[string]any, func()) {
+	return m.listenForEvent(name)
 }
 
 // dispatchEvent delivers an event to matching listeners without ever blocking.
