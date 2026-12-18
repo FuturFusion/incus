@@ -875,7 +875,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	}
 
 	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != instanceSecureBootEnabled(targetInstInfo.Config, inst.Profiles()) {
 		targetInstInfo.Config["volatile.apply_nvram"] = "true"
 	}
 

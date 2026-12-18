@@ -769,11 +769,6 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		return response.SmartError(err)
 	}
 
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if source.Type() == instancetype.VM && util.IsTrueOrEmpty(source.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
-		req.Config["volatile.apply_nvram"] = "true"
-	}
-
 	// An existing refresh target keeps its own devices, so the request's devices are put aside for it.
 	var (
 		refreshExisting bool
@@ -867,6 +862,11 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	})
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
+	if source.Type() == instancetype.VM && util.IsTrueOrEmpty(source.ExpandedConfig()["security.secureboot"]) != instanceSecureBootEnabled(req.Config, profiles) {
+		req.Config["volatile.apply_nvram"] = "true"
 	}
 
 	// The source's devices were only merged in for the check above, they mustn't steer a refresh.
@@ -993,6 +993,22 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	}
 
 	return operations.OperationResponse(op)
+}
+
+// instanceSecureBootEnabled returns whether a record with this local config and these profiles has secure boot enabled.
+func instanceSecureBootEnabled(config map[string]string, profiles []api.Profile) bool {
+	// An empty local value isn't stored, so the profiles decide.
+	secureBoot := config["security.secureboot"]
+	if secureBoot == "" {
+		for _, profile := range profiles {
+			value, exists := profile.Config["security.secureboot"]
+			if exists {
+				secureBoot = value
+			}
+		}
+	}
+
+	return util.IsTrueOrEmpty(secureBoot)
 }
 
 func createFromBackup(s *state.State, r *http.Request, projectName string, data io.Reader, pool string, instanceName string, config string, device string) response.Response {
