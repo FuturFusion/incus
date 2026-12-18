@@ -3085,7 +3085,12 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	// Record the final boot state data.
 	err = d.saveBootState(*bs)
 	if err != nil {
-		return err
+		if executionCommitted == nil {
+			return err
+		}
+
+		// A received guest already runs here, so a failed bookkeeping write must not fail its migration.
+		d.logger.Warn("Failed saving boot state after migration", logger.Ctx{"err": err})
 	}
 
 	return nil
@@ -12146,6 +12151,13 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Wait for all routines to finish and collect the first error that occurred.
 		if fsTransferErr != nil || ctx.Err() != nil {
 			err := g.Wait()
+
+			// The received guest runs here, so the source ending its side can no longer undo the hand-over.
+			if executionCommitted && fsTransferErr == nil {
+				d.logger.Warn("Ignoring migration control error after target start", logger.Ctx{"err": err})
+				return nil
+			}
+
 			if err != nil && executionCommitted {
 				err = fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, err)
 			}
@@ -12177,12 +12189,13 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		err := args.ControlSend(&msg)
 		if err != nil {
 			d.logger.Warn("Failed sending migration success to source", logger.Ctx{"err": err})
-			err = fmt.Errorf("Failed sending migration success to source: %w", err)
+
+			// The received guest runs here, so a lost acknowledgement can no longer undo the hand-over.
 			if executionCommitted {
-				return fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, err)
+				return nil
 			}
 
-			return err
+			return fmt.Errorf("Failed sending migration success to source: %w", err)
 		}
 
 		// Wait for all routines to finish (in this case it will be the control monitor) but do

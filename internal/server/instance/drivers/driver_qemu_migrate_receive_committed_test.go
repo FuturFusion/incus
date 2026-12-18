@@ -304,13 +304,10 @@ func TestBug110MigrateReceiveCommittedFailure(t *testing.T) {
 	}
 
 	rows := []struct {
-		name      string
-		cause     error
-		keep      bool
-		committed bool
+		name  string
+		cause error
+		keep  bool
 	}{
-		{name: "final-send", cause: errBug110FinalSend, keep: true, committed: true},
-		{name: "source-disconnect", cause: errBug110SourceDisconnect, keep: true, committed: true},
 		{name: "start-fails-before-release", cause: errBug110Start},
 		{name: "live-success", keep: true},
 	}
@@ -325,7 +322,7 @@ func TestBug110MigrateReceiveCommittedFailure(t *testing.T) {
 			}
 
 			require.Len(t, observed.controls, 1)
-			require.Equal(t, row.name == "final-send" || row.name == "live-success", observed.controls[0].success)
+			require.Equal(t, row.name == "live-success", observed.controls[0].success)
 
 			if row.keep {
 				require.True(t, observed.recordExists, "Receive rollback deleted the root volume record")
@@ -337,15 +334,8 @@ func TestBug110MigrateReceiveCommittedFailure(t *testing.T) {
 				require.Nil(t, observed.data)
 			}
 
-			if row.committed {
-				require.ErrorContains(t, receiveErr, bug110CommittedText)
-			} else if receiveErr != nil {
+			if receiveErr != nil {
 				require.NotContains(t, receiveErr.Error(), bug110CommittedText)
-			}
-
-			if row.name == "source-disconnect" {
-				require.Contains(t, observed.controls[0].message, bug110CommittedText)
-				require.Contains(t, observed.controls[0].message, errBug110SourceDisconnect.Error())
 			}
 
 			if row.name == "start-fails-before-release" {

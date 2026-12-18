@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
@@ -27,11 +28,14 @@ const (
 var errBug110Receive = errors.New("bug110: receive failed before execution")
 
 type bug110MigrationCase struct {
-	name             string
-	live             bool
-	instanceType     api.InstanceType
-	receiveErr       error
-	failDeviceUpdate bool
+	name                string
+	live                bool
+	instanceType        api.InstanceType
+	receiveErr          error
+	failDeviceUpdate    bool
+	runningAfterReceive bool
+	ephemeral           bool
+	clusterMove         bool
 }
 
 type bug110CreationObservation struct {
@@ -43,16 +47,36 @@ type bug110CreationObservation struct {
 	cleanupCalls int
 	receiveCalls int
 	receiveLive  bool
+	running      bool
+	stopCalls    int
+	stopStateful bool
 }
 
 type bug110ReceiveInstance struct {
 	instance.Instance
-	receive func(instance.MigrateReceiveArgs) error
+	receive      func(instance.MigrateReceiveArgs) error
+	running      bool
+	stopCalls    int
+	stopStateful bool
 }
 
 // MigrateReceive substitutes only the receive outcome while retaining the real instance creation and cleanup.
 func (d *bug110ReceiveInstance) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	return d.receive(args)
+}
+
+// IsRunning reports the simulated state after receiving the instance.
+func (d *bug110ReceiveInstance) IsRunning() bool {
+	return d.running
+}
+
+// Stop records the request without stopping the real instance.
+func (d *bug110ReceiveInstance) Stop(stateful bool) error {
+	d.stopCalls++
+	d.stopStateful = stateful
+	d.running = false
+
+	return nil
 }
 
 // bug110CreateFromMigrationRow runs a real creation operation with a substituted receive outcome.
@@ -71,6 +95,7 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 	name := "bug110-" + row.name
 	req := bug123Request(name, architecture, daemonTestSuiteDefaultStoragePool)
 	req.Type = row.instanceType
+	req.Ephemeral = row.ephemeral
 	req.Source.Refresh = false
 	req.Source.Live = row.live
 
@@ -109,6 +134,9 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 		}()
 	}
 
+	var wrapped *bug110ReceiveInstance
+	var receivedArgs instance.MigrateReceiveArgs
+
 	observed := bug110CreationObservation{}
 	previousCreate := instance.Create
 	instance.Create = func(createState *state.State, args db.InstanceArgs, p api.Project, partial bool, op *operations.Operation) (instance.Instance, revert.Hook, error) {
@@ -118,11 +146,13 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 		}
 
 		observed.createdID = created.ID()
-		wrapped := &bug110ReceiveInstance{
+		wrapped = &bug110ReceiveInstance{
 			Instance: created,
 			receive: func(receiveArgs instance.MigrateReceiveArgs) error {
 				observed.receiveCalls++
 				observed.receiveLive = receiveArgs.Live
+				receivedArgs = receiveArgs
+				wrapped.running = row.runningAfterReceive
 
 				if row.failDeviceUpdate {
 					return st.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -143,7 +173,14 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 
 	defer func() { instance.Create = previousCreate }()
 
-	resp := createFromMigration(context.Background(), st, httptest.NewRequest(http.MethodPost, "/1.0/instances", nil), api.ProjectDefaultName, nil, &req)
+	r := httptest.NewRequest(http.MethodPost, "/1.0/instances", nil)
+	if row.clusterMove {
+		// Use a distinct source name to retain the instance.Create wrapper.
+		req.Source.Source = name + "-source"
+		r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+	}
+
+	resp := createFromMigration(context.Background(), st, r, api.ProjectDefaultName, nil, &req)
 	require.Equal(http.StatusAccepted, resp.Code(), resp.String())
 
 	op, err := operations.OperationGetInternal(resp.String())
@@ -151,9 +188,19 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 	observed.operation = op
 	observed.err = s.bug123Wait(resp)
 
+	require.NotNil(wrapped)
+	observed.running = wrapped.running
+	observed.stopCalls = wrapped.stopCalls
+	observed.stopStateful = wrapped.stopStateful
+
 	require.Equal(1, observed.receiveCalls)
 	require.Equal(row.live, observed.receiveLive)
 	require.Nil(operationlock.Get(api.ProjectDefaultName, name), "Migration left the instance operation lock held")
+
+	if row.clusterMove {
+		require.Equal(req.Source.Source, receivedArgs.ClusterMoveSourceName)
+		require.Empty(receivedArgs.StoragePool)
+	}
 
 	retained, loadErr := instance.LoadByProjectAndName(st, api.ProjectDefaultName, name)
 	observed.loadErr = loadErr
@@ -196,6 +243,7 @@ func (s *containerTestSuite) TestBug110CreateFromMigrationCommittedFailure() {
 			require := s.Require()
 			observed := s.bug110CreateFromMigrationRow(row)
 			require.Error(observed.err)
+			require.Zero(observed.stopCalls, "A target that isn't running was stopped")
 
 			if row.receiveErr != nil {
 				require.ErrorIs(observed.err, row.receiveErr)

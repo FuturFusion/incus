@@ -418,6 +418,15 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		}
 	}
 
+	// A cluster move on unchanged shared storage is handed over even if this side fails, so its guest must keep running.
+	keepRunningOnFailure := false
+	if clusterMoveSourceName != "" && migrationArgs.StoragePool == "" {
+		pool, err := storagePools.LoadByName(s, storagePool)
+		if err == nil {
+			keepRunningOnFailure = pool.Driver().Info().Remote
+		}
+	}
+
 	sink, err := newMigrationSink(&migrationArgs)
 	if err != nil {
 		return response.InternalError(err)
@@ -429,6 +438,9 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 	run := func(op *operations.Operation) (retErr error) {
 		defer runReverter.Fail()
 
+		// Cleared once the migration itself is complete, a later start request has its own outcome.
+		stopOnFailure := true
+
 		sink.instance.SetOperation(op)
 
 		// And finally run the migration.
@@ -439,8 +451,24 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 			runReverter.Success()
 
 			defer func() {
-				if retErr != nil && !errors.Is(retErr, instance.ErrMigrationTargetExecutionCommitted) {
+				if retErr == nil {
+					return
+				}
+
+				if !errors.Is(retErr, instance.ErrMigrationTargetExecutionCommitted) {
 					retErr = fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, retErr)
+				}
+
+				// A failed migration must not leave its guest running here, but a stop would delete an ephemeral instance.
+				if stopOnFailure && !keepRunningOnFailure && !inst.IsEphemeral() && inst.IsRunning() {
+					stopErr := inst.Stop(false)
+					if stopErr != nil {
+						logger.Warn("Failed stopping migration target after receive failure", logger.Ctx{
+							"project":  inst.Project().Name,
+							"instance": inst.Name(),
+							"err":      stopErr,
+						})
+					}
 				}
 			}()
 		}
@@ -551,6 +579,7 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		}
 
 		runReverter.Success()
+		stopOnFailure = false
 
 		return instanceCreateFinish(s, req, args, op)
 	}
