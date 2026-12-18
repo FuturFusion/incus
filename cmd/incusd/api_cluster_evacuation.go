@@ -182,18 +182,21 @@ func evacuateStopInstance(s *state.State, inst instance.Instance, action string)
 
 func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
 	return func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) error {
-		// Migrate the instance.
-		req := api.InstancePost{
-			Migration: true,
-			Live:      action == "live-migrate",
-			Refresh:   action == "refresh-migrate",
-		}
+		// An instance that a failed move already left on the target only needs starting there.
+		if inst.Location() != targetMemberInfo.Name {
+			// Migrate the instance.
+			req := api.InstancePost{
+				Migration: true,
+				Live:      action == "live-migrate",
+				Refresh:   action == "refresh-migrate",
+			}
 
-		progressHandler := evacuationProgressHandler(op, fmt.Sprintf("Migrating %q in project %q to %q", inst.Name(), inst.Project().Name, targetMemberInfo.Name))
+			progressHandler := evacuationProgressHandler(op, fmt.Sprintf("Migrating %q in project %q to %q", inst.Name(), inst.Project().Name, targetMemberInfo.Name))
 
-		err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", false, op, progressHandler)
-		if err != nil {
-			return fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
+			err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", false, op, progressHandler)
+			if err != nil {
+				return fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
+			}
 		}
 
 		if !startInstance || action == "live-migrate" || action == "refresh-migrate" {
@@ -605,18 +608,56 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 	}
 
 	start := isRunning || instanceShouldAutoStart(inst)
+
+	// After a failed move, return the instance to move again, or nil with the result once it was deleted, reported or started where the move left it.
+	handleFailure := func(moved instance.Instance, failedAction string, moveErr error) (instance.Instance, error) {
+		// A move that kept its copy on the target deleted the source or tried to, so the instance is neither gone nor to be moved again.
+		keptCopy := errors.As(moveErr, new(nearLiveKeptCopyError))
+		if keptCopy {
+			moveErr = fmt.Errorf("Migration to cluster member %q failed: %w", targetMemberInfo.Name, moveErr)
+		}
+
+		// The instance may have been deleted, stopped or restarted on its own during the migration.
+		current, err := instance.LoadByProjectAndName(opts.s, moved.Project().Name, moved.Name())
+		if err != nil {
+			if !keptCopy && api.StatusErrorCheck(err, http.StatusNotFound) {
+				l.Info("Instance was deleted during its evacuation")
+				return nil, nil
+			}
+
+			return nil, moveErr
+		}
+
+		if failedAction == "migrate" {
+			return nil, moveErr
+		}
+
+		// A move that failed after handing the instance over to the target only has to start it there.
+		if current.Location() == targetMemberInfo.Name {
+			l.Warn("Live migration failed after moving the instance to its target, starting it there", logger.Ctx{"err": moveErr})
+
+			startErr := opts.migrateInstance(ctx, opts.s, current, sourceMemberInfo, targetMemberInfo, "migrate", start, opts.op)
+			if keptCopy {
+				return nil, errors.Join(moveErr, startErr)
+			}
+
+			return nil, startErr
+		}
+
+		if keptCopy || current.Location() != sourceMemberInfo.Name {
+			return nil, moveErr
+		}
+
+		return current, moveErr
+	}
+
 	err = opts.migrateInstance(ctx, opts.s, inst, sourceMemberInfo, targetMemberInfo, action, start, opts.op)
 	if err == nil {
 		return nil
 	}
 
-	// The instance may have been deleted, stopped or restarted on its own during the migration.
-	current, loadErr := evacuateReloadInstance(opts.s, inst)
-	if loadErr == nil && current == nil {
-		return nil
-	}
-
-	if loadErr != nil || action == "migrate" {
+	current, err := handleFailure(inst, action, err)
+	if current == nil {
 		return err
 	}
 
@@ -638,10 +679,7 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 		return nil
 	}
 
-	current, loadErr = evacuateReloadInstance(opts.s, current)
-	if loadErr == nil && current == nil {
-		return nil
-	}
+	_, err = handleFailure(current, action, err)
 
 	return err
 }
@@ -867,6 +905,12 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 		return fmt.Errorf("Failed to get node: %w", err)
 	}
 
+	// The return deletes the dependent volumes on the member holding the instance, so refuse it before stopping anything.
+	err = checkRestoreDependentVolumeBackups(s, inst, sourceNode.ID)
+	if err != nil {
+		return err
+	}
+
 	source, err = cluster.Connect(sourceNode.Address, s.Endpoints.NetworkCert(), s.ServerCert(), r, true)
 	if err != nil {
 		return fmt.Errorf("Failed to connect to source: %w", err)
@@ -1016,6 +1060,76 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 	}
 
 	return nil
+}
+
+// checkRestoreDependentVolumeBackups refuses to return an instance whose move would delete the stored backups of its dependent volumes on the member holding it.
+func checkRestoreDependentVolumeBackups(s *state.State, inst instance.Instance, memberID int64) error {
+	volumes, err := moveDependentVolumes(s, inst, nil, "")
+	if err != nil {
+		return fmt.Errorf("Can't restore instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
+	}
+
+	if len(volumes) == 0 {
+		return nil
+	}
+
+	var found []string
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		found = []string{}
+
+		// Look the volumes up on the member holding the instance, not on this one.
+		tx.NodeID(memberID)
+
+		for _, vol := range volumes {
+			backups, err := memberDependentVolumeBackupNames(ctx, tx, vol)
+			if err != nil {
+				return fmt.Errorf("Can't move instance %q: failed listing the stored backups of its dependent volume %q on pool %q: %w", inst.Name(), vol.name, vol.pool.Name(), err)
+			}
+
+			if len(backups) > 0 {
+				found = append(found, fmt.Sprintf("%s/%s: %s", vol.pool.Name(), vol.name, strings.Join(backups, ", ")))
+			}
+		}
+
+		return nil
+	})
+	if err == nil && len(found) > 0 {
+		err = fmt.Errorf("Can't move instance %q: the move deletes its dependent volumes from the source, which would delete their stored backups (%s). Download the backups you want to keep, then delete them from the volumes and try again", inst.Name(), strings.Join(found, "; "))
+	}
+
+	if err != nil {
+		return fmt.Errorf("Can't restore instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
+	}
+
+	return nil
+}
+
+// memberDependentVolumeBackupNames returns the names of the stored backups of the volume on the transaction's member.
+func memberDependentVolumeBackupNames(ctx context.Context, tx *db.ClusterTx, vol moveDependentVolume) ([]string, error) {
+	poolID, err := tx.GetStoragePoolID(ctx, vol.pool.Name())
+	if err != nil {
+		return nil, err
+	}
+
+	// The volume has to exist there, as the move's own check on that member requires.
+	_, err = tx.GetStoragePoolVolume(ctx, poolID, vol.project, db.StoragePoolVolumeTypeCustom, vol.name, true)
+	if err != nil {
+		return nil, err
+	}
+
+	// The listing only has the backups of the volume on the transaction's member.
+	backups, err := tx.GetStoragePoolVolumeBackups(ctx, vol.project, vol.name, poolID)
+	if err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(backups))
+	for _, backup := range backups {
+		_, backupName, _ := strings.Cut(backup.Name, "/")
+		names = append(names, backupName)
+	}
+
+	return names, nil
 }
 
 // evacuatePlacementMu serializes target selection so each placement sees the moves already decided.

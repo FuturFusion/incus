@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"time"
 
 	incus "github.com/lxc/incus/v7/client"
@@ -405,6 +406,21 @@ func runNearLiveCopyRound(ctx context.Context, s *state.State, inst instance.Ins
 	return nil
 }
 
+// nearLiveKeptCopyError reports a failure after the final transfer when the target copy is kept.
+type nearLiveKeptCopyError struct {
+	err error
+}
+
+// Error returns the message of the underlying failure.
+func (e nearLiveKeptCopyError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap returns the underlying failure.
+func (e nearLiveKeptCopyError) Unwrap() error {
+	return e.err
+}
+
 // migrateInstanceNearLive moves a running container to another cluster member with minimal downtime.
 //
 // The container is copied to the target member under a temporary name while it keeps running, then
@@ -576,7 +592,7 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	// The dependent volumes now belong to the copy, so leave them and their snapshots alone.
 	err = inst.Delete(true, false)
 	if err != nil {
-		return fmt.Errorf("Failed deleting source instance: %w", err)
+		return nearLiveKeptCopyError{err: fmt.Errorf("Failed deleting source instance, its copy is kept as %q: %w", targetName, err)}
 	}
 
 	l.Debug("Source instance deleted")
@@ -584,7 +600,7 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	// Remove the dependent volumes that were transferred.
 	err = cleanupDependentDisks(s, inst, deviceOverrides, "", op)
 	if err != nil {
-		return fmt.Errorf("Failed deleting instance dependent volumes on source member: %w", err)
+		return nearLiveKeptCopyError{err: fmt.Errorf("Failed deleting instance dependent volumes on source member, the instance is left as %q: %w", targetName, err)}
 	}
 
 	// Remove the pre-copy snapshots from the instance copy on the target member.
@@ -605,16 +621,13 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 	l.Debug("Renaming instance copy on target member to its real name")
 
 	renameOp, err := target.RenameInstance(targetName, api.InstancePost{Name: instName})
-	if err != nil {
-		return fmt.Errorf("Failed renaming instance copy on target member: %w", err)
+	if err == nil {
+		err = renameOp.Wait()
 	}
 
-	err = renameOp.Wait()
-	if err != nil {
-		return fmt.Errorf("Failed renaming instance copy on target member: %w", err)
-	}
+	renameErr := err
 
-	// The copy is the instance now, keep it marked as running until it's started.
+	// The copy is the instance now, keep it marked as running until it's started; a failed rename may still have committed the name.
 	err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 		id, err := dbCluster.GetInstanceID(ctx, tx.Tx(), projectName, instName)
 		if err != nil {
@@ -623,8 +636,12 @@ func migrateInstanceNearLive(ctx context.Context, s *state.State, inst instance.
 
 		return tx.UpdateInstancePowerState(int(id), instance.PowerStateRunning)
 	})
-	if err != nil {
+	if err != nil && (renameErr == nil || !api.StatusErrorCheck(err, http.StatusNotFound)) {
 		l.Warn("Failed to set instance state to RUNNING on target member", logger.Ctx{"err": err})
+	}
+
+	if renameErr != nil {
+		return nearLiveKeptCopyError{err: fmt.Errorf("Failed renaming instance copy %q on target member: %w", targetName, renameErr)}
 	}
 
 	l.Debug("Starting instance on target member")
