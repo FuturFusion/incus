@@ -115,6 +115,31 @@ case "$verb $action" in
 	awk -v n="${src#*@}" '$1 != n' "$p" > "$p.tmp"
 	mv "$p.tmp" "$p"
 	;;
+"snapshot rollback")
+	# Without -r, a rollback refuses a snapshot that has later snapshots.
+	for object in "$@"; do
+		p="$(file "${object%@*}")"
+		if [ ! -f "$p" ]; then
+			fail missing-dataset
+		fi
+
+		value="$(awk -v n="${object#*@}" '
+			$1 == "head" { next }
+			found { later = 1 }
+			$1 == n { found = 1; value = $2 }
+			END {
+				if (!found || later) {
+					exit 1
+				}
+
+				print value
+			}
+
+		' "$p")" || fail invalid-rollback
+		awk -v v="$value" '$1 == "head" { $2 = v } { print }' "$p" > "$p.tmp"
+		mv "$p.tmp" "$p"
+	done
+	;;
 "snapshot clone")
 	[ -f "$p" ] && [ ! -e "$q" ] || fail invalid-clone
 	value="$(awk -v n="${src#*@}" '$1 == n { print $2 }' "$p")"
@@ -153,16 +178,6 @@ case "$verb $action" in
 	fi
 
 	[ "$incremental" = false ] || [ -n "$base" ] || fail missing-base
-	if [ -z "$base" ]; then
-		printf 'head pending\n' > "$q"
-	fi
-
-	if [ "$retention" = true ]; then
-		# Source retention considers every target name, including names excluded by the filter.
-		awk 'NR == FNR { names[$1] = 1; next } $1 == "head" || ($1 in names)' "$p" "$q" > "$q.tmp"
-		mv "$q.tmp" "$q"
-	fi
-
 	: > "$root/plan"
 	after_base=false
 	[ -n "$base" ] || after_base=true
@@ -189,6 +204,21 @@ case "$verb $action" in
 			gap=true
 		fi
 	done < "$p"
+
+	# An empty selection without an incremental base fails before the target is touched.
+	if [ -n "$regex" ] && [ -z "$base" ] && [ ! -s "$root/plan" ]; then
+		fail "Dataset '$src' does not have any matching snapshots to replicate"
+	fi
+
+	if [ -z "$base" ]; then
+		printf 'head pending\n' > "$q"
+	fi
+
+	if [ "$retention" = true ]; then
+		# Source retention considers every target name, including names excluded by the filter.
+		awk 'NR == FNR { names[$1] = 1; next } $1 == "head" || ($1 in names)' "$p" "$q" > "$q.tmp"
+		mv "$q.tmp" "$q"
+	fi
 
 	while read -r name value; do
 		# Each receive advances the target independently.

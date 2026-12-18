@@ -443,7 +443,8 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 			args = append(args, "--retention-policy=source", "--allow-from-scratch=false")
 		}
 
-		snapName := strings.SplitN(srcSnapshot, "@", 2)[1]
+		// Snapshot sources have no requested history; replicate their parent dataset.
+		replicationDataset, snapName, _ := strings.Cut(srcSnapshot, "@")
 
 		// Select exactly the requested snapshots and the terminal snapshot by their whole names.
 		names := make([]string, 0, len(snapshots)+1)
@@ -454,7 +455,7 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 		names = append(names, regexp.QuoteMeta(snapName))
 		snapRegex := fmt.Sprintf("^(%s)$", strings.Join(names, "|"))
 
-		args = append(args, "--name-regex", snapRegex, srcDataset, destDataset)
+		args = append(args, "--name-regex", snapRegex, replicationDataset, destDataset)
 
 		_, err := d.runTool(args...)
 		if err != nil {
@@ -2139,6 +2140,23 @@ func (d *truenas) CanRestoreVolume(vol Volume, snapshotName string) error {
 		if strings.HasPrefix(entry, "@") {
 			// Located an internal snapshot.
 			return fmt.Errorf("Snapshot %q cannot be restored due to subsequent internal snapshot(s) (from a copy)", snapshotName)
+		}
+	}
+
+	// A snapshot missing on storage would roll nothing back.
+	if idx < 0 {
+		return fmt.Errorf("Snapshot %q cannot be restored because it is missing from dataset %q", snapshotName, dataset)
+	}
+
+	// For VMs, check the filesystem volume before any later snapshot is deleted or anything is rolled back.
+	if vol.IsVMBlock() {
+		err := d.CanRestoreVolume(vol.NewVMBlockFilesystemVolume(), snapshotName)
+		if err != nil {
+			// Only the block's deletion request is returned by this pre-check.
+			_, deleteSnapshots := errors.AsType[ErrDeleteSnapshots](err)
+			if !deleteSnapshots {
+				return err
+			}
 		}
 	}
 
