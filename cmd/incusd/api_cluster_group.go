@@ -14,7 +14,6 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
-	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
@@ -23,6 +22,7 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/osarch"
+	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
@@ -1093,7 +1093,8 @@ func clusterGroupUsedBy(ctx context.Context, tx *db.ClusterTx, clusterGroup *dbC
 			return nil, err
 		}
 
-		projectClusterGroups := project.GetRestrictedClusterGroups(apiProject)
+		// Stored group references remain in use when project restrictions are disabled.
+		projectClusterGroups := util.SplitNTrimSpace(apiProject.Config["restricted.cluster.groups"], ",", -1, true)
 		if slices.Contains(projectClusterGroups, clusterGroup.Name) {
 			usedBy = append(usedBy, apiProject.URL(version.APIVersion).String())
 		}

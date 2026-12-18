@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"maps"
 	"math/big"
 	"net/http"
 	"testing"
@@ -550,6 +551,65 @@ func TestAllowInstanceCreation_RefreshStillValidatesRequest(t *testing.T) {
 
 			err = project.AllowInstanceCreation(tx, "p1", req)
 			assert.EqualError(t, err, tt.err)
+		})
+	}
+}
+
+// Stored cluster group restrictions only narrow automatic placement while the project is restricted.
+func TestGetRestrictedClusterGroups(t *testing.T) {
+	tests := []struct {
+		name       string
+		config     map[string]string
+		wantGroups []string
+		wantNames  []string
+	}{
+		{name: "disabled", config: map[string]string{"restricted": "false", "restricted.cluster.groups": " ga "}, wantNames: []string{"a", "b"}},
+		{name: "unset", config: map[string]string{"restricted.cluster.groups": " ga "}, wantNames: []string{"a", "b"}},
+		{name: "enabled", config: map[string]string{"restricted": "true", "restricted.cluster.groups": " ga "}, wantGroups: []string{"ga"}, wantNames: []string{"a"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, cleanup := db.NewTestClusterTx(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			for _, member := range []struct{ name, address, group string }{{"a", "10.0.0.1:8443", "ga"}, {"b", "10.0.0.2:8443", "gb"}} {
+				_, err := tx.CreateNode(member.name, member.address)
+				require.NoError(t, err)
+
+				_, err = cluster.CreateClusterGroup(ctx, tx.Tx(), cluster.ClusterGroup{Name: member.group})
+				require.NoError(t, err)
+
+				err = tx.AddNodeToClusterGroup(ctx, member.group, member.name)
+				require.NoError(t, err)
+			}
+
+			allMembers, err := tx.GetNodes(ctx)
+			require.NoError(t, err)
+
+			// The default member is in neither group.
+			members := []db.NodeInfo{}
+			for _, member := range allMembers {
+				if member.Name != "none" {
+					members = append(members, member)
+				}
+			}
+
+			p := &api.Project{Name: "p1", ProjectPut: api.ProjectPut{Config: maps.Clone(tt.config)}}
+			groups := project.GetRestrictedClusterGroups(p)
+			assert.Equal(t, tt.wantGroups, groups)
+			assert.Equal(t, tt.config, map[string]string(p.Config))
+
+			candidates, err := tx.GetCandidateMembers(ctx, members, nil, "", groups, time.Duration(db.DefaultOfflineThreshold)*time.Second)
+			require.NoError(t, err)
+
+			names := []string{}
+			for _, candidate := range candidates {
+				names = append(names, candidate.Name)
+			}
+
+			assert.ElementsMatch(t, tt.wantNames, names)
 		})
 	}
 }

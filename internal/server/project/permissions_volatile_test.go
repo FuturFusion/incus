@@ -20,6 +20,11 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 	vsock := map[string]string{"volatile.vsock_id": "42"}
 	hostName := map[string]string{"volatile.eth0.host_name": "host0"}
 	userKey := map[string]string{"user.note": "x"}
+	emptyIdmap := map[string]string{"volatile.last_state.idmap": "[]"}
+	shiftedIdmap := map[string]string{"volatile.last_state.idmap": `[{"Isuid":true,"Isgid":true,"Hostid":1000000,"Nsid":0,"Maprange":65536}]`}
+	currentIdentity := map[string]string{"volatile.uuid": "11111111-1111-4111-8111-111111111111", "volatile.eth0.host_name": "host0"}
+	snapshotConfig := map[string]string{"volatile.uuid": "22222222-2222-4222-8222-222222222222", "volatile.vsock_id": "42", "volatile.base_image": "image", "user.note": "snapshot"}
+	restoredConfig := map[string]string{"volatile.uuid": "11111111-1111-4111-8111-111111111111", "volatile.base_image": "image", "user.note": "snapshot"}
 	union := func(configs ...map[string]string) map[string]string {
 		config := map[string]string{}
 		for _, c := range configs {
@@ -75,6 +80,57 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 			config:        map[string]string{"volatile.uuid": "22222222-2222-4222-8222-222222222222", "volatile.vm.rtc_offset": "-60"},
 			restore:       true,
 			wantConfig:    map[string]string{"volatile.uuid": "11111111-1111-4111-8111-111111111111", "volatile.vm.rtc_offset": "-60"},
+		},
+		{
+			name:          "restore-container-idmap-changed",
+			container:     true,
+			projectConfig: restricted,
+			current:       union(currentIdentity, emptyIdmap),
+			config:        union(snapshotConfig, shiftedIdmap),
+			restore:       true,
+			wantConfig:    union(restoredConfig, shiftedIdmap),
+		},
+		{
+			name:          "restore-container-idmap-added",
+			container:     true,
+			projectConfig: restricted,
+			current:       currentIdentity,
+			config:        union(snapshotConfig, shiftedIdmap),
+			restore:       true,
+			wantConfig:    union(restoredConfig, shiftedIdmap),
+		},
+		{
+			name:          "restore-vm-idmap-changed",
+			projectConfig: restricted,
+			current:       union(currentIdentity, emptyIdmap),
+			config:        union(snapshotConfig, shiftedIdmap),
+			restore:       true,
+			wantConfig:    union(restoredConfig, shiftedIdmap),
+		},
+		{
+			name:          "update-idmap-changed",
+			container:     true,
+			projectConfig: restricted,
+			current:       emptyIdmap,
+			config:        shiftedIdmap,
+			wantErr:       `Changing "volatile.last_state.idmap" on container "i1" in project "p1" is forbidden`,
+		},
+		{
+			name:          "update-idmap-added",
+			container:     true,
+			projectConfig: restricted,
+			current:       map[string]string{},
+			config:        shiftedIdmap,
+			wantErr:       `Setting "volatile.last_state.idmap" on container "i1" in project "p1" is forbidden`,
+		},
+		{
+			name:          "restore-restricted-lowlevel",
+			container:     true,
+			projectConfig: restricted,
+			current:       map[string]string{},
+			config:        map[string]string{"raw.lxc": "lxc.apparmor.profile=unconfined"},
+			restore:       true,
+			wantErr:       `Failed checking if instance update allowed: Use of low-level config "raw.lxc" on container "i1" of project "p1" is forbidden`,
 		},
 	}
 

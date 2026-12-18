@@ -4610,6 +4610,14 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		}
 
 		args.Config["volatile.uuid.generation"] = sourceContainer.LocalConfig()["volatile.uuid.generation"]
+
+		// The restored rootfs needs the snapshot's on-disk idmap even when keeping the current configuration.
+		lastIdmap, ok := sourceContainer.LocalConfig()["volatile.last_state.idmap"]
+		if ok {
+			args.Config["volatile.last_state.idmap"] = lastIdmap
+		} else {
+			delete(args.Config, "volatile.last_state.idmap")
+		}
 	}
 
 	// Don't pass as user-requested as there's no way to fix a bad config.

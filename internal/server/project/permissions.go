@@ -1298,15 +1298,14 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 	// Snapshots carry server-generated volatile.* keys that legitimately differ from the instance.
 	if restore {
 		restoreRestrictedVolatileConfig(info.Project, instType, req.Config, currentConfig)
-	}
-
-	// Special case restriction checks on volatile.* keys, since we want to
-	// detect if they were changed or added.
-	err = checkRestrictionsOnVolatileConfig(
-		info.Project, instType, updatedInstance.Name, req.Config, currentConfig, false, false,
-	)
-	if err != nil {
-		return err
+	} else {
+		// Special case restriction checks on volatile.* keys, since we want to detect if they were changed or added.
+		err = checkRestrictionsOnVolatileConfig(
+			info.Project, instType, updatedInstance.Name, req.Config, currentConfig, false, false,
+		)
+		if err != nil {
+			return err
+		}
 	}
 
 	// An update replaces the whole config, so it can't drop unsafe volatile.* keys; a restore keeps its own rules.
@@ -2105,8 +2104,12 @@ func AllowSnapshotCreation(p *api.Project) error {
 	return nil
 }
 
-// GetRestrictedClusterGroups returns a slice of restricted cluster groups for the given project.
+// GetRestrictedClusterGroups returns active cluster group restrictions, or nil when restrictions are disabled.
 func GetRestrictedClusterGroups(p *api.Project) []string {
+	if util.IsFalseOrEmpty(p.Config["restricted"]) {
+		return nil
+	}
+
 	return util.SplitNTrimSpace(p.Config["restricted.cluster.groups"], ",", -1, true)
 }
 
