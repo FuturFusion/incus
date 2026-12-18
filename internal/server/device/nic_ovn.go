@@ -41,6 +41,9 @@ import (
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
+// nicOVNDeleteVDPADevice deletes a vDPA device, replaceable in tests.
+var nicOVNDeleteVDPADevice = ip.DeleteVDPADevice
+
 // ovnNet defines an interface for accessing instance specific functions on OVN network.
 type ovnNet interface {
 	network.Network
@@ -1541,14 +1544,13 @@ func (d *nicOVN) postStop() error {
 		}
 
 		// Delete the vDPA management device.
-		err := ip.DeleteVDPADevice(vDPADevName)
+		err := nicOVNDeleteVDPADevice(vDPADevName)
 		if err != nil {
 			network.SRIOVVirtualFunctionMutex.Unlock()
 			return err
 		}
 
 		// Restoring host-side interface.
-		network.SRIOVVirtualFunctionMutex.Lock()
 		err = networkSRIOVRestoreVF(d.deviceCommon, false, v)
 		if err != nil {
 			network.SRIOVVirtualFunctionMutex.Unlock()
