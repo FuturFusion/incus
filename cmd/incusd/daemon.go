@@ -746,6 +746,8 @@ func (d *Daemon) State() *state.State {
 	d.globalConfigMu.Lock()
 	globalConfig := d.globalConfig
 	localConfig := d.localConfig
+	serverName := d.serverName
+	serverClustered := d.serverClustered
 	d.globalConfigMu.Unlock()
 
 	return &state.State{
@@ -768,8 +770,8 @@ func (d *Daemon) State() *state.State {
 		Linstor:                d.getLinstor,
 		Proxy:                  d.proxy,
 		ServerCert:             d.serverCert,
-		ServerClustered:        d.serverClustered,
-		ServerName:             d.serverName,
+		ServerClustered:        serverClustered,
+		ServerName:             serverName,
 		ShutdownCtx:            d.shutdownCtx,
 		StartTime:              d.startTime,
 		UpdateCertificateCache: func() { updateCertificateCache(d) },
