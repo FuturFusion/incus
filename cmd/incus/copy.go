@@ -425,6 +425,12 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 		} else if srcRootDiskDeviceKey == "" && destRootDiskDeviceKey != "" {
 			// The target got its own root disk device (e.g. from --storage), keep it.
 			writable.Devices[destRootDiskDeviceKey] = destRootDiskDevice
+		} else if srcRootDiskDeviceKey != "" && destRootDiskDeviceKey == "" {
+			// The target's root disk comes from a profile, keep its pool.
+			_, expandedRootDiskDevice, err := instance.GetRootDiskDevice(inst.ExpandedDevices)
+			if err == nil {
+				writable.Devices[srcRootDiskDeviceKey]["pool"] = expandedRootDiskDevice["pool"]
+			}
 		}
 
 		// Ensure we don't change the target's dependent volumes unless overridden.

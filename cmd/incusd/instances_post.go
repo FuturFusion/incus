@@ -251,42 +251,6 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		Stateful:     req.Stateful,
 	}
 
-	storagePool, storagePoolProfile, localRootDiskDeviceKey, localRootDiskDevice, resp := instanceFindStoragePool(ctx, s, projectName, req)
-	if resp != nil {
-		return resp
-	}
-
-	if storagePool == "" {
-		return response.BadRequest(errors.New("Can't find a storage pool for the instance to use"))
-	}
-
-	if localRootDiskDeviceKey == "" && storagePoolProfile == "" {
-		// Give the container it's own local root disk device with a pool property.
-		rootDev := map[string]string{}
-		rootDev["type"] = "disk"
-		rootDev["path"] = "/"
-		rootDev["pool"] = storagePool
-		if args.Devices == nil {
-			args.Devices = deviceConfig.Devices{}
-		}
-
-		// Make sure that we do not overwrite a device the user is currently using under the
-		// name "root".
-		rootDevName := "root"
-		for i := range 100 {
-			if args.Devices[rootDevName] == nil {
-				break
-			}
-
-			rootDevName = fmt.Sprintf("root%d", i)
-			continue
-		}
-
-		args.Devices[rootDevName] = rootDev
-	} else if localRootDiskDeviceKey != "" && localRootDiskDevice["pool"] == "" {
-		args.Devices[localRootDiskDeviceKey]["pool"] = storagePool
-	}
-
 	var inst instance.Instance
 	var instOp *operationlock.InstanceOperation
 	var cleanup revert.Hook
@@ -317,6 +281,52 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 	// Refuse to migrate onto an existing instance of a different type.
 	if inst != nil && inst.Type() != dbType {
 		return response.Conflict(fmt.Errorf("Instance %q already exists with a different type", req.Name))
+	}
+
+	var storagePool string
+
+	if inst != nil && clusterMoveSourceName == "" {
+		// An ordinary refresh receives into the existing instance's own volume, so it keeps that pool.
+		storagePool, err = inst.StoragePool()
+		if err != nil {
+			return response.SmartError(err)
+		}
+	} else {
+		requestPool, storagePoolProfile, localRootDiskDeviceKey, localRootDiskDevice, resp := instanceFindStoragePool(ctx, s, projectName, req)
+		if resp != nil {
+			return resp
+		}
+
+		storagePool = requestPool
+		if storagePool == "" {
+			return response.BadRequest(errors.New("Can't find a storage pool for the instance to use"))
+		}
+
+		if localRootDiskDeviceKey == "" && storagePoolProfile == "" {
+			// Give the container it's own local root disk device with a pool property.
+			rootDev := map[string]string{}
+			rootDev["type"] = "disk"
+			rootDev["path"] = "/"
+			rootDev["pool"] = storagePool
+			if args.Devices == nil {
+				args.Devices = deviceConfig.Devices{}
+			}
+
+			// Do not overwrite an existing device named "root".
+			rootDevName := "root"
+			for i := range 100 {
+				if args.Devices[rootDevName] == nil {
+					break
+				}
+
+				rootDevName = fmt.Sprintf("root%d", i)
+				continue
+			}
+
+			args.Devices[rootDevName] = rootDev
+		} else if localRootDiskDeviceKey != "" && localRootDiskDevice["pool"] == "" {
+			args.Devices[localRootDiskDeviceKey]["pool"] = storagePool
+		}
 	}
 
 	reverter := revert.New()
@@ -1813,9 +1823,17 @@ func instanceFindStoragePool(ctx context.Context, s *state.State, projectName st
 }
 
 func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.Request, source instance.Instance, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
+	// A copy uses its source's architecture.
+	architecture, err := osarch.ArchitectureName(source.Architecture())
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	req.Architecture = architecture
+
 	// Locate the source of the container
 	var nodeAddress string
-	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
 
 		// Load source node.
@@ -1861,10 +1879,11 @@ func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.R
 	} else {
 		instanceOnly := req.Source.InstanceOnly
 		pullReq := api.InstancePost{
-			Migration:    true,
-			Live:         req.Source.Live,
-			InstanceOnly: instanceOnly,
-			Devices:      req.Devices,
+			Migration:         true,
+			Live:              req.Source.Live,
+			InstanceOnly:      instanceOnly,
+			Devices:           req.Devices,
+			AllowInconsistent: req.Source.AllowInconsistent,
 		}
 
 		op, err := client.MigrateInstance(req.Source.Source, pullReq)
