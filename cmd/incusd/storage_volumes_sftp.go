@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
 
 	"github.com/lxc/incus/v7/internal/server/cluster"
+	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
@@ -33,7 +33,7 @@ import (
 //	    required: true
 //	  - in: path
 //	    name: type
-//	    description: Storage volume type
+//	    description: Storage volume type (must be custom)
 //	    type: string
 //	    required: true
 //	  - in: path
@@ -85,8 +85,8 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 		return response.BadRequest(err)
 	}
 
-	// Check that the storage volume type is valid.
-	if !slices.Contains(supportedVolumeTypes, volumeType) {
+	// Only custom volumes have an SFTP API.
+	if volumeType != db.StoragePoolVolumeTypeCustom {
 		return response.BadRequest(fmt.Errorf("Invalid storage volume type %q", volumeTypeName))
 	}
 

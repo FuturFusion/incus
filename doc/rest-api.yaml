@@ -22527,7 +22527,7 @@ paths:
                   name: poolName
                   required: true
                   type: string
-                - description: Storage volume type
+                - description: Storage volume type (must be custom)
                   in: path
                   name: type
                   required: true
@@ -22579,7 +22579,7 @@ paths:
                   name: poolName
                   required: true
                   type: string
-                - description: Storage volume type
+                - description: Storage volume type (must be custom)
                   in: path
                   name: type
                   required: true
@@ -22643,7 +22643,7 @@ paths:
                   name: poolName
                   required: true
                   type: string
-                - description: Storage volume type
+                - description: Storage volume type (must be custom)
                   in: path
                   name: type
                   required: true
@@ -22706,7 +22706,7 @@ paths:
                   name: poolName
                   required: true
                   type: string
-                - description: Storage volume type
+                - description: Storage volume type (must be custom)
                   in: path
                   name: type
                   required: true
@@ -22891,7 +22891,7 @@ paths:
                   name: poolName
                   required: true
                   type: string
-                - description: Storage volume type
+                - description: Storage volume type (must be custom)
                   in: path
                   name: type
                   required: true

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
+	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -43,8 +43,8 @@ func storagePoolVolumeTypeFileHandler(d *Daemon, r *http.Request) response.Respo
 		return response.BadRequest(err)
 	}
 
-	// Check that the storage volume type is valid.
-	if !slices.Contains(supportedVolumeTypes, volumeType) {
+	// Only custom volumes have a file API.
+	if volumeType != db.StoragePoolVolumeTypeCustom {
 		return response.BadRequest(fmt.Errorf("Invalid storage volume type %q", volumeTypeName))
 	}
 
@@ -116,7 +116,7 @@ func storagePoolVolumeTypeFileHandler(d *Daemon, r *http.Request) response.Respo
 //	    required: true
 //	  - in: path
 //	    name: type
-//	    description: Storage volume type
+//	    description: Storage volume type (must be custom)
 //	    type: string
 //	    required: true
 //	  - in: path
@@ -207,7 +207,7 @@ func storageVolumeFileGet(s *state.State, vol storageDrivers.Volume, volumeProje
 //	    required: true
 //	  - in: path
 //	    name: type
-//	    description: Storage volume type
+//	    description: Storage volume type (must be custom)
 //	    type: string
 //	    required: true
 //	  - in: path
@@ -287,7 +287,7 @@ func storageVolumeFileHead(s *state.State, vol storageDrivers.Volume, volumeProj
 //	    required: true
 //	  - in: path
 //	    name: type
-//	    description: Storage volume type
+//	    description: Storage volume type (must be custom)
 //	    type: string
 //	    required: true
 //	  - in: path
@@ -378,7 +378,7 @@ func storageVolumeFilePost(s *state.State, vol storageDrivers.Volume, volumeProj
 //	    required: true
 //	  - in: path
 //	    name: type
-//	    description: Storage volume type
+//	    description: Storage volume type (must be custom)
 //	    type: string
 //	    required: true
 //	  - in: path
