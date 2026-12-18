@@ -43,6 +43,8 @@ For most storage drivers (except for `ceph` and `ceph-fs`), storage volumes exis
 
 To copy or move a custom storage volume from one cluster member to another, add the `--target` and `--destination-target` flags to specify the source cluster member and the target cluster member, respectively.
 
+A copy or refresh of an attached custom volume on shared storage may be served by the instance's cluster member, which must then be reachable.
+
 ## Copy or move between projects
 
 Add the `--target-project` to copy or move a custom storage volume to a different project.

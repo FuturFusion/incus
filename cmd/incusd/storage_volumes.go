@@ -1012,9 +1012,9 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		// A volume attached to an instance on another member may be locked by it, so copy it through that member.
+		// A volume attached to an instance on another member may be locked by it, so copy it through that member, also when the client named this member.
 		_, _, srcIsSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
-		if s.ServerClustered && req.Source.Location == "" && !srcIsSnapshot {
+		if s.ServerClustered && (req.Source.Location == "" || req.Source.Location == serverName) && !srcIsSnapshot {
 			srcPool, err := storagePools.LoadByName(s, srcPoolName)
 			if err != nil {
 				return response.SmartError(err)
@@ -1023,12 +1023,29 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			if srcPool.Driver().Info().Remote {
 				client, err := cluster.ConnectIfVolumeIsRemote(s, srcPoolName, srcProjectName, req.Source.Name, db.StoragePoolVolumeTypeCustom, s.Endpoints.NetworkCert(), s.ServerCert(), r)
 				if err != nil {
-					return response.SmartError(err)
+					if req.Source.Location == "" {
+						return response.SmartError(err)
+					}
+
+					// The client named this member, so preserve local copying if attachment routing fails.
+					logger.Warn("Failed routing custom volume copy through its attached member, copying locally", logger.Ctx{"project": srcProjectName, "pool": srcPoolName, "volume": req.Source.Name, "err": err})
 				}
 
 				if client != nil {
+					// Clear the location to avoid pulling back here or negotiating a cluster move.
+					req.Source.Location = ""
+
 					// Let that member run the whole copy within the same pool.
 					if srcPoolName == poolName && request.QueryParam(r, "target") == "" {
+						// Restore the request body before forwarding it.
+						buf := bytes.Buffer{}
+						err = json.NewEncoder(&buf).Encode(req)
+						if err != nil {
+							return response.SmartError(err)
+						}
+
+						r.Body = internalIO.BytesReadCloser{Buf: &buf}
+
 						return response.ForwardedResponse(client, r)
 					}
 
