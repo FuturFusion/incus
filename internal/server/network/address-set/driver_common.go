@@ -419,6 +419,15 @@ func (d *common) Update(config *api.NetworkAddressSetPut, clientType request.Cli
 		}
 	}
 
+	// Create the notifier before applying changes locally or to OVN.
+	var notifier cluster.Notifier
+	if clientType == request.ClientTypeNormal && len(asNets) > 0 {
+		notifier, err = cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Apply address set changes to non-OVN networks on this member.
 	if len(asNets) > 0 {
 		for _, asNet := range asNets {
@@ -453,13 +462,8 @@ func (d *common) Update(config *api.NetworkAddressSetPut, clientType request.Cli
 		reverter.Add(cleanup)
 	}
 
-	// If normal request and asNets is not empty, notify other cluster members.
-	if clientType == request.ClientTypeNormal && len(asNets) > 0 {
-		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
-		if err != nil {
-			return err
-		}
-
+	// Notify other cluster members.
+	if notifier != nil {
 		err = notifier(func(client incus.InstanceServer) error {
 			// Make sure we have a suitable endpoint for updating the address set on other members.
 			return client.UseProject(d.projectName).UpdateNetworkAddressSet(d.info.Name, d.info.NetworkAddressSetPut, "")
