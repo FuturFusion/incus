@@ -140,7 +140,7 @@ func (n APINodeInfo) ToAPI(ctx context.Context, tx *ClusterTx, args NodeInfoArgs
 
 	// Set state and message.
 	result.Status = "Online"
-	result.Message = "Fully operational"
+	result.Message = "Fully operational (fincus)"
 
 	if slices.Contains([]int{ClusterMemberStateEvacuated, ClusterMemberStateEvacuating, ClusterMemberStateRestoring}, n.State) {
 		result.Message = "Unavailable due to maintenance"
