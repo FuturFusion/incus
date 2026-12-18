@@ -115,7 +115,7 @@ func (lc *eventListenerClient) SetEventMode(eventMode EventMode, eventHubPushCh 
 
 var (
 	eventMode             = EventModeFullMesh
-	eventHubAddresses     []string
+	eventHubAddresses     []string                   // Addresses of the other members with the event-hub role.
 	eventHubPushCh        = make(chan api.Event, 10) // Buffer size to accommodate slow consumers before dropping events.
 	eventHubPushChTimeout = time.Duration(time.Second)
 	listeners             = map[string]*eventListenerClient{}
@@ -138,8 +138,9 @@ func RoleInSlice(role db.ClusterRole, roles []db.ClusterRole) bool {
 	return slices.Contains(roles, role)
 }
 
-// EventListenerWait waits for there to be listener connected to the specified address, or one of the event hubs
-// if operating in event hub mode.
+// EventListenerWait waits for there to be listener connected to the specified address, or one of the other event
+// hubs if operating in event hub mode. An event hub server whose other event hubs are all unavailable does not wait,
+// as the hub clients then push their events to it.
 func EventListenerWait(ctx context.Context, address string) error {
 	// Check if there is already a listener.
 	listenersLock.Lock()
@@ -168,6 +169,22 @@ func EventListenerWait(ctx context.Context, address string) error {
 
 			listenAddresses = append(listenAddresses, eventHubAddress)
 		}
+
+		// The surviving hub receives events directly from hub clients.
+		if eventMode == EventModeHubServer && len(eventHubAddresses) > 0 {
+			otherHubAvailable := false
+			for _, eventHubAddress := range eventHubAddresses {
+				if !listenersUnavailable[eventHubAddress] {
+					otherHubAvailable = true
+					break
+				}
+			}
+
+			if !otherHubAvailable {
+				listenersLock.Unlock()
+				return nil
+			}
+		}
 	}
 
 	// If not setup a notification for when the desired address or any of the event hubs connect.
@@ -194,11 +211,13 @@ func EventListenerWait(ctx context.Context, address string) error {
 	}
 }
 
-// hubAddresses returns the addresses of members with event-hub role, and the event mode of the server.
+// hubAddresses returns the addresses of the other members with event-hub role, and the event mode of the server.
+// The local member is identified by its name, as its listener address can be a wildcard address.
 // The event mode will only be hub-server or hub-client if at least eventHubMinHosts have an event-hub role.
 // Otherwise the mode will be full-mesh.
-func hubAddresses(localAddress string, members map[int64]cowsqldb.HeartbeatMember) ([]string, EventMode) {
+func hubAddresses(localName string, members map[int64]cowsqldb.HeartbeatMember) ([]string, EventMode) {
 	var hubAddresses []string
+	var hubCount int
 	var localHasHubRole bool
 
 	// Do a first pass of members to count the members with event-hub role, and whether we are a hub server.
@@ -209,16 +228,18 @@ func hubAddresses(localAddress string, members map[int64]cowsqldb.HeartbeatMembe
 		}
 
 		if RoleInSlice(db.ClusterRoleEventHub, roles) {
-			hubAddresses = append(hubAddresses, member.Address)
+			hubCount++
 
-			if member.Address == localAddress {
+			if member.Name == localName {
 				localHasHubRole = true
+			} else {
+				hubAddresses = append(hubAddresses, member.Address)
 			}
 		}
 	}
 
 	eventMode := EventModeFullMesh
-	if len(hubAddresses) >= eventHubMinHosts {
+	if hubCount >= eventHubMinHosts {
 		if localHasHubRole {
 			eventMode = EventModeHubServer
 		} else {
@@ -272,7 +293,7 @@ func EventsUpdateListeners(s *state.State, hbMembers map[int64]cowsqldb.Heartbea
 	}
 
 	localAddress := s.Endpoints.NetworkAddress()
-	hubAddresses, localEventMode := hubAddresses(localAddress, hbMembers)
+	hubAddresses, localEventMode := hubAddresses(s.ServerName, hbMembers)
 
 	keepListeners := make(map[string]struct{})
 	wg := sync.WaitGroup{}
@@ -397,8 +418,8 @@ func EventsUpdateListeners(s *state.State, hbMembers map[int64]cowsqldb.Heartbea
 		}
 	}
 
-	// Store event hub addresses in global slice late in the function after all event connections have been
-	// opened above. This way the reported state by this server won't be updated until its ready.
+	// Store the other event hub addresses in global slice late in the function after all event connections have
+	// been opened above. This way the reported state by this server won't be updated until its ready.
 	eventHubAddresses = hubAddresses
 	eventMode = localEventMode
 
