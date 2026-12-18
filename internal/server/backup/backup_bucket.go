@@ -2,10 +2,13 @@ package backup
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/query"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/state"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
@@ -23,7 +26,7 @@ type BucketBackup struct {
 	bucketName  string
 }
 
-// NewBucketBackup instantiates a new BucketBackup struct.
+// NewBucketBackup instantiates a new BucketBackup struct; name is the full "<bucket>/<backup>" name.
 func NewBucketBackup(s *state.State, projectName, poolName, bucketName string, ID int, name string, creationDate, expiryDate time.Time) *BucketBackup {
 	return &BucketBackup{
 		CommonBackup: CommonBackup{
@@ -84,6 +87,26 @@ func (b *BucketBackup) Rename(newName string) error {
 	newParentName, _, _ := api.GetParentAndSnapshotName(newName)
 	newParentBackupsPath := internalUtil.VarPath("backups", "buckets", b.poolName, project.StorageBucket(b.projectName, newParentName))
 
+	// Refuse a name that any bucket backup already has, as creation does, since the records are looked up by name.
+	var count int
+	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		count, err = query.Count(ctx, tx.Tx(), "storage_buckets_backups", "name = ?", newName)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("Failed checking storage bucket backup name %q: %w", newName, err)
+	}
+
+	if count > 0 {
+		return api.StatusErrorf(http.StatusConflict, "Storage bucket backup %q already exists", newName)
+	}
+
+	// Never overwrite an existing archive.
+	if util.PathExists(newBackupPath) {
+		return api.StatusErrorf(http.StatusConflict, "Storage bucket backup archive for %q already exists", newName)
+	}
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -96,7 +119,7 @@ func (b *BucketBackup) Rename(newName string) error {
 	}
 
 	// Rename the backup directory.
-	err := os.Rename(oldBackupPath, newBackupPath)
+	err = os.Rename(oldBackupPath, newBackupPath)
 	if err != nil {
 		return err
 	}
@@ -126,8 +149,10 @@ func (b *BucketBackup) Rename(newName string) error {
 
 // Render returns a BucketBackup struct of the backup.
 func (b *BucketBackup) Render() *api.StorageBucketBackup {
+	_, backupName, _ := api.GetParentAndSnapshotName(b.name)
+
 	return &api.StorageBucketBackup{
-		Name:      b.name,
+		Name:      backupName,
 		CreatedAt: b.creationDate,
 		ExpiresAt: b.expiryDate,
 	}

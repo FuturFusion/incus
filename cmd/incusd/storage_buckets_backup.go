@@ -243,8 +243,7 @@ func storagePoolBucketBackupsGet(d *Daemon, r *http.Request) response.Response {
 	backups := make([]*backup.BucketBackup, len(bucketBackups))
 
 	for i, b := range bucketBackups {
-		_, backupName, _ := api.GetParentAndSnapshotName(b.Name)
-		backups[i] = backup.NewBucketBackup(s, projectName, poolName, bucketName, b.ID, backupName, b.CreationDate, b.ExpiryDate)
+		backups[i] = backup.NewBucketBackup(s, projectName, poolName, bucketName, b.ID, b.Name, b.CreationDate, b.ExpiryDate)
 	}
 
 	resultString := []string{}
@@ -627,8 +626,9 @@ func storagePoolBucketBackupGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	fullName := bucketName + internalInstance.SnapshotDelimiter + backupName
+	memberSpecific := request.QueryParam(r, "target") != ""
 
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName)
+	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -747,8 +747,9 @@ func storagePoolBucketBackupPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	oldName := bucketName + internalInstance.SnapshotDelimiter + backupName
+	memberSpecific := request.QueryParam(r, "target") != ""
 
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, oldName)
+	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, oldName, memberSpecific)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -770,7 +771,7 @@ func storagePoolBucketBackupPost(d *Daemon, r *http.Request) response.Response {
 	resources["storage_buckets"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName)}
 	resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "buckets", bucketName, "backups", backupName)}
 
-	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRemove, resources, nil, rename, nil, nil, r)
+	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.BucketBackupRename, resources, nil, rename, nil, nil, r)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -871,8 +872,9 @@ func storagePoolBucketBackupDelete(d *Daemon, r *http.Request) response.Response
 	}
 
 	fullName := bucketName + internalInstance.SnapshotDelimiter + backupName
+	memberSpecific := request.QueryParam(r, "target") != ""
 
-	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName)
+	entry, err := storagePoolBucketBackupLoadByName(r.Context(), s, projectName, poolName, fullName, memberSpecific)
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -1014,20 +1016,39 @@ func storagePoolBucketBackupExportGet(d *Daemon, r *http.Request) response.Respo
 	return response.FileResponse(r, []response.FileResponseEntry{ent}, nil)
 }
 
-func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, projectName, poolName, backupName string) (*backup.BucketBackup, error) {
+func storagePoolBucketBackupLoadByName(ctx context.Context, s *state.State, projectName, poolName, backupName string, memberSpecific bool) (*backup.BucketBackup, error) {
+	bucketName, _, _ := api.GetParentAndSnapshotName(backupName)
+
 	var b db.StoragePoolBucketBackup
 
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		bucket, err := tx.GetStoragePoolBucket(ctx, poolID, projectName, memberSpecific, bucketName)
+		if err != nil {
+			return err
+		}
+
 		b, err = tx.GetStoragePoolBucketBackup(ctx, projectName, poolName, backupName)
-		return err
+		if err != nil {
+			return err
+		}
+
+		// The backup lookup does not filter by pool or member, so verify the requested bucket owns it.
+		if b.BucketID != bucket.ID {
+			return api.StatusErrorf(http.StatusNotFound, "Storage bucket backup not found")
+		}
+
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	bucketName, snapName, _ := api.GetParentAndSnapshotName(b.Name)
-	entry := backup.NewBucketBackup(s, projectName, poolName, bucketName, b.ID, snapName, b.CreationDate, b.ExpiryDate)
+	entry := backup.NewBucketBackup(s, projectName, poolName, bucketName, b.ID, b.Name, b.CreationDate, b.ExpiryDate)
 
 	return entry, nil
 }
