@@ -261,8 +261,11 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		clusterMoveSourceName = req.Source.Source
 	}
 
+	// A same-name cluster move keeps the instance's records, its snapshots included.
+	sameNameMove := clusterMoveSourceName != "" && clusterMoveSourceName == req.Name
+
 	// Early check for refresh and cluster same name move to check instance exists.
-	if req.Source.Refresh || (clusterMoveSourceName != "" && clusterMoveSourceName == req.Name) {
+	if req.Source.Refresh || sameNameMove {
 		inst, err = instance.LoadByProjectAndName(s, projectName, req.Name)
 		if err != nil {
 			if !response.IsNotFoundError(err) {
@@ -371,30 +374,69 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		}
 	}
 
+	// An ordinary refresh receives into the target's existing dependent disks as they are, the request only adds new ones.
+	refreshExisting := req.Source.Refresh && clusterMoveSourceName == ""
+
 	// Override existing devices with values provided in the request.
 	devs := inst.LocalDevices().CloneNative()
-	if req.Devices != nil {
-		err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
-			reqDevice, ok := req.Devices[dev.Name]
-			if !ok {
-				return nil
-			}
 
-			// A disk from a profile gets a local device for the override.
+	// The receivers read the dependent disks from the local devices, so a refreshed disk from a profile gets an entry for the receive only.
+	var receiveOnly []string
+	if refreshExisting {
+		err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 			if devs[dev.Name] == nil {
 				devs[dev.Name] = maps.Clone(dev.Config)
+				receiveOnly = append(receiveOnly, dev.Name)
 			}
-
-			maps.Copy(devs[dev.Name], reqDevice)
 
 			return nil
 		})
 		if err != nil {
 			return response.InternalError(err)
 		}
+	}
+
+	// The snapshot disks of a same-name move follow each dependent volume to where it's received.
+	movedVolumes := &instance.DiskVolumeMap{}
+	volumesMoved := false
+
+	if req.Devices != nil {
+		if !refreshExisting {
+			err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+				received := dev.Config
+				reqDevice, ok := req.Devices[dev.Name]
+				if ok {
+					// A disk from a profile gets a local device for the override.
+					if devs[dev.Name] == nil {
+						devs[dev.Name] = maps.Clone(dev.Config)
+					}
+
+					maps.Copy(devs[dev.Name], reqDevice)
+					received = devs[dev.Name]
+				}
+
+				if sameNameMove {
+					oldVolName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+					newVolName, _ := internalInstance.SplitVolumeSource(received["source"])
+					oldVol := instance.DiskVolume{Pool: dev.Config["pool"], Name: oldVolName}
+					newVol := instance.DiskVolume{Pool: received["pool"], Name: newVolName}
+
+					// Unchanged volumes are mapped too, so a volume two devices take to different places stays unmapped.
+					movedVolumes.Add(oldVol, newVol)
+					if newVol != oldVol {
+						volumesMoved = true
+					}
+				}
+
+				return nil
+			})
+			if err != nil {
+				return response.InternalError(err)
+			}
+		}
 
 		// A refresh receives the dependent disks the target doesn't have yet where the request puts them.
-		if req.Source.Refresh && clusterMoveSourceName == "" {
+		if refreshExisting {
 			targetDevices := inst.ExpandedDevices()
 			for devName, reqDevice := range req.Devices {
 				if reqDevice["type"] != "disk" || util.IsFalseOrEmpty(reqDevice["dependent"]) || reqDevice["path"] == "/" || reqDevice["pool"] == "" {
@@ -558,7 +600,7 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 				err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 					updateNeeded = true
 					reqDevice, ok := req.Devices[dev.Name]
-					if !ok {
+					if !ok || refreshExisting {
 						return nil
 					}
 
@@ -596,6 +638,54 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 				}
 			}
 
+			// The entries made for the receive only don't belong in the record.
+			for _, devName := range receiveOnly {
+				delete(devs, devName)
+			}
+
+			// A same-name move keeps the snapshot records, so their disks follow the volumes it moved.
+			type snapshotDevices struct {
+				id      int
+				name    string
+				devices map[string]dbCluster.Device
+			}
+
+			var snapshotUpdates []snapshotDevices
+			rootPoolMoved := sameNameMove && migrationArgs.StoragePool != ""
+			if volumesMoved || rootPoolMoved {
+				snapshots, err := inst.Snapshots()
+				if err != nil {
+					return err
+				}
+
+				for _, snap := range snapshots {
+					snapDevices := snap.LocalDevices().Clone()
+					changed := movedVolumes.Remap(snapDevices)
+
+					// The snapshot's root follows the instance's to its new pool.
+					if rootPoolMoved {
+						rootKey, root, err := internalInstance.GetRootDiskDevice(snap.ExpandedDevices().CloneNative())
+						if err == nil && root["pool"] != storagePool {
+							root["pool"] = storagePool
+							snapDevices[rootKey] = root
+							changed = true
+						}
+					}
+
+					if !changed {
+						continue
+					}
+
+					devices, err := dbCluster.APIToDevices(snapDevices.CloneNative())
+					if err != nil {
+						return fmt.Errorf("Failed converting devices of instance snapshot %q: %w", snap.Name(), err)
+					}
+
+					snapshotUpdates = append(snapshotUpdates, snapshotDevices{id: snap.ID(), name: snap.Name(), devices: devices})
+					updateNeeded = true
+				}
+			}
+
 			if updateNeeded {
 				devices, err := dbCluster.APIToDevices(devs)
 				if err != nil {
@@ -611,6 +701,13 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 					err = dbCluster.UpdateInstanceDevices(ctx, tx.Tx(), int64(id), devices)
 					if err != nil {
 						return err
+					}
+
+					for _, snapshot := range snapshotUpdates {
+						err = dbCluster.UpdateDevices(ctx, tx.Tx(), "instances_snapshots", "instance_snapshot", snapshot.id, snapshot.devices)
+						if err != nil {
+							return fmt.Errorf("Failed updating devices of instance snapshot %q: %w", snapshot.name, err)
+						}
 					}
 
 					return nil

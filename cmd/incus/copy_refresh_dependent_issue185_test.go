@@ -25,14 +25,19 @@ func TestIssue185RefreshKeepsTargetDependentDisks(t *testing.T) {
 		name          string
 		targetLocal   bool
 		deviceFlags   []string
+		pool          string
 		wantPool      string
 		wantSourceVol string
+		wantReadonly  string
 	}{
 		// The target's disk comes from one of its profiles, the update keeps its volume.
 		{name: "profile-disk", wantPool: "pool-b", wantSourceVol: "vol-b"},
 		{name: "local-disk", targetLocal: true, wantPool: "pool-b", wantSourceVol: "vol-b"},
-		{name: "profile-disk-override", deviceFlags: []string{"data,pool=pool-c"}, wantPool: "pool-c", wantSourceVol: "vol-b"},
-		{name: "profile-disk-source-override", deviceFlags: []string{"data,source=vol-c"}, wantPool: "pool-b", wantSourceVol: "vol-c"},
+		{name: "profile-disk-override", deviceFlags: []string{"data,pool=pool-c"}, wantPool: "pool-b", wantSourceVol: "vol-b"},
+		{name: "profile-disk-source-override", deviceFlags: []string{"data,source=vol-c"}, wantPool: "pool-b", wantSourceVol: "vol-b"},
+		{name: "local-disk-pool-override", targetLocal: true, deviceFlags: []string{"data,pool=pool-c", "data,readonly=true"}, wantPool: "pool-b", wantSourceVol: "vol-b", wantReadonly: "true"},
+		{name: "local-disk-source-override", targetLocal: true, deviceFlags: []string{"data,source=vol-c"}, wantPool: "pool-b", wantSourceVol: "vol-b"},
+		{name: "storage-without-device-override", targetLocal: true, pool: "pool-c", wantPool: "pool-b", wantSourceVol: "vol-b"},
 	}
 
 	for _, tt := range tests {
@@ -85,11 +90,14 @@ func TestIssue185RefreshKeepsTargetDependentDisks(t *testing.T) {
 
 			dst := &u.Parsed{RemoteServer: target, RemoteObject: &u.Parsed{String: "c1"}}
 
-			err := c.copyOrMove(&cobra.Command{Use: "copy"}, src, dst, true, 0, false, false, "pull", "", false)
+			err := c.copyOrMove(&cobra.Command{Use: "copy"}, src, dst, true, 0, false, false, "pull", tt.pool, false)
 			require.NoError(t, err)
 			require.Len(t, target.updates, 1)
 			require.Equal(t, tt.wantPool, target.updates[0].Devices["data"]["pool"])
 			require.Equal(t, tt.wantSourceVol, target.updates[0].Devices["data"]["source"])
+
+			// The override's other keys still apply.
+			require.Equal(t, tt.wantReadonly, target.updates[0].Devices["data"]["readonly"])
 		})
 	}
 }

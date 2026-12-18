@@ -253,8 +253,8 @@ func (s *containerTestSuite) TestIssue185RefreshSinkNewDependentDisk() {
 		{name: "pool-override", reqDisk: issue185Disk(bug123PoolA, "vol1"), want: issue185Disk(bug123PoolA, "vol1")},
 		{name: "same-tuple", reqDisk: issue185Disk(daemonTestSuiteDefaultStoragePool, "vol1"), want: issue185Disk(daemonTestSuiteDefaultStoragePool, "vol1")},
 
-		// A target's disk from a profile takes the override in a local device.
-		{name: "profile-disk-override", profileDisk: true, reqDisk: issue185Disk(bug123PoolA, "vol-p"), want: issue185Disk(bug123PoolA, "vol-p")},
+		// A target's disk from a profile keeps its own volume and stays inherited.
+		{name: "profile-disk-override", profileDisk: true, reqDisk: issue185Disk(bug123PoolA, "vol-p"), want: issue185Disk(daemonTestSuiteDefaultStoragePool, "vol-p")},
 
 		// A cluster move takes the devices over once the transfer landed, not in the receive.
 		{name: "cluster-move", move: true, reqDisk: issue185Disk(daemonTestSuiteDefaultStoragePool, "vol1")},
@@ -322,7 +322,12 @@ func (s *containerTestSuite) TestIssue185RefreshSinkNewDependentDisk() {
 			}
 
 			require.Equal(tt.want, devices["data"])
-			require.Equal(tt.want, map[string]string(stored.LocalDevices()["data"]))
+			if tt.profileDisk {
+				require.NotContains(stored.LocalDevices(), "data")
+				require.Equal(tt.want, map[string]string(stored.ExpandedDevices()["data"]))
+			} else {
+				require.Equal(tt.want, map[string]string(stored.LocalDevices()["data"]))
+			}
 		})
 	}
 }

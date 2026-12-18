@@ -428,7 +428,7 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			}
 		}
 
-		// Ensure we don't change the target's dependent volumes, those from its profiles included, unless overridden.
+		// Ensure we don't change the target's dependent volumes, those from its profiles included, as the refresh only filled those.
 		for devName, dstDev := range inst.ExpandedDevices {
 			if dstDev["type"] != "disk" || !util.IsTrue(dstDev["dependent"]) || dstDev["path"] == "/" || dstDev["pool"] == "" {
 				continue
@@ -439,13 +439,8 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 				continue
 			}
 
-			if deviceMap[devName]["source"] == "" {
-				srcDev["source"] = dstDev["source"]
-			}
-
-			if deviceMap[devName]["pool"] == "" {
-				srcDev["pool"] = dstDev["pool"]
-			}
+			srcDev["source"] = dstDev["source"]
+			srcDev["pool"] = dstDev["pool"]
 		}
 
 		op, err := dstServer.UpdateInstance(dstInstanceName, writable, etag)
