@@ -30,6 +30,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/state"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/sys"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
 )
@@ -133,6 +134,10 @@ type bug107Arguments struct {
 	DataFile map[string]any   `json:"data-file"`
 	Drive    string           `json:"drive"`
 
+	// Growth of temporary migration snapshots, parsed for issue 460.
+	File           map[string]any `json:"file"`
+	WriteThreshold uint64         `json:"write-threshold"`
+
 	// Migration setup, parsed for issue 159.
 	Capabilities []struct {
 		Capability string `json:"capability"`
@@ -187,6 +192,12 @@ type bug107Monitor struct {
 	streamed      []*bug107Bitmap                    // Persistent bitmaps the running migration streams.
 	storeOnQuit   bool                               // Store the persistent bitmaps in stored at quit, as a clean stop does.
 	stored        map[string]map[string]bug107Bitmap // Bitmaps stored in each node's image at quit.
+
+	// Growth of temporary migration snapshots (issue 460).
+	fileNodes       map[string]string // Explicitly named file child -> the node it belongs to.
+	writeOffsets    map[string]uint64 // End of the highest write per node, reported by query-blockstats.
+	writeThresholds map[string]uint64 // Write thresholds armed per node.
+	ioStatus        map[string]string // I/O status per guest device, reported by query-block.
 }
 
 func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
@@ -207,7 +218,7 @@ func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
 		logger:          logger.AddContext(logger.Ctx{}),
 		expandedConfig:  map[string]string{"limits.memory": "1GiB"},
 		expandedDevices: deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "test"}},
-		state:           &state.State{},
+		state:           &state.State{OS: &sys.OS{}},
 	}}
 	if len(names) > 0 {
 		d.name = names[0]
@@ -785,6 +796,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 				entry["inserted"] = map[string]string{"node-name": node}
 			}
 
+			status := m.ioStatus[device]
+			if status != "" {
+				entry["io-status"] = status
+			}
+
 			result = append(result, entry)
 		}
 
@@ -845,6 +861,21 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 			node.dataFile = dataName
 			return map[string]any{}, nil
+		}
+
+		fileName, ok := args.File["node-name"].(string)
+		if ok {
+			_, exists = m.nodes[fileName]
+			_, existsFile := m.fileNodes[fileName]
+			if exists || existsFile || fileName == args.NodeName {
+				return nil, fmt.Errorf("Duplicate node name %q", fileName)
+			}
+
+			if m.fileNodes == nil {
+				m.fileNodes = map[string]string{}
+			}
+
+			m.fileNodes[fileName] = args.NodeName
 		}
 
 		m.addDisk(args.NodeName, "file")
@@ -1081,7 +1112,39 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		delete(m.nodes, args.NodeName)
+
+		// A file child opened with its node goes away with it.
+		for fileName, owner := range m.fileNodes {
+			if owner == args.NodeName {
+				delete(m.fileNodes, fileName)
+			}
+		}
+
 		return map[string]any{}, nil
+	case "block-set-write-threshold":
+		_, exists := m.nodes[args.NodeName]
+		_, existsFile := m.fileNodes[args.NodeName]
+		if !exists && !existsFile {
+			return nil, fmt.Errorf("Cannot find device='' nor node-name='%s'", args.NodeName)
+		}
+
+		if m.writeThresholds == nil {
+			m.writeThresholds = map[string]uint64{}
+		}
+
+		m.writeThresholds[args.NodeName] = args.WriteThreshold
+		return map[string]any{}, nil
+	case "query-blockstats":
+		result := []map[string]any{}
+		for _, name := range slices.Sorted(maps.Keys(m.nodes)) {
+			result = append(result, map[string]any{"node-name": name, "stats": map[string]any{"wr_highest_offset": m.writeOffsets[name]}})
+		}
+
+		for _, name := range slices.Sorted(maps.Keys(m.fileNodes)) {
+			result = append(result, map[string]any{"node-name": name, "stats": map[string]any{"wr_highest_offset": m.writeOffsets[name]}})
+		}
+
+		return result, nil
 	default:
 		return nil, fmt.Errorf("Unexpected QMP command %q", command.Execute)
 	}

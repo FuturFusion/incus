@@ -1389,6 +1389,73 @@ func (m *Monitor) QueryBlockNodes() ([]string, error) {
 	return nodes, nil
 }
 
+// QueryBlockIOStatus returns the I/O status QEMU keeps for each guest block device, keyed by the node it writes into.
+func (m *Monitor) QueryBlockIOStatus() (map[string]string, error) {
+	var resp struct {
+		Return []struct {
+			IOStatus string `json:"io-status"`
+			Inserted struct {
+				NodeName string `json:"node-name"`
+			} `json:"inserted"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-block", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	statuses := map[string]string{}
+	for _, block := range resp.Return {
+		if block.Inserted.NodeName != "" && block.IOStatus != "" {
+			statuses[block.Inserted.NodeName] = block.IOStatus
+		}
+	}
+
+	return statuses, nil
+}
+
+// QueryNodeWriteOffsets returns the end of the highest write QEMU made to each named block node.
+func (m *Monitor) QueryNodeWriteOffsets() (map[string]uint64, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Stats    struct {
+				WrHighestOffset *uint64 `json:"wr_highest_offset"`
+			} `json:"stats"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-blockstats", map[string]any{"query-nodes": true}, &resp)
+	if err != nil {
+		return nil, fmt.Errorf("Failed querying block node stats: %w", err)
+	}
+
+	offsets := map[string]uint64{}
+	for _, node := range resp.Return {
+		if node.NodeName != "" && node.Stats.WrHighestOffset != nil {
+			offsets[node.NodeName] = *node.Stats.WrHighestOffset
+		}
+	}
+
+	return offsets, nil
+}
+
+// BlockSetWriteThreshold arms a one-shot event for the first write that ends beyond threshold bytes into a block node.
+func (m *Monitor) BlockSetWriteThreshold(nodeName string, threshold uint64) error {
+	args := map[string]any{
+		"node-name":       nodeName,
+		"write-threshold": threshold,
+	}
+
+	err := m.Run("block-set-write-threshold", args, nil)
+	if err != nil {
+		return fmt.Errorf("Failed setting the write threshold of %q: %w", nodeName, err)
+	}
+
+	return nil
+}
+
 // QueryNamedBlockNodes returns block nodes names.
 func (m *Monitor) QueryNamedBlockNodes() ([]string, error) {
 	var resp struct {

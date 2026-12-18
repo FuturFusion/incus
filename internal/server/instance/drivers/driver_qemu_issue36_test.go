@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,9 +178,10 @@ func TestIssue36MigrationIOPause(t *testing.T) {
 		name   string
 		events []map[string]any
 		record bool
+		abort  string // A failed request of the root snapshot aborts the migration (issue 460).
 	}{
-		{name: "io-pause", events: []map[string]any{issue36Pause, issue36Stop}, record: true},
-		{name: "report-action", events: []map[string]any{issue36Report}},
+		{name: "io-pause", events: []map[string]any{issue36Pause, issue36Stop}, record: true, abort: "No space left on device"},
+		{name: "report-action", events: []map[string]any{issue36Report}, abort: "Input/output error"},
 		{name: "switchover-stop", events: []map[string]any{issue36Stop}},
 	}
 
@@ -187,13 +189,17 @@ func TestIssue36MigrationIOPause(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			op := issue36Operation(t)
 			d, err := issue36Send(t, op, test.events, test.record)
-			if err != nil {
+			if test.abort != "" {
+				if err == nil || !strings.Contains(err.Error(), test.abort) {
+					t.Fatalf("Expected the migration to abort for its snapshot (%q), got: %v", test.abort, err)
+				}
+			} else if err != nil {
 				t.Fatalf("Migration send failed: %v", err)
 			}
 
 			metadata := op.Metadata()
 			_, ok := metadata["live_migrate_instance_progress"]
-			if !ok {
+			if !ok && test.abort == "" {
 				t.Error("The progress ticker never replaced the operation metadata")
 			}
 
@@ -246,9 +252,10 @@ func TestIssue36FirstIncidentPerOperation(t *testing.T) {
 
 	for _, name := range []string{"first", "second"} {
 		t.Run(name, func(t *testing.T) {
+			// The full root snapshot aborts the migration (issue 460), the incident is kept all the same.
 			d, err := issue36Send(t, op, []map[string]any{issue36Pause, issue36Stop}, true)
-			if err != nil {
-				t.Fatalf("Migration send failed: %v", err)
+			if err == nil || !strings.Contains(err.Error(), "No space left on device") {
+				t.Fatalf("Expected the migration to abort for its snapshot, got: %v", err)
 			}
 
 			record, ok := op.Metadata()[issue36Key].(map[string]any)
@@ -262,7 +269,7 @@ func TestIssue36FirstIncidentPerOperation(t *testing.T) {
 	}
 
 	if len(records) != 2 {
-		t.Fatalf("Expected both migrations to complete with a kept record: %v", names)
+		t.Fatalf("Expected both migrations to end with a kept record: %v", names)
 	}
 
 	if records[0]["instance"] != names[0] || !maps.Equal(records[0], records[1]) {

@@ -70,10 +70,20 @@ The guest keeps running while most of its disks and memory are copied, and is th
 The length of that pause varies with the guest's activity during the migration.
 
 For disks copied using temporary migration snapshots, the guest's writes are redirected into snapshots on the source server.
-Those snapshots use the instance's file system volume, whose size is set by the `size.state` option of the root {ref}`disk device <devices-disk>`, or, for a move that keeps the root disk on shared storage and migrates `dependent` disks, local storage of the source server.
-If that storage fills up, an I/O error can cause an additional guest pause.
-The source server then logs a warning and records the first such pause in the metadata of the operation that sends the instance, as `live_migrate_instance_io_pause`, for as long as that operation exists.
-For snapshots on the instance's file system volume, increasing `size.state` can provide more room for migration writes.
+Those snapshots use local storage of the source server.
+For migrations that transfer the root disk, the effective `size.state` of the root {ref}`disk device <devices-disk>` also limits the aggregate snapshot budget.
+Available source storage can impose a lower budget.
+A move retaining a shared root disk uses the available-storage budget.
+
+When the budget is exhausted, the migration is aborted and the guest is paused while its writes are merged back.
+A guest that was running resumes after successful recovery.
+If recovery fails, it remains paused with its writes retained, and the error identifies the affected snapshot.
+A failed guest disk request during the migration aborts it the same way, so a guest that saw a disk error isn't handed over.
+The source server logs a warning and records the first guest pause such an error causes in the metadata of the operation that sends the instance, as `live_migrate_instance_io_pause`, for as long as that operation exists.
+
+Increasing `size.state` can help when that cap is the limiting factor; sufficient source-local space is also required.
+This protection requires that the source server's local storage for these snapshots has no quota of its own, as on HypervisorOS.
+Disks on the `nvme` bus can't be paused when such a snapshot fills up, so live migrations that copy them are refused: migrate such an instance while it is stopped.
 
 To allow for live migration, you must enable support for stateful migration.
 To do so, ensure the following configuration:

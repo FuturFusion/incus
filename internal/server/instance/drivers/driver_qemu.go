@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -168,6 +169,7 @@ var (
 // qemuLiveMigration is a live migration send, abortable until handedOver is closed, done is closed after its cleanup.
 type qemuLiveMigration struct {
 	cancel     context.CancelFunc
+	disconnect func() // Closes the migration's connections, nil when unknown.
 	handedOver chan struct{}
 	done       chan struct{}
 }
@@ -910,8 +912,8 @@ func (d *qemu) waitStopHook() {
 }
 
 // liveMigrationTrack registers a live migration send so a stopping guest can abort it.
-func (d *qemu) liveMigrationTrack(cancel context.CancelFunc) *qemuLiveMigration {
-	m := &qemuLiveMigration{cancel: cancel, handedOver: make(chan struct{}), done: make(chan struct{})}
+func (d *qemu) liveMigrationTrack(cancel context.CancelFunc, disconnect func()) *qemuLiveMigration {
+	m := &qemuLiveMigration{cancel: cancel, disconnect: disconnect, handedOver: make(chan struct{}), done: make(chan struct{})}
 
 	qemuLiveMigrationsMu.Lock()
 	qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())] = m
@@ -938,6 +940,20 @@ func (d *qemu) liveMigrationDone(m *qemuLiveMigration) {
 	qemuLiveMigrationsMu.Unlock()
 
 	close(m.done)
+}
+
+// liveMigrationDisconnect closes the connections of this instance's live migration send, false when they're unknown.
+func (d *qemu) liveMigrationDisconnect() bool {
+	qemuLiveMigrationsMu.Lock()
+	m := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
+	qemuLiveMigrationsMu.Unlock()
+
+	if m == nil || m.disconnect == nil {
+		return false
+	}
+
+	m.disconnect()
+	return true
 }
 
 // liveMigrationAbort cancels a live migration send still owning the guest state and waits for its cleanup.
@@ -10128,7 +10144,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 	if args.Live {
 		defer d.waitStopHook()
-		defer d.liveMigrationDone(d.liveMigrationTrack(cancelMigrate))
+		defer d.liveMigrationDone(d.liveMigrationTrack(cancelMigrate, args.Disconnect))
 	}
 
 	// Wait for essential migration connections before negotiation.
@@ -10442,6 +10458,9 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	// Holds the error of a live state transfer whose outcome couldn't be established.
 	var unknownErr error
 
+	// Keeps the live send's own cause, the cut storage stream can fail the control monitor first.
+	var liveSendErr error
+
 	// Start control connection monitor.
 	g.Go(func() error {
 		d.logger.Debug("Migrate send control monitor started")
@@ -10505,6 +10524,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 			}
 
 			err = d.migrateSendLive(ctx, pool, args.ClusterMoveSourceName, args.StoragePool, blockSize, filesystemConn, stateConn, stateConnExtra, volSourceArgs, respHeader.GetDirtyBitmaps(), &committed)
+			liveSendErr = err
 			if err != nil {
 				if errors.Is(err, errMigrationOutcomeUnknown) {
 					unknownErr = err
@@ -10540,6 +10560,10 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 	// Wait for routines to finish before reading their result flags.
 	err = g.Wait()
+	if liveSendErr != nil && !errors.Is(err, liveSendErr) {
+		err = errors.Join(err, liveSendErr)
+	}
+
 	return d.finishMigrationSend(op, reverter, err, committed, unknownErr, migrateCtx.Err() != nil)
 }
 
@@ -10582,22 +10606,21 @@ func (d *qemu) finishMigrationSend(op *operationlock.InstanceOperation, reverter
 // prepareEphemeralSnapshot sets up an overlay block device suitable for short lived operations.
 // When backed is true, the overlay is opened with the disk's current top node as its backing
 // node, as needed by copy-before-write overlays.
-func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, diskSize int64, backed bool, snapshotDir string) (string, string, func(), error) {
+// It returns the overlay's node, the node it was taken of, the size of its file before QEMU wrote to it and its removal.
+func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, diskSize int64, backed bool, snapshotDir string) (string, string, int64, func(), error) {
 	snapshotDiskName := ephemeralSnapshotName(diskName)
 
 	// Create snapshot of the disk.
-	// The VM's config volume is normally used for this so that the maximum size of the snapshot can be
-	// limited by setting the root disk's `size.state` property.
 	snapshotFile := filepath.Join(snapshotDir, fmt.Sprintf("%s.qcow2", snapshotDiskName))
 
 	// Find the disk's current top node, the base of the new overlay.
 	blockDevs, err := d.fetchBlockDeviceChain(monitor, diskName)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("Failed fetching block device chain: %w", err)
+		return "", "", 0, nil, fmt.Errorf("Failed fetching block device chain: %w", err)
 	}
 
 	if len(blockDevs) == 0 {
-		return "", "", nil, fmt.Errorf("No block device found for disk %q", diskName)
+		return "", "", 0, nil, fmt.Errorf("No block device found for disk %q", diskName)
 	}
 
 	blockDevName := blockDevs[len(blockDevs)-1]
@@ -10606,14 +10629,14 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 	if backed {
 		diskSize, err = monitor.BlockNodeSize(blockDevName)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("Failed fetching size for %q: %w", blockDevName, err)
+			return "", "", 0, nil, fmt.Errorf("Failed fetching size for %q: %w", blockDevName, err)
 		}
 	}
 
 	// Ensure there are no existing migration snapshot files.
 	err = os.Remove(snapshotFile)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", "", nil, err
+		return "", "", 0, nil, err
 	}
 
 	// Create qcow2 disk image with the maximum size set to the instance's root disk size for use as
@@ -10621,33 +10644,42 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 	// the guest whilst the storage driver is transferring the root disk and snapshots to the target.
 	_, err = subprocess.RunCommand("qemu-img", "create", "-f", "qcow2", snapshotFile, fmt.Sprintf("%d", diskSize))
 	if err != nil {
-		return "", "", nil, fmt.Errorf("Failed opening file image for migration storage snapshot %q: %w", snapshotFile, err)
+		return "", "", 0, nil, fmt.Errorf("Failed opening file image for migration storage snapshot %q: %w", snapshotFile, err)
 	}
 
 	defer logger.WarnOnErrorExcept(func() error { return os.Remove(snapshotFile) }, []error{fs.ErrNotExist}, "Failed to remove snapshot file")
 
 	l2CacheSize, err := d.qcow2L2CacheSizeFromFile(snapshotFile)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", 0, nil, err
 	}
 
 	// Pass the snapshot file to the running QEMU process.
 	snapFile, err := os.OpenFile(snapshotFile, unix.O_RDWR, 0)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("Failed opening file descriptor for migration storage snapshot %q: %w", snapshotFile, err)
+		return "", "", 0, nil, fmt.Errorf("Failed opening file descriptor for migration storage snapshot %q: %w", snapshotFile, err)
 	}
 
 	defer logger.WarnOnErrorExcept(snapFile.Close, []error{os.ErrClosed}, "Failed to close snapshot file")
 
+	// The file's own size counts towards the room its writes may take.
+	var snapStat unix.Stat_t
+	err = unix.Fstat(int(snapFile.Fd()), &snapStat)
+	if err != nil {
+		return "", "", 0, nil, fmt.Errorf("Failed inspecting migration storage snapshot %q: %w", snapshotFile, err)
+	}
+
+	initialSize := max(snapStat.Size, snapStat.Blocks*512)
+
 	// Remove the snapshot file as we don't want to sync this to the target.
 	err = os.Remove(snapshotFile)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", 0, nil, err
 	}
 
 	info, err := monitor.SendFileWithFDSet(snapshotDiskName, snapFile, false)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("Failed sending file descriptor of %q for migration storage snapshot: %w", snapFile.Name(), err)
+		return "", "", 0, nil, fmt.Errorf("Failed sending file descriptor of %q for migration storage snapshot: %w", snapFile.Name(), err)
 	}
 
 	defer logger.WarnOnError(func() error { return monitor.RemoveFDFromFDSet(snapshotDiskName) }, "Failed to remove FD from FD set")
@@ -10659,8 +10691,9 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 		"node-name": snapshotDiskName,
 		"read-only": false,
 		"file": map[string]any{
-			"driver":   "file",
-			"filename": fmt.Sprintf("/dev/fdset/%d", info.ID),
+			"driver":    "file",
+			"node-name": ephemeralSnapshotFileName(diskName),
+			"filename":  fmt.Sprintf("/dev/fdset/%d", info.ID),
 		},
 	}
 
@@ -10675,7 +10708,7 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 	// Add the snapshot file as a block device (not visible to the guest OS).
 	err = monitor.AddBlockDevice(blockDev, nil, false)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("Failed adding migration storage snapshot block device: %w", err)
+		return "", "", 0, nil, fmt.Errorf("Failed adding migration storage snapshot block device: %w", err)
 	}
 
 	removeOverlay := func() {
@@ -10685,7 +10718,7 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 		}
 	}
 
-	return snapshotDiskName, blockDevName, removeOverlay, nil
+	return snapshotDiskName, blockDevName, initialSize, removeOverlay, nil
 }
 
 // qemuPostMigrate is QEMU's run state once an outgoing migration completed, its state then went out in full.
@@ -10956,14 +10989,33 @@ func (d *qemu) removeEphemeralOverlay(monitor *qmp.Monitor, overlayNode string) 
 
 // createEphemeralSnapshot creates a temporary snapshot of the disk that is intended for short-lived operations.
 func (d *qemu) createEphemeralSnapshot(diskName string, diskSize int64, snapshotDir string) (func(), error) {
+	cleanup, err := d.createMigrationSnapshot(diskName, diskSize, snapshotDir, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return func() { _ = cleanup(false) }, nil
+}
+
+// createMigrationSnapshot creates a temporary snapshot of the disk, handed to watch before it takes any guest write.
+// Its cleanup merges the snapshot back, resuming the guest first unless keepPaused is set.
+func (d *qemu) createMigrationSnapshot(diskName string, diskSize int64, snapshotDir string, watch func(qemuWatchedOverlay) error) (func(keepPaused bool) error, error) {
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return nil, err
 	}
 
-	snapshotDiskName, blockDevName, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSize, false, snapshotDir)
+	snapshotDiskName, blockDevName, initialSize, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSize, false, snapshotDir)
 	if err != nil {
 		return nil, err
+	}
+
+	if watch != nil {
+		err = watch(qemuWatchedOverlay{node: snapshotDiskName, file: ephemeralSnapshotFileName(diskName), initial: initialSize})
+		if err != nil {
+			removeOverlay()
+			return nil, err
+		}
 	}
 
 	// Take a snapshot of the disk and redirect writes to the snapshot disk.
@@ -10973,8 +11025,12 @@ func (d *qemu) createEphemeralSnapshot(diskName string, diskSize int64, snapshot
 		return nil, fmt.Errorf("Failed taking temporary migration storage snapshot: %w", err)
 	}
 
-	cleanup := func() {
-		_ = d.mergeEphemeralSnapshot(monitor, diskName, snapshotDiskName, blockDevName)
+	cleanup := func(keepPaused bool) error {
+		if keepPaused {
+			return d.commitEphemeralSnapshot(monitor, diskName, snapshotDiskName, blockDevName)
+		}
+
+		return d.mergeEphemeralSnapshot(monitor, diskName, snapshotDiskName, blockDevName)
 	}
 
 	return cleanup, nil
@@ -11646,7 +11702,34 @@ func (d *qemu) reportMigrationIOPause(monitor *qmp.Monitor) func() {
 }
 
 // migrateSendLive performs live migration send process.
-func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool) error {
+func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool) (retErr error) {
+	// Set when the migration's temporary snapshots made it abort, its error then says why.
+	overlayAbort := &qemuOverlayAbort{}
+	overlayRecoveryReady := true
+	defer func() {
+		cause := overlayAbort.err()
+		if retErr == nil || cause == nil {
+			return
+		}
+
+		if !errors.Is(retErr, cause) {
+			retErr = errors.Join(cause, retErr)
+		}
+
+		if !overlayRecoveryReady {
+			retErr = fmt.Errorf("%w; recovery stopped before writing back the temporary migration snapshots", retErr)
+			return
+		}
+
+		if !overlayAbort.recovered() {
+			retErr = fmt.Errorf("%w; the instance stays paused as guest writes remain in its temporary migration snapshots", retErr)
+		}
+	}()
+
+	// Lets the snapshots' watch abort the migration.
+	ctx, cancelOverlays := context.WithCancel(ctx)
+	defer cancelOverlays()
+
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return err
@@ -11663,12 +11746,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	}
 
 	// Get the root disk device config.
-	rootDiskName, _, err := d.getRootDiskDevice()
+	rootDevName, rootDiskConfig, err := d.getRootDiskDevice()
 	if err != nil {
 		return err
 	}
 
-	rootDiskName = d.blockNodeName(linux.PathNameEncode(rootDiskName))
+	rootDiskName := d.blockNodeName(linux.PathNameEncode(rootDevName))
 
 	// If we are performing an intra-cluster member move on a Ceph storage pool without storage change
 	// then we can treat this as shared storage and avoid needing to sync the root disk.
@@ -11677,10 +11760,35 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	dependentVolumeMove := clusterMoveSourceName != "" && disksToMigrate
 
+	// QEMU's NVMe devices hand any failed write to the guest, a full temporary snapshot can't pause it instead.
+	snapshotBuses := map[string]string{}
+	if !sameSharedStorage {
+		snapshotBuses[rootDevName] = rootDiskConfig["io.bus"]
+	}
+
+	for _, vol := range volSourceArgs.DependentVolumes {
+		snapshotBuses[vol.DeviceName] = d.expandedDevices[vol.DeviceName]["io.bus"]
+	}
+
+	for devName, bus := range snapshotBuses {
+		if bus == "nvme" {
+			return fmt.Errorf("Live migration of disk %q isn't supported, its NVMe bus can't pause the guest when the temporary migration snapshot is full; stop the instance to migrate it", devName)
+		}
+	}
+
+	// A guest running now is resumed when the migration aborts for its snapshots.
+	status, err := monitor.Status()
+	if err != nil {
+		return err
+	}
+
+	runningAtStart := status == "running"
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
 	rootTransferDone := false
+	dependentTransferDone := map[string]bool{}
 
 	parameters := map[string]any{
 		"cpu-throttle-initial":       50,
@@ -11720,6 +11828,9 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	if err != nil {
 		return err
 	}
+
+	// Watches the growth and the failed guest requests of the temporary snapshots, nil without snapshots.
+	var overlayWatch *qemuOverlayWatch
 
 	// Non-shared storage snapshot setup.
 	if !sameSharedStorage || dependentVolumeMove {
@@ -11779,25 +11890,147 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			}
 		})
 
-		// The config volume is read-only while shared with the target, so keep the snapshots on this member.
-		snapshotDir := d.Path()
-		if sameSharedStorage {
-			snapshotDir = d.localImageMetadataDir()
+		// Keep the snapshots on this member, off the config volume: it gets transferred, is read-only while shared
+		// with the target, and its quota would fail the guest's writes once the snapshots fill it. A full file
+		// system without a quota pauses the guest instead.
+		metadataDir := d.localImageMetadataDir()
+		metadataDirExisted := util.PathExists(metadataDir)
+		snapshotDir := filepath.Join(metadataDir, "migration")
 
-			err = os.MkdirAll(snapshotDir, 0o700)
-			if err != nil {
-				return fmt.Errorf("Failed creating migration snapshot directory: %w", err)
+		err = os.MkdirAll(snapshotDir, 0o700)
+		if err != nil {
+			return fmt.Errorf("Failed creating migration snapshot directory: %w", err)
+		}
+
+		// The snapshot files are unlinked once opened, a missing metadata directory tells about older QEMU processes.
+		defer func() {
+			_ = os.Remove(snapshotDir)
+
+			if !metadataDirExisted {
+				_ = os.Remove(metadataDir)
+			}
+		}()
+
+		// Label the directories for the confined QEMU process, the snapshots inherit it.
+		err = d.selinuxLabelPath(metadataDir)
+		if err != nil {
+			return err
+		}
+
+		// The snapshots of a root disk get no more room than its state volume used to give them.
+		limit := int64(0)
+		if !sameSharedStorage {
+			stateSize := rootDiskConfig["size.state"]
+			if stateSize == "" {
+				stateSize = pool.Driver().Info().DefaultVMBlockFilesystemSize
 			}
 
-			// Label the directory for the confined QEMU process, the snapshots inherit it.
-			err = d.selinuxLabelPath(snapshotDir)
+			if stateSize == "" {
+				stateSize = deviceConfig.DefaultVMBlockFilesystemSize
+			}
+
+			limit, err = units.ParseByteSizeString(stateSize)
 			if err != nil {
-				return err
+				return fmt.Errorf("Invalid root disk size.state %q: %w", stateSize, err)
+			}
+		}
+
+		fsStat, err := linux.StatVFS(snapshotDir)
+		if err != nil {
+			return fmt.Errorf("Failed checking the free space for migration snapshots: %w", err)
+		}
+
+		budget, margin, err := qemuOverlayBudget(int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64)), limit)
+		if err != nil {
+			return fmt.Errorf("Live migration refused: %w in %q", err, snapshotDir)
+		}
+
+		// Tell the operator which limit the snapshots ran into.
+		hint := "free space in " + snapshotDir
+		if limit > 0 && budget == limit {
+			hint = "raise size.state on the root disk"
+		}
+
+		// Abort the migration rather than let its snapshots outgrow their room or fail guest writes.
+		overlayWatch = d.watchMigrationOverlays(monitor, budget, margin, hint, func(cause error) {
+			if !overlayAbort.set(cause) {
+				return
+			}
+
+			d.logger.Error("Aborting live migration for its temporary snapshots", logger.Ctx{"err": cause})
+
+			// No more guest writes until the snapshots are merged back.
+			err := monitor.Pause()
+			if err != nil {
+				d.logger.Warn("Failed pausing the instance for the aborted migration", logger.Ctx{"err": err})
+			}
+
+			cancelOverlays()
+
+			// The storage transfer only ends with its connections, closing the stream would only end the current message.
+			if !d.liveMigrationDisconnect() && filesystemConn != nil {
+				_ = filesystemConn.Close()
+			}
+		})
+
+		defer overlayWatch.stop()
+
+		// After an abort for the snapshots, the guest is resumed only once they all got merged back.
+		reverter.Add(func() {
+			if overlayAbort.err() == nil {
+				return
+			}
+
+			if !overlayAbort.recovered() {
+				d.logger.Error("Keeping the instance paused, guest writes remain in temporary migration snapshots")
+				return
+			}
+
+			if !runningAtStart {
+				return
+			}
+
+			err := d.resumeGuest(monitor)
+			if err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("Failed resuming instance after the aborted migration: %w", err))
+				d.logger.Error("Failed resuming instance after the aborted migration", logger.Ctx{"err": err})
+			}
+		})
+
+		// Merges a snapshot back, keeping the guest paused when the snapshots made the migration abort.
+		mergeOverlay := func(cleanup func(bool) error) {
+			if overlayAbort.err() == nil {
+				_ = cleanup(false)
+				return
+			}
+
+			if !overlayRecoveryReady {
+				return
+			}
+
+			// Confirm the pause before writing back a snapshot.
+			status, err := monitor.Status()
+			if err == nil && status == "running" {
+				err = monitor.Pause()
+			}
+
+			if err != nil {
+				overlayRecoveryReady = false
+			}
+
+			if err == nil {
+				err = cleanup(true)
+			}
+
+			if err != nil {
+				overlayAbort.fail()
+				retErr = errors.Join(retErr, err)
+				d.logger.Error("Failed merging back a temporary migration snapshot", logger.Ctx{"err": err})
 			}
 		}
 
 		if !sameSharedStorage {
-			cleanup, err := d.createEphemeralSnapshot(rootDiskName, rootDiskSize, snapshotDir)
+			cleanup, err := d.createMigrationSnapshot(rootDiskName, rootDiskSize, snapshotDir, overlayWatch.add)
 			if err != nil {
 				return fmt.Errorf("Failed creating migration snapshot: %w", err)
 			}
@@ -11805,7 +12038,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			// The snapshot is gone once its transfer has been finalized.
 			reverter.Add(func() {
 				if !rootTransferDone {
-					cleanup()
+					mergeOverlay(cleanup)
 				}
 			})
 		}
@@ -11815,12 +12048,16 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 			d.logger.Debug("Create snapshot for dependent volume", logger.Ctx{"name": vol.Name, "size": vol.VolumeSize, "diskName": diskName})
 
-			cleanup, err := d.createEphemeralSnapshot(diskName, vol.VolumeSize, snapshotDir)
+			cleanup, err := d.createMigrationSnapshot(diskName, vol.VolumeSize, snapshotDir, overlayWatch.add)
 			if err != nil {
 				return fmt.Errorf("Failed creating migration snapshot: %w", err)
 			}
 
-			reverter.Add(cleanup)
+			reverter.Add(func() {
+				if !dependentTransferDone[diskName] {
+					mergeOverlay(cleanup)
+				}
+			})
 		}
 
 		d.logger.Debug("Setup temporary migration storage snapshot")
@@ -11938,7 +12175,7 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 		// Abort the transfer on failure so the snapshot can be merged back.
 		reverter.Add(func() {
-			if !rootTransferDone {
+			if !rootTransferDone && overlayRecoveryReady {
 				d.cancelMigrationSnapshot(monitor, rootDiskName)
 			}
 		})
@@ -11991,11 +12228,38 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	// Once the failed transfer is cancelled and the guest resumed, QEMU must store the bitmaps it streamed again.
 	if dirtyBitmaps {
-		reverter.Add(func() { d.restoreMigratedBitmaps(monitor, migrated) })
+		reverter.Add(func() {
+			if overlayRecoveryReady {
+				d.restoreMigratedBitmaps(monitor, migrated)
+			}
+		})
 	}
 
 	// On failure, cancel the migration and resume the guest.
 	reverter.Add(func() {
+		// The guest stays paused until the snapshots that made the migration abort are merged back.
+		if overlayAbort.err() != nil {
+			migrationStatus := d.settleOutgoingMigration(monitor, endStateStream)
+
+			// Cancellation may restart the guest, so pause before any recovery write.
+			err := monitor.Pause()
+			if err != nil {
+				overlayRecoveryReady = false
+				overlayAbort.fail()
+				retErr = errors.Join(retErr, fmt.Errorf("Failed pausing instance for migration recovery: %w", err))
+			}
+
+			switch migrationStatus {
+			case "cancelled", "failed":
+			default:
+				overlayRecoveryReady = false
+				overlayAbort.fail()
+				retErr = errors.Join(retErr, fmt.Errorf("State transfer cancellation could not be confirmed (%q)", migrationStatus))
+			}
+
+			return
+		}
+
 		_ = monitor.MigrateCancel()
 
 		err := d.resumeGuest(monitor)
@@ -12052,6 +12316,24 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	d.logger.Debug("Stateful migration checkpoint reached pre-switchover phase")
 
+	// The guest is paused now, end the snapshots' watch so nothing aborts the migration past this point.
+	if overlayWatch != nil {
+		overlayWatch.stop()
+
+		err = overlayAbort.err()
+		if err == nil {
+			// A failed guest request can be missed as events, the devices keep their I/O status.
+			err = d.checkMigrationIOStatus(monitor)
+			if err != nil {
+				overlayAbort.set(err)
+			}
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
 	// Non-shared storage snapshot transfer finalization.
 	if !sameSharedStorage || dependentVolumeMove {
 		if finalizeRootTransfer != nil {
@@ -12070,6 +12352,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			if err != nil {
 				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
 			}
+
+			dependentTransferDone[diskName] = true
 		}
 	}
 
@@ -16053,7 +16337,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	if !writable {
 		// Expose a frozen view of the disk through a copy-before-write overlay
 		// (see ConnectNBDAllDisks).
-		snapNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, d.Path())
+		snapNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, d.Path())
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
 		}
@@ -16290,7 +16574,7 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			bitmapNames = append(bitmapNames, b.Name)
 		}
 
-		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, d.Path())
+		overlayNode, baseNode, _, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, d.Path())
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot for %q: %w", devName, err)
 		}

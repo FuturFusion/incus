@@ -67,6 +67,9 @@ var EventBlockIOError = "BLOCK_IO_ERROR"
 // EventVMStop is the event sent when the guest is paused.
 var EventVMStop = "STOP"
 
+// EventBlockWriteThreshold is the event sent when a write goes beyond a block node's write threshold.
+var EventBlockWriteThreshold = "BLOCK_WRITE_THRESHOLD"
+
 // ExcludedCommands is used to filter verbose commands from the QMP logs.
 var ExcludedCommands = []string{"ringbuf-read"}
 
