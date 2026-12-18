@@ -4330,6 +4330,11 @@ func (n *ovn) deleteStaleRouterNATAddressARPProxy(oldConfig map[string]string, n
 // when removing a peer connection as it allows the security policy to be removed from OVN for that peer before the
 // peer connection has been removed from the database.
 func (n *ovn) logicalRouterPolicySetup(ovnnb *networkOVN.NB, excludePeers ...int64) error {
+	return n.logicalRouterPolicySetupExcludingNetworks(ovnnb, nil, excludePeers...)
+}
+
+// logicalRouterPolicySetupExcludingNetworks applies the router policies without the policies of the networks in excludeNetworks.
+func (n *ovn) logicalRouterPolicySetupExcludingNetworks(ovnnb *networkOVN.NB, excludeNetworks []int64, excludePeers ...int64) error {
 	extRouterPort := n.getRouterExtPortName()
 
 	// The logical router is shared with any child networks, so its policies are always applied as a whole.
@@ -4341,6 +4346,10 @@ func (n *ovn) logicalRouterPolicySetup(ovnnb *networkOVN.NB, excludePeers ...int
 	policies := []networkOVN.OVNRouterPolicy{}
 
 	for _, member := range related {
+		if slices.Contains(excludeNetworks, member.ID()) {
+			continue
+		}
+
 		intRouterPort := member.getRouterIntPortName()
 		addrSetPrefix := acl.OVNIntSwitchPortGroupAddressSetPrefix(member.ID())
 
@@ -4387,6 +4396,10 @@ func (n *ovn) logicalRouterPolicySetup(ovnnb *networkOVN.NB, excludePeers ...int
 		comment := related[0].getLogicalRouterPeerPortName(targetOVNNet.ID())
 
 		for _, targetMember := range targetRelated {
+			if slices.Contains(excludeNetworks, targetMember.ID()) {
+				continue
+			}
+
 			targetAddrSetPrefix := acl.OVNIntSwitchPortGroupAddressSetPrefix(targetMember.ID())
 
 			policies = append(policies, networkOVN.OVNRouterPolicy{
@@ -4682,14 +4695,29 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 		return err
 	}
 
-	// Re-apply the shared router policies now that we are no longer one of its networks.
+	// Refresh parent and peer router policies without this network, whose database row still exists.
 	if clientType == request.ClientTypeNormal && n.parentID != 0 {
 		parentNet, err := n.parentNetwork()
 		if err != nil {
 			return err
 		}
 
-		err = parentNet.logicalRouterPolicySetup(n.ovnnb)
+		excludeNetworks := []int64{n.ID()}
+
+		err = parentNet.logicalRouterPolicySetupExcludingNetworks(n.ovnnb, excludeNetworks)
+		if err != nil {
+			return err
+		}
+
+		err = parentNet.forPeers(func(targetOVNNet *ovn) error {
+			// A peer network without a logical router holds no policies to refresh.
+			err := targetOVNNet.logicalRouterPolicySetupExcludingNetworks(n.ovnnb, excludeNetworks)
+			if err != nil && !errors.Is(err, networkOVN.ErrNotFound) {
+				return fmt.Errorf("Failed applying router policies for peer network %q in project %q: %w", targetOVNNet.Name(), targetOVNNet.Project(), err)
+			}
+
+			return nil
+		})
 		if err != nil {
 			return err
 		}
