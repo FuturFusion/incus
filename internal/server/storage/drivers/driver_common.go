@@ -613,6 +613,11 @@ func (d *common) Qcow2DeletionCleanup(vol Volume, childName string) error {
 	return ErrNotSupported
 }
 
+// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
+func (d *common) AcquireVolumeExclusive(vol Volume) (func(), error) {
+	return nil, ErrNotSupported
+}
+
 // ActivateTask allows running a low-level task with the volume active.
 func (d *common) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
 	return ErrNotSupported

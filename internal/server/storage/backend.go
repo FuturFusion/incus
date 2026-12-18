@@ -7374,6 +7374,11 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 		return fmt.Errorf("Volume of content type %q does not support snapshots", contentType)
 	}
 
+	err = b.checkQcow2SnapshotMember(projectName, parentVol)
+	if err != nil {
+		return err
+	}
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -7466,6 +7471,11 @@ func (b *backend) RenameCustomVolumeSnapshot(projectName, volName string, newSna
 
 	// Get the parent volume.
 	parentVolume, err := VolumeDBGet(b, projectName, parentName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	err = b.checkQcow2SnapshotMember(projectName, parentVolume)
 	if err != nil {
 		return err
 	}
@@ -7566,6 +7576,11 @@ func (b *backend) DeleteCustomVolumeSnapshot(projectName, volName string, op *op
 		return err
 	}
 
+	err = b.checkQcow2SnapshotMember(projectName, parentVolume)
+	if err != nil {
+		return err
+	}
+
 	// Get the content type.
 	dbContentType, err := VolumeContentTypeNameToContentType(volume.ContentType)
 	if err != nil {
@@ -7637,6 +7652,11 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 
 	// Get current volume.
 	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	err = b.checkQcow2SnapshotMember(projectName, curVol)
 	if err != nil {
 		return err
 	}
@@ -9688,6 +9708,8 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 
 		// Check if the main volume is the parent of the snapshot to be deleted.
 		err = vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, op *operations.Operation) error {
+			var childVol drivers.Volume
+
 			parentDiskPath, err := b.driver.GetVolumeDiskPath(vol)
 			if err != nil {
 				return err
@@ -9700,6 +9722,7 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 
 			if imgInfo.BackingFilename == snapVolDiskPath {
 				destinationVol = parentVolDiskPath
+				childVol = vol
 			}
 
 			// Check which snapshot is the parent of the snapshot to be deleted.
@@ -9718,10 +9741,30 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 
 				if imgInfo.BackingFilename == snapVolDiskPath {
 					destinationVol = currentSnapVolDiskPath
+					childVol = currentSnapVol
 				}
 			}
 
-			// Move the data from the deleted snapshot to temporary volume.
+			if destinationVol == "" {
+				return fmt.Errorf("Cannot find child of qcow2 snapshot %q", snapVol.Name())
+			}
+
+			// Lock the images the commit changes, so that a chain still held by another member is left untouched.
+			releaseSnap, err := b.driver.AcquireVolumeExclusive(snapVol)
+			if err != nil {
+				return err
+			}
+
+			defer releaseSnap()
+
+			releaseChild, err := b.driver.AcquireVolumeExclusive(childVol)
+			if err != nil {
+				return err
+			}
+
+			defer releaseChild()
+
+			// Commit the child into the snapshot before cleanup.
 			err = drivers.Qcow2Commit(destinationVol)
 			if err != nil {
 				return err
@@ -10705,6 +10748,22 @@ func (b *backend) qcow2UnpackVolume(vol drivers.Volume, snapshots []string, srcD
 	}
 
 	return postHook, cleanup, nil
+}
+
+// checkQcow2SnapshotMember refuses snapshot work on a qcow2 custom volume whose instance is on another cluster member.
+func (b *backend) checkQcow2SnapshotMember(projectName string, vol *db.StorageVolume) error {
+	if !b.state.ServerClustered || !b.driver.Info().Remote || vol.Config["block.type"] != drivers.BlockVolumeTypeQcow2 {
+		return nil
+	}
+
+	// Only the instance's member can tell whether the instance holds the chain open.
+	return VolumeUsedByInstanceDevices(b.state, b.name, projectName, &vol.StorageVolume, true, func(dbInst db.InstanceArgs, _ api.Project, _ []string) error {
+		if dbInst.Node == b.state.ServerName {
+			return nil
+		}
+
+		return api.StatusErrorf(http.StatusConflict, "Snapshot operations on qcow2 custom volume %q in project %q must run on cluster member %q, where its instance %q in project %q is located", vol.Name, projectName, dbInst.Node, dbInst.Name, dbInst.Project)
+	})
 }
 
 // volumeUsedByRunningInstance returns the name of the running instance and the

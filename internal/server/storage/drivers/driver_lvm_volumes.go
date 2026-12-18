@@ -2290,6 +2290,11 @@ func (d *lvm) GetQcow2BackingFilePath(vol Volume) (string, error) {
 	return filepath.Join("/dev", pathName), nil
 }
 
+// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
+func (d *lvm) AcquireVolumeExclusive(vol Volume) (func(), error) {
+	return d.acquireExclusive(vol)
+}
+
 // Qcow2DeletionCleanup performs post block-commit cleanup of qcow2 snapshot artifacts.
 func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 	childVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, childName)

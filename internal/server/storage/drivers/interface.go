@@ -115,6 +115,9 @@ type Driver interface {
 	RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error
 	Qcow2DeletionCleanup(vol Volume, childName string) error
 
+	// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
+	AcquireVolumeExclusive(vol Volume) (func(), error)
+
 	// Migration.
 	MigrationTypes(contentType ContentType, refresh bool, copySnapshots bool, clusterMove bool, storageMove bool) []migration.Type
 	MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *migration.VolumeSourceArgs, op *operations.Operation) error
