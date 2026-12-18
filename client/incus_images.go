@@ -967,6 +967,7 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 		imagePost := api.ImagesPost{}
 		imagePost.Public = args.Public
 		imagePost.Profiles = image.Profiles
+		imagePost.Filename = image.Filename
 
 		imagePost.Aliases = args.Aliases
 		if args.CopyAliases {

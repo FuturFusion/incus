@@ -303,7 +303,7 @@ func issue286Copy(t *testing.T, conf *cliconfig.Config, setup func(c *cmdImageCo
 	return nil
 }
 
-// TestImageCopyIssue286PublicAlias copies a public image named by its alias from an Incus server in each mode.
+// TestImageCopyIssue286PublicAlias copies a public image by alias or fingerprint prefix from an Incus server.
 func TestImageCopyIssue286PublicAlias(t *testing.T) {
 	data := []byte("unified image tarball")
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256(data))
@@ -311,13 +311,15 @@ func TestImageCopyIssue286PublicAlias(t *testing.T) {
 	rows := []struct {
 		name       string
 		mode       string
+		image      string
 		autoUpdate bool
 		wantSource string
 	}{
-		{name: "pull", mode: "pull", autoUpdate: true},
-		{name: "unknown-mode", mode: "issue286"},
-		{name: "push", mode: "push", wantSource: "POST /1.0/images/" + fingerprint + "/export"},
-		{name: "relay", mode: "relay", wantSource: "GET /1.0/images/" + fingerprint + "/export"},
+		{name: "pull", mode: "pull", image: "web", autoUpdate: true},
+		{name: "unknown-mode", mode: "issue286", image: "web"},
+		{name: "push", mode: "push", image: "web", wantSource: "POST /1.0/images/" + fingerprint + "/export"},
+		{name: "relay", mode: "relay", image: "web", wantSource: "GET /1.0/images/" + fingerprint + "/export"},
+		{name: "relay-fingerprint", mode: "relay", image: fingerprint[:12], wantSource: "GET /1.0/images/" + fingerprint + "/export"},
 	}
 
 	for _, row := range rows {
@@ -335,11 +337,11 @@ func TestImageCopyIssue286PublicAlias(t *testing.T) {
 			err := issue286Copy(t, conf, func(c *cmdImageCopy) {
 				c.flagMode = row.mode
 				c.flagAutoUpdate = row.autoUpdate
-			}, "src:web", "dst:")
+			}, "src:"+row.image, "dst:")
 			require.NoError(t, err)
 
 			srcRequests, _, _, _ := src.recorded()
-			_, dstPosts, _, _ := dst.recorded()
+			_, dstPosts, dstUploads, _ := dst.recorded()
 
 			// Every pull, including one in an unknown mode, still names the alias so that the target follows it.
 			if row.wantSource == "" {
@@ -351,6 +353,11 @@ func TestImageCopyIssue286PublicAlias(t *testing.T) {
 			}
 
 			require.Contains(t, srcRequests, row.wantSource)
+
+			// A unified relay upload carries the source record's filename, not the export's file name.
+			if row.mode == "relay" {
+				require.Equal(t, []string{"header:web.tar.xz"}, dstUploads)
+			}
 		})
 	}
 }
