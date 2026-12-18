@@ -1483,6 +1483,13 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(fmt.Errorf("Renaming storage volumes of type %q is not allowed", volumeTypeName))
 	}
 
+	// A member move must stay in the source volume's project.
+	target := request.QueryParam(r, "target")
+	memberMove := s.ServerClustered && target != "" && req.Source.Location != "" && req.Migration
+	if memberMove && req.Project != "" {
+		return response.BadRequest(errors.New("Moving a storage volume between cluster members and projects is not supported"))
+	}
+
 	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), db.StoragePoolVolumeTypeCustom)
 	if err != nil {
 		return response.SmartError(err)
@@ -1524,10 +1531,8 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 
 	r.Body = internalIO.BytesReadCloser{Buf: &buf}
 
-	target := request.QueryParam(r, "target")
-
-	// Check if clustered.
-	if s.ServerClustered && target != "" && req.Source.Location != "" && req.Migration {
+	// Move the volume between cluster members.
+	if memberMove {
 		var sourceNodeOffline bool
 
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {

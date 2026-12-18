@@ -20,7 +20,7 @@ import (
 var storagePoolVolumeTypeStateCmd = APIEndpoint{
 	Path: "storage-pools/{poolName}/volumes/{type}/{volumeName}/state",
 
-	Get: APIEndpointAction{Handler: storagePoolVolumeTypeStateGet, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanView, "poolName", "type", "volumeName")},
+	Get: APIEndpointAction{Handler: storagePoolVolumeTypeStateGet, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanView, "poolName", "type", "volumeName", "location")},
 }
 
 // swagger:operation GET /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/state storage storage_pool_volume_type_state_get
@@ -127,6 +127,14 @@ func storagePoolVolumeTypeStateGet(d *Daemon, r *http.Request) response.Response
 		return response.SmartError(err)
 	}
 
+	// Read custom-volume state on the member selected by the request.
+	if volumeType == db.StoragePoolVolumeTypeCustom {
+		resp := forwardedResponseIfTargetIsRemote(s, r)
+		if resp != nil {
+			return resp
+		}
+	}
+
 	// Load the storage pool.
 	pool, err := storagePools.LoadByName(s, poolName)
 	if err != nil {
@@ -136,6 +144,14 @@ func storagePoolVolumeTypeStateGet(d *Daemon, r *http.Request) response.Response
 	// Fetch the current usage.
 	var usage *storagePools.VolumeUsage
 	if volumeType == db.StoragePoolVolumeTypeCustom {
+		// A member-local volume is read on the member that holds it, a shared one on any member.
+		if !pool.Driver().Info().Remote {
+			resp := forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, volumeType)
+			if resp != nil {
+				return resp
+			}
+		}
+
 		// Custom volumes.
 		usage, err = pool.GetCustomVolumeUsage(projectName, volumeName)
 		if err != nil && !errors.Is(err, storageDrivers.ErrNotSupported) {

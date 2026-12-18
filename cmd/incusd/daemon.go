@@ -310,6 +310,12 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 // allowPermissionWithFallback is allowPermission with a fallback entitlement: when the entitlement is cleanly
 // denied and allowFallback accepts the request, the fallback entitlement on the same object is checked instead.
 func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.Entitlement, fallback auth.Entitlement, allowFallback func(r *http.Request) bool, muxVars ...string) func(d *Daemon, r *http.Request) response.Response {
+	return allowPermissionWithFallbackAt(objectType, entitlement, fallback, allowFallback, "", muxVars...)
+}
+
+// allowPermissionWithFallbackAt is allowPermissionWithFallback for a request that acts on the storage volume of the
+// cluster member volumeLocation names rather than of its target, as a volume move between members does.
+func allowPermissionWithFallbackAt(objectType auth.ObjectType, entitlement auth.Entitlement, fallback auth.Entitlement, allowFallback func(r *http.Request) bool, volumeLocation string, muxVars ...string) func(d *Daemon, r *http.Request) response.Response {
 	return func(d *Daemon, r *http.Request) response.Response {
 		// Expansion function to deal with partial fingerprints.
 		expandFingerprint := func(projectName string, fingerprint string) string {
@@ -453,8 +459,9 @@ func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.En
 			return projectName
 		}
 
-		// Expansion function for volume location.
-		expandVolumeLocation := func(projectName string, poolName string, volumeTypeName string, volumeName string) string {
+		// Expansion function for volume location: the cluster member a volume is registered with, if any.
+		var expandVolumeLocationErr error
+		expandVolumeLocation := func(projectName string, poolName string, volumeTypeName string, volumeName string, target string) string {
 			// The location field is only relevant in clusters.
 			if !d.serverClustered {
 				return ""
@@ -463,6 +470,7 @@ func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.En
 			var err error
 			var nodes []db.NodeInfo
 			var poolID int64
+			var remote bool
 
 			// Convert the volume type name to our internal integer representation.
 			volumeType, err := storagePools.VolumeTypeNameToDBType(volumeTypeName)
@@ -470,10 +478,26 @@ func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.En
 				return ""
 			}
 
-			// Get the server list for the volume.
+			// Member moves act on the source member's volume.
+			if volumeLocation != "" {
+				target = volumeLocation
+			}
+
+			// Instance volumes are authorized on their owner regardless of the routing target.
+			if volumeType == db.StoragePoolVolumeTypeContainer || volumeType == db.StoragePoolVolumeTypeVM {
+				target = ""
+			}
+
+			// Classify a targeted pool or resolve the volume's owning member.
 			err = d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 				poolID, err = tx.GetStoragePoolID(ctx, poolName)
 				if err != nil {
+					return err
+				}
+
+				if target != "" {
+					remote, err = tx.IsRemoteStorage(ctx, poolID)
+
 					return err
 				}
 
@@ -484,6 +508,21 @@ func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.En
 
 				return nil
 			})
+
+			// A target names the member of a member-local volume, a shared volume has none.
+			if target != "" {
+				if err != nil {
+					expandVolumeLocationErr = err
+					return ""
+				}
+
+				if remote {
+					return ""
+				}
+
+				return target
+			}
+
 			if err != nil {
 				return ""
 			}
@@ -532,6 +571,11 @@ func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.En
 
 		if expandProjectErr != nil {
 			return response.InternalError(fmt.Errorf("Failed to expand project for authorization: %w", expandProjectErr))
+		}
+
+		// Refuse failed pool classification before checking any authorization object.
+		if expandVolumeLocationErr != nil {
+			return response.SmartError(expandVolumeLocationErr)
 		}
 
 		s := d.State()

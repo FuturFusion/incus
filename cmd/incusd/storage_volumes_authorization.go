@@ -24,9 +24,41 @@ func allowStorageVolumePost(snapshot bool) func(d *Daemon, r *http.Request) resp
 		entitlement = auth.EntitlementCanManageSnapshots
 	}
 
-	return allowPermissionWithFallback(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanView, func(r *http.Request) bool {
+	// Preserve the copy-source export allowance for both volume and snapshot requests.
+	allowFallback := func(r *http.Request) bool {
 		return isStorageVolumeCopySourceExport(r, snapshot)
-	}, "poolName", "type", "volumeName", "location")
+	}
+
+	check := allowPermissionWithFallback(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanView, allowFallback, "poolName", "type", "volumeName", "location")
+
+	// Snapshot requests never move a volume between members.
+	if snapshot {
+		return check
+	}
+
+	return func(d *Daemon, r *http.Request) response.Response {
+		// Only targeted custom-volume requests in a cluster can be member moves.
+		if d.serverClustered && r.PathValue("type") == db.StoragePoolVolumeTypeNameCustom && request.QueryParam(r, "target") != "" {
+			body, err := readRequestBodyForAuthorization(r)
+			if err != nil {
+				return response.BadRequest(err)
+			}
+
+			// Decode the same request type as the handler while preserving its body.
+			req := api.StorageVolumePost{}
+			err = json.NewDecoder(bytes.NewReader(body)).Decode(&req)
+			if err != nil {
+				return response.BadRequest(err)
+			}
+
+			// Authorize the source volume that the member move exports and deletes.
+			if req.Migration && req.Source.Location != "" {
+				return allowPermissionWithFallbackAt(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanView, allowFallback, req.Source.Location, "poolName", "type", "volumeName", "location")(d, r)
+			}
+		}
+
+		return check(d, r)
+	}
 }
 
 // isStorageVolumeCopySourceExport reports whether a request is a cluster member's pull-mode export of a custom
