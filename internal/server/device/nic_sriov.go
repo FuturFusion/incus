@@ -630,6 +630,11 @@ func (d *nicSRIOV) UpdatableFields(oldDevice Type) []string {
 	return []string{"boot.priority"}
 }
 
+// Update returns nil as boot priority changes do not require host-side changes.
+func (d *nicSRIOV) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
+	return nil
+}
+
 // setupFailover creates the standby TAP on the user-provided bridge.
 func (d *nicSRIOV) setupFailover() (string, error) {
 	hostName, err := d.generateHostName("tap", "")
