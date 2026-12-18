@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: lxd\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-06 00:10+0000\n"
+"POT-Creation-Date: 2026-12-07 04:18+0000\n"
 "PO-Revision-Date: 2026-04-27 17:09+0000\n"
 "Last-Translator: Kazantsev Mikhail <kazan417@mail.ru>\n"
 "Language-Team: Russian <https://hosted.weblate.org/projects/incus/cli/ru/>\n"
@@ -183,7 +183,7 @@ msgstr ""
 "###\n"
 "### Обратите внимание, что имя отображается, но не может быть изменено"
 
-#: cmd/incus/image.go:423
+#: cmd/incus/image.go:421
 msgid ""
 "### This is a YAML representation of the image properties.\n"
 "### Any line starting with a '# will be ignored.\n"
@@ -653,7 +653,7 @@ msgstr "%q не является IP адресом"
 msgid "%s %q on pool %q in project %q (includes %d snapshots)"
 msgstr "%s %q на пуле %q в проекте %q (включая %d сников)"
 
-#: cmd/incus/image.go:1167
+#: cmd/incus/image.go:1165
 #, c-format
 msgid "%s (%d more)"
 msgstr "%s (%d более)"
@@ -903,11 +903,11 @@ msgstr "Адрес"
 msgid "ADDRESSES"
 msgstr "Адреса"
 
-#: cmd/incus/alias.go:155 cmd/incus/image.go:1118 cmd/incus/image_alias.go:248
+#: cmd/incus/alias.go:155 cmd/incus/image.go:1116 cmd/incus/image_alias.go:248
 msgid "ALIAS"
 msgstr "ПСЕВДОНИМ"
 
-#: cmd/incus/image.go:1119
+#: cmd/incus/image.go:1117
 msgid "ALIASES"
 msgstr "ПСЕВДОНИМЫ"
 
@@ -919,7 +919,7 @@ msgstr "путь к API"
 msgid "APP"
 msgstr "Приложение"
 
-#: cmd/incus/cluster.go:200 cmd/incus/image.go:1113 cmd/incus/list.go:541
+#: cmd/incus/cluster.go:200 cmd/incus/image.go:1111 cmd/incus/list.go:541
 msgid "ARCHITECTURE"
 msgstr "АРХИТЕКТУРА"
 
@@ -1142,7 +1142,7 @@ msgstr "Псевдоним %s уже существует"
 msgid "Alias %s doesn't exist"
 msgstr "Псевдоним %s не существует"
 
-#: cmd/incus/image.go:1025
+#: cmd/incus/image.go:1023
 #, c-format
 msgid "Alias: %s"
 msgstr "Псевдоним: %s"
@@ -1152,7 +1152,7 @@ msgstr "Псевдоним: %s"
 msgid "Aliases already exists: %s"
 msgstr "Псевдонимы уже существуют: %s"
 
-#: cmd/incus/image.go:1009 cmd/incus/color/color.go:39
+#: cmd/incus/image.go:1007 cmd/incus/color/color.go:39
 msgid "Aliases:"
 msgstr "Псевдонимы:"
 
@@ -1188,7 +1188,7 @@ msgstr "Всегда переходить по символическим ссы
 msgid "An instance path is required for %s"
 msgstr "Для %s требуется путь к экземпляру"
 
-#: cmd/incus/image.go:981 cmd/incus/info.go:523 cmd/incus/info.go:527
+#: cmd/incus/image.go:979 cmd/incus/info.go:523 cmd/incus/info.go:527
 #: cmd/incus/info.go:691
 #, c-format
 msgid "Architecture: %s"
@@ -1216,7 +1216,7 @@ msgstr ""
 "Поскольку ни того, ни другого найти не удалось, сокет для протокола SPICE "
 "можно найти по адресу:"
 
-#: cmd/incus/create.go:343 cmd/incus/rebuild.go:100
+#: cmd/incus/create.go:343 cmd/incus/rebuild.go:103
 msgid "Asked for a VM but image is of type container"
 msgstr "Запрашивалась виртуальная машина, но тип образа контейнер"
 
@@ -1284,7 +1284,7 @@ msgstr "Автоматическое согласование: %v"
 msgid "Auto update is only available in pull mode"
 msgstr "Автоматическое обновление доступно только в режиме вытягивания (pull)"
 
-#: cmd/incus/image.go:1019
+#: cmd/incus/image.go:1017
 #, c-format
 msgid "Auto update: %s"
 msgstr "Авто-обновление: %s"
@@ -1346,7 +1346,7 @@ msgstr "Резервная копия успешно экспортирован�
 msgid "Backups:"
 msgstr "Резервные копии:"
 
-#: cmd/incus/utils.go:134
+#: cmd/incus/utils.go:135
 #, c-format
 msgid "Bad device override syntax, expecting <device>,<key>=<value>: %s"
 msgstr ""
@@ -1469,7 +1469,7 @@ msgstr "СОЗДАН"
 msgid "CUDA Version: %v"
 msgstr "Версия CUDA: %v"
 
-#: cmd/incus/image.go:1018
+#: cmd/incus/image.go:1016
 #, c-format
 msgid "Cached: %s"
 msgstr "Кэшировано: %s"
@@ -1518,12 +1518,12 @@ msgid "Can't perform local rename without a new instance name"
 msgstr ""
 "Невозможно выполнить локальное переименование без нового имени экземпляра"
 
-#: cmd/incus/utils.go:344
+#: cmd/incus/utils.go:367
 #, c-format
 msgid "Can't read from environment file: %w"
 msgstr "Не удается прочитать из файла окружения: %w"
 
-#: cmd/incus/utils.go:311
+#: cmd/incus/utils.go:334
 #, c-format
 msgid "Can't read from stdin: %w"
 msgstr "Невозможно прочитать из стандартного ввода: %w"
@@ -1596,7 +1596,7 @@ msgstr ""
 msgid "Cannot parse this --override-boot value"
 msgstr ""
 
-#: cmd/incus/utils.go:306
+#: cmd/incus/utils.go:329
 msgid "Cannot read the stdin twice"
 msgstr "Невозможно прочитать из стандартного ввода дважды: %s"
 
@@ -1799,7 +1799,7 @@ msgstr "Кластеризация включена"
 
 #: cmd/incus/cluster.go:172 cmd/incus/cluster.go:1134
 #: cmd/incus/cluster_group.go:443 cmd/incus/config_trust.go:403
-#: cmd/incus/config_trust.go:599 cmd/incus/image.go:1085
+#: cmd/incus/config_trust.go:599 cmd/incus/image.go:1083
 #: cmd/incus/image_alias.go:211 cmd/incus/list.go:154
 #: cmd/incus/low_level.go:721 cmd/incus/low_level.go:1646
 #: cmd/incus/network.go:1054 cmd/incus/network.go:1257
@@ -1892,7 +1892,7 @@ msgstr "Параметр конфигурации должен иметь фор
 #: cmd/incus/cluster.go:945 cmd/incus/cluster_group.go:376
 #: cmd/incus/config.go:269 cmd/incus/config.go:344
 #: cmd/incus/config_metadata.go:148 cmd/incus/config_trust.go:332
-#: cmd/incus/image.go:492 cmd/incus/network.go:766 cmd/incus/network_acl.go:671
+#: cmd/incus/image.go:490 cmd/incus/network.go:766 cmd/incus/network_acl.go:671
 #: cmd/incus/network_address_set.go:525 cmd/incus/network_forward.go:729
 #: cmd/incus/network_integration.go:297 cmd/incus/network_load_balancer.go:709
 #: cmd/incus/network_peer.go:732 cmd/incus/network_zone.go:674
@@ -2034,7 +2034,7 @@ msgstr "Копировать в проект, отличный от исходн
 msgid "Copy virtual machine images"
 msgstr "Копирование образов виртуальных машин"
 
-#: cmd/incus/image.go:310
+#: cmd/incus/image.go:308
 #, c-format
 msgid "Copying the image: %s"
 msgstr "Копирование образа: %s"
@@ -2273,7 +2273,7 @@ msgstr "Создавать новые пользовательские тома 
 msgid "Create the instance with no profiles applied"
 msgstr "Создать экземпляр без применения профилей"
 
-#: cmd/incus/image.go:987 cmd/incus/info.go:702
+#: cmd/incus/image.go:985 cmd/incus/info.go:702
 #: cmd/incus/storage_volume.go:1384
 #, c-format
 msgid "Created: %s"
@@ -2309,7 +2309,7 @@ msgstr "ЦЕЛЕВОЙ АДРЕС ПО УМОЛЧАНИЮ"
 
 #: cmd/incus/action.go:330 cmd/incus/cluster.go:202
 #: cmd/incus/cluster_group.go:469 cmd/incus/config_trust.go:422
-#: cmd/incus/image.go:1114 cmd/incus/image_alias.go:251 cmd/incus/list.go:544
+#: cmd/incus/image.go:1112 cmd/incus/image_alias.go:251 cmd/incus/list.go:544
 #: cmd/incus/network.go:1086 cmd/incus/network_acl.go:163
 #: cmd/incus/network_address_set.go:155 cmd/incus/network_forward.go:144
 #: cmd/incus/network_integration.go:433 cmd/incus/network_load_balancer.go:151
@@ -2396,7 +2396,7 @@ msgstr "Удаление файлов в экземплярах"
 msgid "Delete image aliases"
 msgstr "Удалить псевдонимы образов"
 
-#: cmd/incus/image.go:344 cmd/incus/image.go:345
+#: cmd/incus/image.go:342 cmd/incus/image.go:343
 msgid "Delete images"
 msgstr "Удалить образы"
 
@@ -2542,7 +2542,7 @@ msgstr "Устройство %s удалено из %s"
 msgid "Device Address: %v"
 msgstr "Адрес устройства: %v"
 
-#: cmd/incus/utils.go:90 cmd/incus/utils.go:114
+#: cmd/incus/utils.go:91 cmd/incus/utils.go:115
 #, c-format
 msgid "Device already exists: %s"
 msgstr "Устройство уже существует: %s"
@@ -2614,7 +2614,7 @@ msgstr ""
 msgid "Didn't get name of new volume snapshot from the server"
 msgstr "Не удалось получить имя нового моментального снимка тома с сервера"
 
-#: cmd/incus/image.go:730
+#: cmd/incus/image.go:728
 msgid "Directory import is not available on this platform"
 msgstr "На этой платформе недоступен импорт директорий"
 
@@ -2655,7 +2655,7 @@ msgstr "Диски:"
 msgid "Display clusters from all projects"
 msgstr "Показать кластеры из всех проектов"
 
-#: cmd/incus/image.go:1087
+#: cmd/incus/image.go:1085
 msgid "Display images from all projects"
 msgstr "Показать образы из всех проектов"
 
@@ -2829,7 +2829,7 @@ msgstr "Редактировать файлы в экземплярах"
 msgid "Edit files in storage volumes"
 msgstr "Редактирование файлов в томах хранения"
 
-#: cmd/incus/image.go:399 cmd/incus/image.go:400
+#: cmd/incus/image.go:397 cmd/incus/image.go:398
 msgid "Edit image properties"
 msgstr "Редактировать свойства образа"
 
@@ -2933,7 +2933,7 @@ msgstr "Редактировать конфигураций доверия се�
 
 #: cmd/incus/cluster.go:213 cmd/incus/cluster.go:1163
 #: cmd/incus/cluster_group.go:477 cmd/incus/config_trust.go:434
-#: cmd/incus/config_trust.go:624 cmd/incus/image.go:1132
+#: cmd/incus/config_trust.go:624 cmd/incus/image.go:1130
 #: cmd/incus/image_alias.go:260 cmd/incus/list.go:602
 #: cmd/incus/low_level.go:753 cmd/incus/low_level.go:1684
 #: cmd/incus/network.go:1101 cmd/incus/network.go:1295
@@ -2951,7 +2951,7 @@ msgid "Empty column entry (redundant, leading or trailing command) in '%s'"
 msgstr ""
 "Пустая запись в столбце (избыточная, начальная или конечная команда) в '%s'"
 
-#: cmd/incus/image.go:1138
+#: cmd/incus/image.go:1136
 #, c-format
 msgid "Empty property name in '%s'"
 msgstr ""
@@ -3036,7 +3036,7 @@ msgstr "Ошибка при создании декодера: %v"
 msgid "Error decoding data: %v"
 msgstr "Ошибка декодирования данных: %v"
 
-#: cmd/incus/publish.go:202 cmd/incus/utils.go:249
+#: cmd/incus/publish.go:202 cmd/incus/utils.go:272
 #, c-format
 msgid "Error retrieving aliases: %w"
 msgstr "Ошибка при получении псевдонимов: %w"
@@ -3227,12 +3227,12 @@ msgstr "Ожидалась структура, получен %v"
 msgid "Expires at"
 msgstr "Истекает"
 
-#: cmd/incus/image.go:993
+#: cmd/incus/image.go:991
 #, c-format
 msgid "Expires: %s"
 msgstr "Истекает: %s"
 
-#: cmd/incus/image.go:995
+#: cmd/incus/image.go:993
 msgid "Expires: never"
 msgstr "Бессрочно"
 
@@ -3251,11 +3251,11 @@ msgstr "Удалить дистанционные сервера"
 msgid "Export a virtual machine's memory state"
 msgstr "Экспорт состояния памяти виртуальной машины"
 
-#: cmd/incus/image.go:527
+#: cmd/incus/image.go:525
 msgid "Export and download images"
 msgstr "Экспорт и загрузка образов"
 
-#: cmd/incus/image.go:528
+#: cmd/incus/image.go:526
 msgid ""
 "Export and download images\n"
 "\n"
@@ -3317,7 +3317,7 @@ msgstr "Экспорт резервной копии сегмента храни
 msgid "Exporting the backup: %s"
 msgstr "Экспортирование резервной копии: %s"
 
-#: cmd/incus/image.go:600
+#: cmd/incus/image.go:598
 #, c-format
 msgid "Exporting the image: %s"
 msgstr "Экспортирование образа: %s"
@@ -3331,7 +3331,7 @@ msgid "FILENAME"
 msgstr "ИМЯ ФАЙЛА"
 
 #: cmd/incus/config_trust.go:420 cmd/incus/config_trust.go:421
-#: cmd/incus/image.go:1116 cmd/incus/image.go:1117 cmd/incus/image_alias.go:249
+#: cmd/incus/image.go:1114 cmd/incus/image.go:1115 cmd/incus/image_alias.go:249
 #: cmd/incus/low_level.go:1667 cmd/incus/low_level.go:1668
 msgid "FINGERPRINT"
 msgstr "ОТПЕЧАТОК"
@@ -3344,12 +3344,12 @@ msgstr "ВПЕРВЫЕ ОБНАРУЖЕН"
 msgid "FQDN"
 msgstr "полное доменное имя"
 
-#: cmd/incus/utils.go:653
+#: cmd/incus/utils.go:676
 #, c-format
 msgid "Failed SSH handshake with client %q: %v"
 msgstr "Не удалось установить SSH-соединение с клиентом %q: %v"
 
-#: cmd/incus/utils.go:676
+#: cmd/incus/utils.go:699
 #, c-format
 msgid "Failed accepting channel client %q: %v"
 msgstr "Не удалось принять канал связи клиента %q: %v"
@@ -3359,7 +3359,7 @@ msgstr "Не удалось принять канал связи клиента 
 msgid "Failed checking instance %s exists: %w"
 msgstr "Ошибка проверки существования экземпляра %s : %w"
 
-#: cmd/incus/utils.go:703
+#: cmd/incus/utils.go:726
 #, c-format
 msgid "Failed connecting to instance SFTP for client %q: %v"
 msgstr "Не удалось подключиться к экземпляру SFTP для клиента %q: %v"
@@ -3397,7 +3397,7 @@ msgstr "Не удалось удалить экземпляр %s из проек
 msgid "Failed deleting source volume after copy: %w"
 msgstr "Не удалось удалить исходный том после копирования: %w"
 
-#: cmd/incus/utils.go:610
+#: cmd/incus/utils.go:633
 #, c-format
 msgid "Failed generating SSH host key: %w"
 msgstr "Не удалось сгенерировать SSH-ключ хоста: %w"
@@ -3448,7 +3448,7 @@ msgstr "Не удалось загрузить профиль %q для пере
 msgid "Failed loading storage pool %q: %w"
 msgstr "Сбой загрузки пула хранения %q: %w"
 
-#: cmd/incus/utils.go:615
+#: cmd/incus/utils.go:638
 #, c-format
 msgid "Failed parsing SSH host key: %w"
 msgstr "Не удалось распознать формат SSH-ключа хоста: %w"
@@ -3473,13 +3473,13 @@ msgstr "Не удалось запустить команду: %w"
 msgid "Failed starting command: %w"
 msgstr "Не удалось запустить команду: %w"
 
-#: cmd/incus/utils.go:523
+#: cmd/incus/utils.go:546
 #, c-format
 msgid "Failed starting sshfs: %w"
 msgstr "Не удалось запустить sshfs: %w"
 
 #: cmd/incus/low_level.go:336 cmd/incus/port_forward.go:128
-#: cmd/incus/storage_volume.go:2673 cmd/incus/utils.go:641
+#: cmd/incus/storage_volume.go:2673 cmd/incus/utils.go:664
 #, c-format
 msgid "Failed to accept incoming connection: %w"
 msgstr "Не удалось принять входящее соединение: %w"
@@ -3493,7 +3493,7 @@ msgstr "Не удалось добавить дистанционный серв
 msgid "Failed to add server cert to cluster: %w"
 msgstr "Не удалось добавить сертификат сервера в кластер: %w"
 
-#: cmd/incus/image.go:291
+#: cmd/incus/image.go:289
 #, fuzzy, c-format
 msgid "Failed to check for existing aliases: %w"
 msgstr "Не удалось создать псевдоним %s: %w"
@@ -3544,7 +3544,7 @@ msgstr "Не удалось подключиться к целевому узл�
 msgid "Failed to create %q: %w"
 msgstr "Не удалось создать %q: %w"
 
-#: cmd/incus/utils.go:222
+#: cmd/incus/utils.go:245
 #, c-format
 msgid "Failed to create alias %s: %w"
 msgstr "Не удалось создать псевдоним %s: %w"
@@ -3645,7 +3645,7 @@ msgid "Failed to list bitmaps: %w"
 msgstr "Не удалось запросить дамп: %w"
 
 #: cmd/incus/low_level.go:321 cmd/incus/port_forward.go:114
-#: cmd/incus/storage_volume.go:2665 cmd/incus/utils.go:626
+#: cmd/incus/storage_volume.go:2665 cmd/incus/utils.go:649
 #, c-format
 msgid "Failed to listen for connection: %w"
 msgstr "Не удалось запустить принятие соединений: %w"
@@ -3705,12 +3705,12 @@ msgstr "Не удалось прочитать из файла: %w"
 msgid "Failed to read from stdin: %w"
 msgstr "Не удалось прочитать из стандартного ввода: %w"
 
-#: cmd/incus/copy.go:412
+#: cmd/incus/copy.go:393
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr "Не удалось обновить целевой экземпляр '%s': %v"
 
-#: cmd/incus/image.go:297 cmd/incus/utils.go:211
+#: cmd/incus/image.go:295 cmd/incus/utils.go:234
 #, c-format
 msgid "Failed to remove alias %s: %w"
 msgstr "Не удалось удалить псевдоним %s: %w"
@@ -3839,7 +3839,7 @@ msgstr "Быстрый режим (аналогично --columns=nsacPt)"
 msgid "Fetch instance backup file: %w"
 msgstr "Извлечь файл резервной копии экземпляра: %w"
 
-#: cmd/incus/image.go:979
+#: cmd/incus/image.go:977
 #, c-format
 msgid "Fingerprint: %s"
 msgstr "Отпечаток: %s"
@@ -3985,7 +3985,7 @@ msgstr ""
 #: cmd/incus/admin_sql.go:58 cmd/incus/alias.go:118 cmd/incus/cluster.go:173
 #: cmd/incus/cluster_group.go:444 cmd/incus/config_template.go:272
 #: cmd/incus/config_trust.go:404 cmd/incus/config_trust.go:598
-#: cmd/incus/image.go:1086 cmd/incus/image_alias.go:210 cmd/incus/list.go:155
+#: cmd/incus/image.go:1084 cmd/incus/image_alias.go:210 cmd/incus/list.go:155
 #: cmd/incus/low_level.go:720 cmd/incus/low_level.go:1645
 #: cmd/incus/network.go:1055 cmd/incus/network.go:1256
 #: cmd/incus/network_acl.go:104 cmd/incus/network_allocations.go:71
@@ -4120,11 +4120,11 @@ msgstr ""
 "Это полезно для рабочих процессов дистанционной аутентификации, когда токен "
 "передается на другой сервер Incus."
 
-#: cmd/incus/image.go:1770
+#: cmd/incus/image.go:1768
 msgid "Generate a metadata tarball"
 msgstr "Сгенерировать архив с метаданными"
 
-#: cmd/incus/image.go:1772
+#: cmd/incus/image.go:1770
 msgid ""
 "Generate a metadata tarball\n"
 "\n"
@@ -4175,7 +4175,7 @@ msgstr "Получить текущий статус балансировщик�
 msgid "Get current load-balancer status"
 msgstr "Получить текущее состояние балансировщика нагрузки"
 
-#: cmd/incus/image.go:1565 cmd/incus/image.go:1566
+#: cmd/incus/image.go:1563 cmd/incus/image.go:1564
 msgid "Get image properties"
 msgstr "Получить свойства образа"
 
@@ -4391,22 +4391,22 @@ msgstr "Имя хоста"
 msgid "Hugepages:\n"
 msgstr "Большие страницы:\n"
 
-#: cmd/incus/utils.go:726
+#: cmd/incus/utils.go:749
 #, c-format
 msgid "I/O copy from SSH to instance failed: %v"
 msgstr "Ошибка ввода-вывода при копировании данных из SSH в экземпляр: %v"
 
-#: cmd/incus/utils.go:715
+#: cmd/incus/utils.go:738
 #, c-format
 msgid "I/O copy from instance to SSH failed: %v"
 msgstr "Ошибка ввода-вывода при копировании из экземпляра в SSH: %v"
 
-#: cmd/incus/utils.go:547
+#: cmd/incus/utils.go:570
 #, c-format
 msgid "I/O copy from instance to sshfs failed: %v"
 msgstr "Ошибка ввода-вывода при копировании из экземпляра в sshfs: %v"
 
-#: cmd/incus/utils.go:557
+#: cmd/incus/utils.go:580
 #, c-format
 msgid "I/O copy from sshfs to instance failed: %v"
 msgstr "Ошибка ввода-вывода при копировании из sshfs в экземпляр: %v"
@@ -4508,7 +4508,7 @@ msgstr ""
 "Если команда корректна, вместо её выполнения объяснить её обработанные "
 "аргументы"
 
-#: cmd/incus/image.go:708 cmd/incus/publish.go:46
+#: cmd/incus/image.go:706 cmd/incus/publish.go:46
 msgid "If the image alias already exists, delete and create a new one"
 msgstr "Если псевдоним образа уже существует, удалить его и создать новый"
 
@@ -4554,11 +4554,11 @@ msgstr ""
 msgid "Image alias description"
 msgstr "Описание псевдонима образа"
 
-#: cmd/incus/image.go:1481
+#: cmd/incus/image.go:1479
 msgid "Image already up to date."
 msgstr "Образ уже обновлен."
 
-#: cmd/incus/image.go:327
+#: cmd/incus/image.go:325
 msgid "Image copied successfully!"
 msgstr "Образ успешно скопирован!"
 
@@ -4566,7 +4566,7 @@ msgstr "Образ успешно скопирован!"
 msgid "Image expiration date (format: rfc3339)"
 msgstr "Срок действия образа (формат: rfc3339)"
 
-#: cmd/incus/image.go:676
+#: cmd/incus/image.go:674
 msgid "Image exported successfully!"
 msgstr "Образ успешно экспортирован!"
 
@@ -4574,12 +4574,12 @@ msgstr "Образ успешно экспортирован!"
 msgid "Image format"
 msgstr "Формат образа"
 
-#: cmd/incus/image.go:872
+#: cmd/incus/image.go:870
 #, c-format
 msgid "Image imported with fingerprint: %s"
 msgstr "Импортирован образ с отпечатком: %s"
 
-#: cmd/incus/image.go:1479
+#: cmd/incus/image.go:1477
 msgid "Image refreshed successfully!"
 msgstr "Образ успешно обновлен!"
 
@@ -4608,7 +4608,7 @@ msgstr "Импорт пользовательских томов хранени�
 msgid "Import custom storage volumes."
 msgstr "Импортируйте пользовательские тома хранилища."
 
-#: cmd/incus/image.go:701
+#: cmd/incus/image.go:699
 msgid ""
 "Import image into the image store\n"
 "\n"
@@ -4618,7 +4618,7 @@ msgstr ""
 "\n"
 "Импорт директорий доступен только в Linux и должен выполняться от имени root."
 
-#: cmd/incus/image.go:700
+#: cmd/incus/image.go:698
 msgid "Import images into the image store"
 msgstr "Импортировать образы в хранилище образов"
 
@@ -4729,11 +4729,11 @@ msgstr "Только экземпляр"
 msgid "Instance description"
 msgstr "описание экземпляра"
 
-#: cmd/incus/utils.go:549
+#: cmd/incus/utils.go:572
 msgid "Instance disconnected"
 msgstr "Экземпляр отсоединён"
 
-#: cmd/incus/utils.go:717
+#: cmd/incus/utils.go:740
 #, c-format
 msgid "Instance disconnected for client %q"
 msgstr "Клиент %q отключен от экземпляра"
@@ -4984,12 +4984,12 @@ msgstr "РАЗМЕЩЕНО"
 msgid "Last Used: %s"
 msgstr "Последнее использование: %s"
 
-#: cmd/incus/image.go:999
+#: cmd/incus/image.go:997
 #, c-format
 msgid "Last used: %s"
 msgstr "Последнее использование: %s"
 
-#: cmd/incus/image.go:1001
+#: cmd/incus/image.go:999
 msgid "Last used: never"
 msgstr "никогда не использовался"
 
@@ -5767,11 +5767,11 @@ msgstr ""
 "  t - Тип\n"
 "  d - Описание"
 
-#: cmd/incus/image.go:1056
+#: cmd/incus/image.go:1054
 msgid "List images"
 msgstr "Вывести образы"
 
-#: cmd/incus/image.go:1057
+#: cmd/incus/image.go:1055
 #, fuzzy
 msgid ""
 "List images\n"
@@ -6692,12 +6692,12 @@ msgstr "Логический маршрутизатор"
 msgid "Logical switch"
 msgstr "Логический коммутатор"
 
-#: cmd/incus/utils.go:632
+#: cmd/incus/utils.go:655
 #, c-format
 msgid "Login with username %q and password %q"
 msgstr "Войдите в систему, используя имя пользователя %q и пароль %q"
 
-#: cmd/incus/utils.go:634
+#: cmd/incus/utils.go:657
 msgid "Login without username and password"
 msgstr "Вход без имени пользователя и пароля"
 
@@ -6793,7 +6793,7 @@ msgstr "MTU: %d"
 msgid "Maintain remote connection for faster commands"
 msgstr "Поддерживать удалённое соединение для более быстрой обработки команд"
 
-#: cmd/incus/image.go:177 cmd/incus/image.go:707
+#: cmd/incus/image.go:177 cmd/incus/image.go:705
 msgid "Make image public"
 msgstr "Опубликовать образ"
 
@@ -7101,12 +7101,12 @@ msgstr "Использование памяти:"
 msgid "Memory:"
 msgstr "Память:"
 
-#: cmd/incus/move.go:405
+#: cmd/incus/move.go:402
 #, c-format
 msgid "Migration API failure: %w"
 msgstr "Сбой API миграции: %w"
 
-#: cmd/incus/move.go:424
+#: cmd/incus/move.go:421
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr "Операция миграции завершилась с ошибкой: %w"
@@ -7258,7 +7258,7 @@ msgid "Multiple rules match. Use --force to remove them all"
 msgstr ""
 "Найдено несколько правил. Используйте параметр --force для удаления их всех"
 
-#: cmd/incus/image.go:732
+#: cmd/incus/image.go:730
 msgid "Must run as root to import from directory"
 msgstr ""
 "Для импорта из директории необходимо запустить программу с правами root"
@@ -7613,7 +7613,7 @@ msgstr "Никогда не переходить по символическим
 msgid "New alias to define at target (may be passed multiple times)"
 msgstr "Новый псевдоним для заданной цели"
 
-#: cmd/incus/image.go:181 cmd/incus/image.go:709
+#: cmd/incus/image.go:181 cmd/incus/image.go:707
 #, fuzzy
 msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr "Новые псевдонимы для добавления к образу"
@@ -7670,7 +7670,7 @@ msgstr "Соответствующих бэкендов не найдено"
 msgid "No matching client found"
 msgstr "Соответствующих бэкендов не найдено"
 
-#: cmd/incus/image.go:1395
+#: cmd/incus/image.go:1393
 #, fuzzy
 msgid "No matching image found"
 msgstr "Соответствующих бэкендов не найдено"
@@ -7778,7 +7778,7 @@ msgid "Only https URLs are supported for oci and simplestreams"
 msgstr ""
 "Для OCI и SimpleStream поддерживаются только URL-адреса по протоколу HTTPS"
 
-#: cmd/incus/image.go:768
+#: cmd/incus/image.go:766
 msgid "Only https:// is supported for remote image import"
 msgstr ""
 "Для импорта образа с другого сервера поддерживается только протокол https://"
@@ -7880,7 +7880,7 @@ msgstr "ПРОЦЕССЫ"
 msgid "PROFILES"
 msgstr "ПРОФИЛИ"
 
-#: cmd/incus/image.go:1115 cmd/incus/list.go:546 cmd/incus/network.go:1080
+#: cmd/incus/image.go:1113 cmd/incus/list.go:546 cmd/incus/network.go:1080
 #: cmd/incus/network_acl.go:168 cmd/incus/network_address_set.go:161
 #: cmd/incus/network_zone.go:144 cmd/incus/profile.go:735
 #: cmd/incus/storage_bucket.go:482 cmd/incus/storage_volume.go:1649
@@ -7896,7 +7896,7 @@ msgstr "ПРОЕКТЫ"
 msgid "PROTOCOL"
 msgstr "ПРОТОКОЛ"
 
-#: cmd/incus/image.go:1120 cmd/incus/remote.go:1330
+#: cmd/incus/image.go:1118 cmd/incus/remote.go:1330
 msgid "PUBLIC"
 msgstr "ПУБЛИЧНЫЙ"
 
@@ -7918,7 +7918,7 @@ msgstr "Разделы:"
 msgid "Password for %s: "
 msgstr "Пароль для %s: "
 
-#: cmd/incus/utils.go:603
+#: cmd/incus/utils.go:626
 #, c-format
 msgid "Password rejected for %q"
 msgstr "Пароль отклонен для %q"
@@ -8032,14 +8032,14 @@ msgstr "Нажмите 's' + ENTER, для изменения метода со�
 msgid "Press CTRL-C to exit"
 msgstr "Нажмите CTRL-C для выхода"
 
-#: cmd/incus/utils.go:527
+#: cmd/incus/utils.go:550
 msgid "Press ctrl+c to finish"
 msgstr "Нажмите Ctrl+C для завершения"
 
 #: cmd/incus/cluster.go:946 cmd/incus/cluster_group.go:377
 #: cmd/incus/config.go:270 cmd/incus/config.go:345
 #: cmd/incus/config_metadata.go:149 cmd/incus/config_template.go:234
-#: cmd/incus/config_trust.go:333 cmd/incus/image.go:493
+#: cmd/incus/config_trust.go:333 cmd/incus/image.go:491
 #: cmd/incus/low_level.go:575 cmd/incus/network.go:767
 #: cmd/incus/network_acl.go:672 cmd/incus/network_address_set.go:526
 #: cmd/incus/network_forward.go:730 cmd/incus/network_integration.go:298
@@ -8160,11 +8160,11 @@ msgstr "Профиль, применяемый к целевому экземп�
 msgid "Profiles %s applied to %s"
 msgstr "Профили %s применены к %s"
 
-#: cmd/incus/image.go:1031
+#: cmd/incus/image.go:1029
 msgid "Profiles:"
 msgstr "Профили:"
 
-#: cmd/incus/image.go:1029
+#: cmd/incus/image.go:1027
 msgid "Profiles: "
 msgstr "Профили: "
 
@@ -8191,15 +8191,15 @@ msgstr "Описание проекта"
 msgid "Project to use for the remote"
 msgstr "Проект для дистанционного сервера"
 
-#: cmd/incus/image.go:1004
+#: cmd/incus/image.go:1002
 msgid "Properties:"
 msgstr "Свойства:"
 
-#: cmd/incus/image.go:1610
+#: cmd/incus/image.go:1608
 msgid "Property not found"
 msgstr "Свойство не найдено"
 
-#: cmd/incus/image.go:1024
+#: cmd/incus/image.go:1022
 #, c-format
 msgid "Protocol: %s"
 msgstr "Протокол: %s"
@@ -8217,7 +8217,7 @@ msgstr "Таймаут прокси (выходит, когда нет соед�
 msgid "Public image server"
 msgstr "Публичный сервер образов"
 
-#: cmd/incus/image.go:983
+#: cmd/incus/image.go:981
 #, c-format
 msgid "Public: %s"
 msgstr "Опубликован: %s"
@@ -8263,7 +8263,7 @@ msgstr "Отправка %s в %s: %%s"
 msgid "Query path must start with /"
 msgstr "Путь запроса должен начаться с /"
 
-#: cmd/incus/image.go:534 cmd/incus/image.go:919 cmd/incus/image.go:1504
+#: cmd/incus/image.go:532 cmd/incus/image.go:917 cmd/incus/image.go:1502
 msgid "Query virtual machine images"
 msgstr "Запрос образов виртуальных машин"
 
@@ -8356,16 +8356,16 @@ msgstr "Рекурсивно передать файлы"
 msgid "Refresh and update the existing storage volume copies"
 msgstr "Обновить существующие копии томов хранения"
 
-#: cmd/incus/image.go:1424 cmd/incus/image.go:1425
+#: cmd/incus/image.go:1422 cmd/incus/image.go:1423
 msgid "Refresh images"
 msgstr "Обновить образы"
 
-#: cmd/incus/copy.go:463
+#: cmd/incus/copy.go:458
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "Обновление экземпляра: %s"
 
-#: cmd/incus/image.go:1448
+#: cmd/incus/image.go:1446
 #, c-format
 msgid "Refreshing the image: %s"
 msgstr "обновление образа: %s"
@@ -8648,10 +8648,12 @@ msgid ""
 msgstr ""
 
 #: cmd/incus/snapshot.go:527
+#, fuzzy
 msgid ""
 "Restore instance from snapshots\n"
 "\n"
-"If --stateful is passed, then the running state will be restored too.\n"
+"If --stateful is passed, then the running state will be restored too (the "
+"snapshot must be stateful).\n"
 "If --diskonly is passed, then only the disk will be restored."
 msgstr ""
 "Восстановление экземпляра из моментальных снимков\n"
@@ -8748,7 +8750,7 @@ msgstr "Запустить во всех проектах"
 msgid "SEVERITY"
 msgstr "ВАЖНОСТЬ"
 
-#: cmd/incus/image.go:1121
+#: cmd/incus/image.go:1119
 msgid "SIZE"
 msgstr "РАЗМЕР"
 
@@ -8769,17 +8771,17 @@ msgstr "ИСТОЧНИК"
 msgid "SR-IOV information:"
 msgstr "SR-IOV информация:"
 
-#: cmd/incus/utils.go:629
+#: cmd/incus/utils.go:652
 #, c-format
 msgid "SSH SFTP listening on %v"
 msgstr "SSH SFTP ожидает соединений на %v"
 
-#: cmd/incus/utils.go:646
+#: cmd/incus/utils.go:669
 #, c-format
 msgid "SSH client connected %q"
 msgstr "SSH-клиент подключен %q"
 
-#: cmd/incus/utils.go:647
+#: cmd/incus/utils.go:670
 #, c-format
 msgid "SSH client disconnected %q"
 msgstr "SSH-клиент отключен %q"
@@ -8900,7 +8902,7 @@ msgstr "Протокол сервера (incus, oci или simplestreams)"
 msgid "Server version: %s\n"
 msgstr "Версия сервера: %s\n"
 
-#: cmd/incus/image.go:1023
+#: cmd/incus/image.go:1021
 #, c-format
 msgid "Server: %s"
 msgstr "Сервер: %s"
@@ -8958,7 +8960,7 @@ msgstr ""
 "ключ конфигурации с помощью команды:\n"
 "    incus profile device set [<remote>:]<profile> <device> <key> <value>"
 
-#: cmd/incus/image.go:1628 cmd/incus/image.go:1629
+#: cmd/incus/image.go:1626 cmd/incus/image.go:1627
 msgid "Set image properties"
 msgstr "Задать свойства образа"
 
@@ -9413,7 +9415,7 @@ msgstr "Показать события из всех проектов"
 msgid "Show full device configuration"
 msgstr "Показать полную конфигурацию устройства"
 
-#: cmd/incus/image.go:1501 cmd/incus/image.go:1502
+#: cmd/incus/image.go:1499 cmd/incus/image.go:1500
 msgid "Show image properties"
 msgstr "Показать свойства образа"
 
@@ -9608,7 +9610,7 @@ msgstr "Показать настройки доверия"
 msgid "Show useful information about a cluster member"
 msgstr "Показать полезную информацию об участнике кластера"
 
-#: cmd/incus/image.go:914 cmd/incus/image.go:915
+#: cmd/incus/image.go:912 cmd/incus/image.go:913
 msgid "Show useful information about images"
 msgstr "Показать полезную информацию о образах"
 
@@ -9624,7 +9626,7 @@ msgstr "Показать предупреждения"
 msgid "Size in GiB of the new loop device"
 msgstr "Размер нового loop устройства в ГиБ"
 
-#: cmd/incus/image.go:980
+#: cmd/incus/image.go:978
 #, c-format
 msgid "Size: %.2fMiB"
 msgstr "Размер: %.2fМиБ"
@@ -9683,7 +9685,7 @@ msgstr ""
 "Источник пула хранения (блочное устройство, группа томов, набор данных, "
 "путь, ... если применимо):"
 
-#: cmd/incus/image.go:1022
+#: cmd/incus/image.go:1020
 msgid "Source:"
 msgstr "Источник:"
 
@@ -9917,7 +9919,7 @@ msgstr "ТОКЕН"
 msgid "TPM devices:"
 msgstr "PCI-устройства:"
 
-#: cmd/incus/config_trust.go:418 cmd/incus/image.go:1122
+#: cmd/incus/config_trust.go:418 cmd/incus/image.go:1120
 #: cmd/incus/image_alias.go:250 cmd/incus/list.go:559
 #: cmd/incus/low_level.go:1676 cmd/incus/network.go:1082
 #: cmd/incus/network.go:1283 cmd/incus/network_allocations.go:89
@@ -10259,14 +10261,14 @@ msgstr "Сервер не реализует новый API ресурсов v2"
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr "Сервер не реализует новый API ресурсов v2"
 
-#: cmd/incus/copy.go:390
+#: cmd/incus/copy.go:371
 msgid ""
 "The source may have handed its running state over to the target. Check both "
 "servers before recovery. Before starting or resuming a stopped or paused "
 "source, make sure the target is not running the instance."
 msgstr ""
 
-#: cmd/incus/copy.go:307
+#: cmd/incus/copy.go:299
 msgid ""
 "The source server does not support stopping the source after the hand-over. "
 "Both instances may run until the source is stopped; an interrupted or failed "
@@ -10364,7 +10366,7 @@ msgstr "Потоки:"
 msgid "Time to wait for the instance to shutdown cleanly"
 msgstr "Время ожидания корректного завершения работы экземпляра"
 
-#: cmd/incus/image.go:984
+#: cmd/incus/image.go:982
 msgid "Timestamps:"
 msgstr "Временные метки:"
 
@@ -10428,12 +10430,12 @@ msgid ""
 "instance"
 msgstr ""
 
-#: cmd/incus/image.go:780
+#: cmd/incus/image.go:778
 #, c-format
 msgid "Transferring image: %s"
 msgstr "Передача образа: %s"
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:202
+#: cmd/incus/copy.go:362 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "Передача экземпляра: %s"
@@ -10474,7 +10476,7 @@ msgstr ""
 msgid "Type of peer (local or remote)"
 msgstr "Тип точки обмена трафиком (локальная или дистанционная)"
 
-#: cmd/incus/image.go:982 cmd/incus/info.go:293 cmd/incus/info.go:454
+#: cmd/incus/image.go:980 cmd/incus/info.go:293 cmd/incus/info.go:454
 #: cmd/incus/info.go:465 cmd/incus/info.go:689 cmd/incus/network.go:926
 #: cmd/incus/storage_volume.go:1364
 #, c-format
@@ -10495,7 +10497,7 @@ msgstr "Профиль %s удален"
 msgid "UNLIMITED"
 msgstr "НЕОГРАНИЧЕННО"
 
-#: cmd/incus/image.go:1123
+#: cmd/incus/image.go:1121
 msgid "UPLOAD DATE"
 msgstr "ДАТА ВЫГРУЗКИ"
 
@@ -10586,7 +10588,7 @@ msgstr "Дистанционный сервер недоступен"
 msgid "Unexpected input size"
 msgstr "неожиданно %s"
 
-#: cmd/incus/utils.go:806
+#: cmd/incus/utils.go:829
 #, c-format
 msgid "Unexpected mode %s; expected a “-”, “+” or “=” modifier"
 msgstr ""
@@ -10606,18 +10608,18 @@ msgstr "Неизвестный тип вывода %q"
 msgid "Unknown certificate type %q"
 msgstr "Неизвестный тип сертификата %q"
 
-#: cmd/incus/utils.go:669
+#: cmd/incus/utils.go:692
 #, c-format
 msgid "Unknown channel type for client %q: %s"
 msgstr "Неизвестный тип канала связи для клиента %q: %s"
 
-#: cmd/incus/utils.go:868
+#: cmd/incus/utils.go:891
 #, c-format
 msgid ""
 "Unknown character %c in %s; expected one of “r”, “w”, “x”, “X”, “s” or “t”"
 msgstr ""
 
-#: cmd/incus/utils.go:801
+#: cmd/incus/utils.go:824
 #, c-format
 msgid ""
 "Unknown character %c in %s; expected one of “u”, “g”, “o”, “a”, “-”, “+” or "
@@ -10626,7 +10628,7 @@ msgstr ""
 
 #: cmd/incus/cluster.go:219 cmd/incus/cluster.go:1169
 #: cmd/incus/cluster_group.go:483 cmd/incus/config_trust.go:440
-#: cmd/incus/config_trust.go:630 cmd/incus/image.go:1154
+#: cmd/incus/config_trust.go:630 cmd/incus/image.go:1152
 #: cmd/incus/image_alias.go:266 cmd/incus/list.go:620
 #: cmd/incus/low_level.go:759 cmd/incus/low_level.go:1690
 #: cmd/incus/network.go:1107 cmd/incus/network.go:1301
@@ -10702,7 +10704,7 @@ msgstr ""
 msgid "Unset device configuration keys"
 msgstr "Убрать параметры конфигурации устройства"
 
-#: cmd/incus/image.go:1692 cmd/incus/image.go:1693
+#: cmd/incus/image.go:1690 cmd/incus/image.go:1691
 msgid "Unset image properties"
 msgstr "Убрать свойства образа"
 
@@ -10928,7 +10930,7 @@ msgstr "Обновить целевой профиль из источника, 
 msgid "Updated interval to %v"
 msgstr "Обновленный интервал %v"
 
-#: cmd/incus/image.go:990
+#: cmd/incus/image.go:988
 #, c-format
 msgid "Uploaded: %s"
 msgstr "Выгружено: %s"
@@ -11198,9 +11200,10 @@ msgid "Whether or not to restore the instance's disk only"
 msgstr "Восстанавливать ли только диск экземпляра"
 
 #: cmd/incus/snapshot.go:538
+#, fuzzy
 msgid ""
-"Whether or not to restore the instance's running state from snapshot (if "
-"available)"
+"Whether or not to restore the instance's running state from snapshot "
+"(requires a stateful snapshot)"
 msgstr ""
 "Восстанавливать ли исполняемое состояние экземпляра из снимка (при наличии в "
 "снимке состояние)"
@@ -11423,7 +11426,7 @@ msgstr "устройство"
 msgid "directory"
 msgstr "директория"
 
-#: cmd/incus/image.go:969
+#: cmd/incus/image.go:967
 msgid "disabled"
 msgstr "отключено"
 
@@ -11431,7 +11434,7 @@ msgstr "отключено"
 msgid "driver"
 msgstr "драйвер"
 
-#: cmd/incus/image.go:971
+#: cmd/incus/image.go:969
 msgid "enabled"
 msgstr "включено"
 
@@ -11739,7 +11742,7 @@ msgstr ""
 "    Прочитать \"Hello world\" из стандартного ввода и записать его в /root/"
 "test в экземпляре \"foo\"."
 
-#: cmd/incus/image.go:401
+#: cmd/incus/image.go:399
 msgid ""
 "incus image edit <image>\n"
 "    Launch a text editor to edit the properties\n"
@@ -12600,8 +12603,8 @@ msgstr "сеть или сетевая интеграция"
 msgid "new %s name"
 msgstr "новое название %s"
 
-#: cmd/incus/config_trust.go:487 cmd/incus/image.go:959 cmd/incus/image.go:964
-#: cmd/incus/image.go:1196
+#: cmd/incus/config_trust.go:487 cmd/incus/image.go:957 cmd/incus/image.go:962
+#: cmd/incus/image.go:1194
 msgid "no"
 msgstr "нет"
 
@@ -12683,7 +12686,7 @@ msgstr "сервер"
 msgid "role"
 msgstr "роль"
 
-#: cmd/incus/image.go:695
+#: cmd/incus/image.go:693
 msgid "rootfs tarball"
 msgstr "архив корневой ФС"
 
@@ -12695,11 +12698,11 @@ msgstr "моментальный снимок"
 msgid "space used"
 msgstr "использованное пространство"
 
-#: cmd/incus/utils.go:567
+#: cmd/incus/utils.go:590
 msgid "sshfs has stopped"
 msgstr "sshfs остановлен"
 
-#: cmd/incus/utils.go:526
+#: cmd/incus/utils.go:549
 #, c-format
 msgid "sshfs mounting %q on %q"
 msgstr "sshfs монтирует %q в %q"
@@ -12793,8 +12796,8 @@ msgid "y"
 msgstr "да (y)"
 
 #: cmd/incus/cluster.go:731 cmd/incus/config_trust.go:484
-#: cmd/incus/delete.go:56 cmd/incus/image.go:961 cmd/incus/image.go:966
-#: cmd/incus/image.go:1193 cmd/incus/project.go:225 cmd/incus/snapshot.go:280
+#: cmd/incus/delete.go:56 cmd/incus/image.go:959 cmd/incus/image.go:964
+#: cmd/incus/image.go:1191 cmd/incus/project.go:225 cmd/incus/snapshot.go:280
 msgid "yes"
 msgstr "да"
 

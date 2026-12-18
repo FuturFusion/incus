@@ -1714,6 +1714,33 @@ func DependentVolumesMatchMigrationType(s *state.State, header *migration.Migrat
 	return dependentVolumes, nil
 }
 
+// DeleteDependentVolumesFromMigration rolls back dependent volumes created by a completed non-refresh storage receive.
+func DeleteDependentVolumesFromMigration(s *state.State, inst instance.Instance, volumes []localMigration.DependentVolumeArgs) {
+	if len(volumes) == 0 {
+		return
+	}
+
+	projectName := inst.Project().Name
+	instanceName := inst.Name()
+
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, projectName, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		logger.Warn("Failed resolving the storage project of the dependent volumes of a failed migration", logger.Ctx{"project": projectName, "instance": instanceName, "err": err})
+		return
+	}
+
+	for _, vol := range volumes {
+		pool, err := LoadByName(s, vol.Pool)
+		if err == nil {
+			err = pool.DeleteCustomVolume(storageProjectName, vol.Name, nil)
+		}
+
+		if err != nil {
+			logger.Warn("Failed deleting dependent volume after a failed migration", logger.Ctx{"project": projectName, "instance": instanceName, "storageProject": storageProjectName, "pool": vol.Pool, "volume": vol.Name, "err": err})
+		}
+	}
+}
+
 // ShouldMigrateDependentVolume returns true if the dependent volume
 // needs to be migrated for this instance. Returns false if migration
 // can be skipped (e.g., on shared storage within the same cluster).

@@ -527,7 +527,7 @@ func (c *cmdSnapshotRestore) command() *cobra.Command {
 	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Restore instance from snapshots
 
-If --stateful is passed, then the running state will be restored too.
+If --stateful is passed, then the running state will be restored too (the snapshot must be stateful).
 If --diskonly is passed, then only the disk will be restored.`,
 	))
 	cmd.Example = cli.FormatSection("", i18n.G(
@@ -535,7 +535,7 @@ If --diskonly is passed, then only the disk will be restored.`,
     Restore instance u1 to snapshot snap0`,
 	))
 
-	cli.AddBoolFlag(cmd.Flags(), &c.flagStateful, "stateful", i18n.G("Whether or not to restore the instance's running state from snapshot (if available)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagStateful, "stateful", i18n.G("Whether or not to restore the instance's running state from snapshot (requires a stateful snapshot)"))
 	cli.AddBoolFlag(cmd.Flags(), &c.flagDiskOnly, "diskonly", i18n.G("Whether or not to restore the instance's disk only"))
 
 	cmd.RunE = c.run

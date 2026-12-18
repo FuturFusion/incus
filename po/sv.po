@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: incus\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-06 00:10+0000\n"
+"POT-Creation-Date: 2026-12-07 04:18+0000\n"
 "PO-Revision-Date: 2026-04-21 03:01+0000\n"
 "Last-Translator: Anonymous <noreply@weblate.org>\n"
 "Language-Team: Swedish <https://hosted.weblate.org/projects/incus/cli/sv/>\n"
@@ -182,7 +182,7 @@ msgstr ""
 "###\n"
 "### Observera att namnet visas men inte kan ändras"
 
-#: cmd/incus/image.go:423
+#: cmd/incus/image.go:421
 msgid ""
 "### This is a YAML representation of the image properties.\n"
 "### Any line starting with a '# will be ignored.\n"
@@ -653,7 +653,7 @@ msgstr "%q är inte en IP-adress"
 msgid "%s %q on pool %q in project %q (includes %d snapshots)"
 msgstr "%s %q på pool %q i projekt %q (inkluderar %d snapshots)"
 
-#: cmd/incus/image.go:1167
+#: cmd/incus/image.go:1165
 #, c-format
 msgid "%s (%d more)"
 msgstr "%s (%d fler)"
@@ -893,11 +893,11 @@ msgstr "ADRESS"
 msgid "ADDRESSES"
 msgstr "ADRESSER"
 
-#: cmd/incus/alias.go:155 cmd/incus/image.go:1118 cmd/incus/image_alias.go:248
+#: cmd/incus/alias.go:155 cmd/incus/image.go:1116 cmd/incus/image_alias.go:248
 msgid "ALIAS"
 msgstr "ALIAS"
 
-#: cmd/incus/image.go:1119
+#: cmd/incus/image.go:1117
 msgid "ALIASES"
 msgstr "ALIASER"
 
@@ -909,7 +909,7 @@ msgstr "API-sökväg"
 msgid "APP"
 msgstr "APP"
 
-#: cmd/incus/cluster.go:200 cmd/incus/image.go:1113 cmd/incus/list.go:541
+#: cmd/incus/cluster.go:200 cmd/incus/image.go:1111 cmd/incus/list.go:541
 msgid "ARCHITECTURE"
 msgstr "ARKITEKTUR"
 
@@ -1132,7 +1132,7 @@ msgstr "Alias %s finns redan"
 msgid "Alias %s doesn't exist"
 msgstr "Alias %s finns inte"
 
-#: cmd/incus/image.go:1025
+#: cmd/incus/image.go:1023
 #, c-format
 msgid "Alias: %s"
 msgstr "Alias: %s"
@@ -1142,7 +1142,7 @@ msgstr "Alias: %s"
 msgid "Aliases already exists: %s"
 msgstr "Alias finns redan: %s"
 
-#: cmd/incus/image.go:1009 cmd/incus/color/color.go:39
+#: cmd/incus/image.go:1007 cmd/incus/color/color.go:39
 msgid "Aliases:"
 msgstr "Alias:"
 
@@ -1179,7 +1179,7 @@ msgstr ""
 msgid "An instance path is required for %s"
 msgstr "En instanssökväg krävs för %s"
 
-#: cmd/incus/image.go:981 cmd/incus/info.go:523 cmd/incus/info.go:527
+#: cmd/incus/image.go:979 cmd/incus/info.go:523 cmd/incus/info.go:527
 #: cmd/incus/info.go:691
 #, c-format
 msgid "Architecture: %s"
@@ -1204,7 +1204,7 @@ msgstr ""
 msgid "As neither could be found, the raw SPICE socket can be found at:"
 msgstr "Eftersom ingen av dem kunde hittas, finns den råa SPICE-sockeln på:"
 
-#: cmd/incus/create.go:343 cmd/incus/rebuild.go:100
+#: cmd/incus/create.go:343 cmd/incus/rebuild.go:103
 msgid "Asked for a VM but image is of type container"
 msgstr "Begärde en VM men bilden är av typen container"
 
@@ -1272,7 +1272,7 @@ msgstr "Automatisk förhandling: %v"
 msgid "Auto update is only available in pull mode"
 msgstr "Automatisk uppdatering är endast tillgänglig i pull-läge"
 
-#: cmd/incus/image.go:1019
+#: cmd/incus/image.go:1017
 #, c-format
 msgid "Auto update: %s"
 msgstr "Automatisk uppdatering: %s"
@@ -1335,7 +1335,7 @@ msgstr "Säkerhetskopian exporterades utan problem!"
 msgid "Backups:"
 msgstr "Säkerhetskopior:"
 
-#: cmd/incus/utils.go:134
+#: cmd/incus/utils.go:135
 #, c-format
 msgid "Bad device override syntax, expecting <device>,<key>=<value>: %s"
 msgstr ""
@@ -1458,7 +1458,7 @@ msgstr "SKAPAD"
 msgid "CUDA Version: %v"
 msgstr "CUDA-version: %v"
 
-#: cmd/incus/image.go:1018
+#: cmd/incus/image.go:1016
 #, c-format
 msgid "Cached: %s"
 msgstr "Cachad: %s"
@@ -1503,12 +1503,12 @@ msgstr "Kan inte utföra lokal namnändring utan nytt instansnamn"
 msgid "Can't perform local rename without a new instance name"
 msgstr "Kan inte utföra lokal namnändring utan nytt instansnamn"
 
-#: cmd/incus/utils.go:344
+#: cmd/incus/utils.go:367
 #, c-format
 msgid "Can't read from environment file: %w"
 msgstr "Kan inte läsa från miljöfil: %w"
 
-#: cmd/incus/utils.go:311
+#: cmd/incus/utils.go:334
 #, c-format
 msgid "Can't read from stdin: %w"
 msgstr "Kan inte läsa från stdin: %w"
@@ -1581,7 +1581,7 @@ msgstr ""
 msgid "Cannot parse this --override-boot value"
 msgstr ""
 
-#: cmd/incus/utils.go:306
+#: cmd/incus/utils.go:329
 msgid "Cannot read the stdin twice"
 msgstr "Kan inte läsa stdin två gånger"
 
@@ -1782,7 +1782,7 @@ msgstr "Klustering aktiverad"
 
 #: cmd/incus/cluster.go:172 cmd/incus/cluster.go:1134
 #: cmd/incus/cluster_group.go:443 cmd/incus/config_trust.go:403
-#: cmd/incus/config_trust.go:599 cmd/incus/image.go:1085
+#: cmd/incus/config_trust.go:599 cmd/incus/image.go:1083
 #: cmd/incus/image_alias.go:211 cmd/incus/list.go:154
 #: cmd/incus/low_level.go:721 cmd/incus/low_level.go:1646
 #: cmd/incus/network.go:1054 cmd/incus/network.go:1257
@@ -1870,7 +1870,7 @@ msgstr "Konfigurationsflaggan ska ha formatet NYCKEL=VÄRDE"
 #: cmd/incus/cluster.go:945 cmd/incus/cluster_group.go:376
 #: cmd/incus/config.go:269 cmd/incus/config.go:344
 #: cmd/incus/config_metadata.go:148 cmd/incus/config_trust.go:332
-#: cmd/incus/image.go:492 cmd/incus/network.go:766 cmd/incus/network_acl.go:671
+#: cmd/incus/image.go:490 cmd/incus/network.go:766 cmd/incus/network_acl.go:671
 #: cmd/incus/network_address_set.go:525 cmd/incus/network_forward.go:729
 #: cmd/incus/network_integration.go:297 cmd/incus/network_load_balancer.go:709
 #: cmd/incus/network_peer.go:732 cmd/incus/network_zone.go:674
@@ -2010,7 +2010,7 @@ msgstr "Kopiera till ett annat projekt än källan"
 msgid "Copy virtual machine images"
 msgstr "Kopiera virtuella maskinbilder"
 
-#: cmd/incus/image.go:310
+#: cmd/incus/image.go:308
 #, c-format
 msgid "Copying the image: %s"
 msgstr "Kopiera bilden: %s"
@@ -2247,7 +2247,7 @@ msgstr "Skapa nya anpassade lagringsvolymer"
 msgid "Create the instance with no profiles applied"
 msgstr "Skapa instansen utan att tillämpa några profiler"
 
-#: cmd/incus/image.go:987 cmd/incus/info.go:702
+#: cmd/incus/image.go:985 cmd/incus/info.go:702
 #: cmd/incus/storage_volume.go:1384
 #, c-format
 msgid "Created: %s"
@@ -2283,7 +2283,7 @@ msgstr "STANDARDMÅLADRESS"
 
 #: cmd/incus/action.go:330 cmd/incus/cluster.go:202
 #: cmd/incus/cluster_group.go:469 cmd/incus/config_trust.go:422
-#: cmd/incus/image.go:1114 cmd/incus/image_alias.go:251 cmd/incus/list.go:544
+#: cmd/incus/image.go:1112 cmd/incus/image_alias.go:251 cmd/incus/list.go:544
 #: cmd/incus/network.go:1086 cmd/incus/network_acl.go:163
 #: cmd/incus/network_address_set.go:155 cmd/incus/network_forward.go:144
 #: cmd/incus/network_integration.go:433 cmd/incus/network_load_balancer.go:151
@@ -2370,7 +2370,7 @@ msgstr "Ta bort filer i instanser"
 msgid "Delete image aliases"
 msgstr "Ta bort avbildalias"
 
-#: cmd/incus/image.go:344 cmd/incus/image.go:345
+#: cmd/incus/image.go:342 cmd/incus/image.go:343
 msgid "Delete images"
 msgstr "Ta bort avbilder"
 
@@ -2517,7 +2517,7 @@ msgstr "Enhet %s borttagen från %s"
 msgid "Device Address: %v"
 msgstr "Enhetsadress: %v"
 
-#: cmd/incus/utils.go:90 cmd/incus/utils.go:114
+#: cmd/incus/utils.go:91 cmd/incus/utils.go:115
 #, c-format
 msgid "Device already exists: %s"
 msgstr "Enheten finns redan: %s"
@@ -2587,7 +2587,7 @@ msgstr "Fick inte namnet på den nya instansen från servern"
 msgid "Didn't get name of new volume snapshot from the server"
 msgstr "Fick inte namnet på den nya instansen från servern"
 
-#: cmd/incus/image.go:730
+#: cmd/incus/image.go:728
 msgid "Directory import is not available on this platform"
 msgstr "Katalogimport är inte tillgängligt på denna plattform"
 
@@ -2628,7 +2628,7 @@ msgstr "Diskar:"
 msgid "Display clusters from all projects"
 msgstr "Visa kluster från alla projekt"
 
-#: cmd/incus/image.go:1087
+#: cmd/incus/image.go:1085
 msgid "Display images from all projects"
 msgstr "Visa bilder från alla projekt"
 
@@ -2798,7 +2798,7 @@ msgstr "Redigera filer i instanser"
 msgid "Edit files in storage volumes"
 msgstr "Redigera filer i lagringsvolymer"
 
-#: cmd/incus/image.go:399 cmd/incus/image.go:400
+#: cmd/incus/image.go:397 cmd/incus/image.go:398
 msgid "Edit image properties"
 msgstr "Redigera avbildsegenskaper"
 
@@ -2900,7 +2900,7 @@ msgstr "Redigera förtroendekonfigurationer som YAML"
 
 #: cmd/incus/cluster.go:213 cmd/incus/cluster.go:1163
 #: cmd/incus/cluster_group.go:477 cmd/incus/config_trust.go:434
-#: cmd/incus/config_trust.go:624 cmd/incus/image.go:1132
+#: cmd/incus/config_trust.go:624 cmd/incus/image.go:1130
 #: cmd/incus/image_alias.go:260 cmd/incus/list.go:602
 #: cmd/incus/low_level.go:753 cmd/incus/low_level.go:1684
 #: cmd/incus/network.go:1101 cmd/incus/network.go:1295
@@ -2918,7 +2918,7 @@ msgid "Empty column entry (redundant, leading or trailing command) in '%s'"
 msgstr ""
 "Tom kolumnpost (överflödig, inledande eller avslutande kommando) i '%s'"
 
-#: cmd/incus/image.go:1138
+#: cmd/incus/image.go:1136
 #, c-format
 msgid "Empty property name in '%s'"
 msgstr ""
@@ -3003,7 +3003,7 @@ msgstr "Fel vid skapande av avkodare: %v"
 msgid "Error decoding data: %v"
 msgstr "Fel vid avkodning av data: %v"
 
-#: cmd/incus/publish.go:202 cmd/incus/utils.go:249
+#: cmd/incus/publish.go:202 cmd/incus/utils.go:272
 #, c-format
 msgid "Error retrieving aliases: %w"
 msgstr "Fel vid hämtning av alias: %w"
@@ -3193,12 +3193,12 @@ msgstr "Förväntade mig en struktur, fick en %v"
 msgid "Expires at"
 msgstr "Går ut den"
 
-#: cmd/incus/image.go:993
+#: cmd/incus/image.go:991
 #, c-format
 msgid "Expires: %s"
 msgstr "Går ut: %s"
 
-#: cmd/incus/image.go:995
+#: cmd/incus/image.go:993
 msgid "Expires: never"
 msgstr "Går ut: aldrig"
 
@@ -3217,11 +3217,11 @@ msgstr "Ta bort fjärrkontroller"
 msgid "Export a virtual machine's memory state"
 msgstr "Exportera en virtuell maskins minnestillstånd"
 
-#: cmd/incus/image.go:527
+#: cmd/incus/image.go:525
 msgid "Export and download images"
 msgstr "Exportera och hämta ner avbilder"
 
-#: cmd/incus/image.go:528
+#: cmd/incus/image.go:526
 msgid ""
 "Export and download images\n"
 "\n"
@@ -3282,7 +3282,7 @@ msgstr "Exportera säkerhetskopia av lagringsfack: %s"
 msgid "Exporting the backup: %s"
 msgstr "Exportera säkerhetskopian: %s"
 
-#: cmd/incus/image.go:600
+#: cmd/incus/image.go:598
 #, c-format
 msgid "Exporting the image: %s"
 msgstr "Exporterar avbilden: %s"
@@ -3296,7 +3296,7 @@ msgid "FILENAME"
 msgstr "FILNAMN"
 
 #: cmd/incus/config_trust.go:420 cmd/incus/config_trust.go:421
-#: cmd/incus/image.go:1116 cmd/incus/image.go:1117 cmd/incus/image_alias.go:249
+#: cmd/incus/image.go:1114 cmd/incus/image.go:1115 cmd/incus/image_alias.go:249
 #: cmd/incus/low_level.go:1667 cmd/incus/low_level.go:1668
 msgid "FINGERPRINT"
 msgstr "FINGERAVTRYCK"
@@ -3309,12 +3309,12 @@ msgstr "FÖRST SEDD"
 msgid "FQDN"
 msgstr "FQDN"
 
-#: cmd/incus/utils.go:653
+#: cmd/incus/utils.go:676
 #, c-format
 msgid "Failed SSH handshake with client %q: %v"
 msgstr "Misslyckad SSH-handskakning med klient %q: %v"
 
-#: cmd/incus/utils.go:676
+#: cmd/incus/utils.go:699
 #, c-format
 msgid "Failed accepting channel client %q: %v"
 msgstr "Misslyckades med att acceptera kanalklient %q: %v"
@@ -3324,7 +3324,7 @@ msgstr "Misslyckades med att acceptera kanalklient %q: %v"
 msgid "Failed checking instance %s exists: %w"
 msgstr "Misslyckades att kontrollera om instans %s finns: %w\"%s:%s\": %w"
 
-#: cmd/incus/utils.go:703
+#: cmd/incus/utils.go:726
 #, c-format
 msgid "Failed connecting to instance SFTP for client %q: %v"
 msgstr "Misslyckades med att ansluta till instans SFTP för klient %q: %v"
@@ -3360,7 +3360,7 @@ msgstr "Misslyckades att ta bort instans %s i projekt %q: %w"
 msgid "Failed deleting source volume after copy: %w"
 msgstr "Misslyckades med att ta bort källvolymen efter kopiering: %w"
 
-#: cmd/incus/utils.go:610
+#: cmd/incus/utils.go:633
 #, c-format
 msgid "Failed generating SSH host key: %w"
 msgstr "Det gick inte att skapa SSH-värdnyckel: %w"
@@ -3411,7 +3411,7 @@ msgstr "Det gick inte att läsa in profilen %q för enhetsöverskrivning: %w"
 msgid "Failed loading storage pool %q: %w"
 msgstr "Misslyckades med att läsa in lagringspool %q: %w"
 
-#: cmd/incus/utils.go:615
+#: cmd/incus/utils.go:638
 #, c-format
 msgid "Failed parsing SSH host key: %w"
 msgstr "Misslyckades med att analysera SSH-värdnyckel: %w"
@@ -3436,13 +3436,13 @@ msgstr "Startkommandot misslyckades: %w"
 msgid "Failed starting command: %w"
 msgstr "Startkommandot misslyckades: %w"
 
-#: cmd/incus/utils.go:523
+#: cmd/incus/utils.go:546
 #, c-format
 msgid "Failed starting sshfs: %w"
 msgstr "Misslyckades med att starta sshfs: %w"
 
 #: cmd/incus/low_level.go:336 cmd/incus/port_forward.go:128
-#: cmd/incus/storage_volume.go:2673 cmd/incus/utils.go:641
+#: cmd/incus/storage_volume.go:2673 cmd/incus/utils.go:664
 #, c-format
 msgid "Failed to accept incoming connection: %w"
 msgstr "Det gick inte att acceptera inkommande anslutning: %w"
@@ -3456,7 +3456,7 @@ msgstr "Det gick inte att lägga till fjärrkontrollen"
 msgid "Failed to add server cert to cluster: %w"
 msgstr "Det gick inte att lägga till servercertifikatet till klustret: %w"
 
-#: cmd/incus/image.go:291
+#: cmd/incus/image.go:289
 #, fuzzy, c-format
 msgid "Failed to check for existing aliases: %w"
 msgstr "Det gick inte att skapa alias %s: %w"
@@ -3507,7 +3507,7 @@ msgstr "Det gick inte att ansluta till målklusterknutpunkten %q: %w"
 msgid "Failed to create %q: %w"
 msgstr "Det gick inte att skapa %q: %w"
 
-#: cmd/incus/utils.go:222
+#: cmd/incus/utils.go:245
 #, c-format
 msgid "Failed to create alias %s: %w"
 msgstr "Det gick inte att skapa alias %s: %w"
@@ -3610,7 +3610,7 @@ msgid "Failed to list bitmaps: %w"
 msgstr "Misslyckades med att begära dump: %w"
 
 #: cmd/incus/low_level.go:321 cmd/incus/port_forward.go:114
-#: cmd/incus/storage_volume.go:2665 cmd/incus/utils.go:626
+#: cmd/incus/storage_volume.go:2665 cmd/incus/utils.go:649
 #, c-format
 msgid "Failed to listen for connection: %w"
 msgstr "Misslyckades med att lyssna efter anslutning: %w"
@@ -3670,12 +3670,12 @@ msgstr "Det gick inte att läsa från filen: %w"
 msgid "Failed to read from stdin: %w"
 msgstr "Läsning från stdin misslyckades: %w"
 
-#: cmd/incus/copy.go:412
+#: cmd/incus/copy.go:393
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr "Det gick inte att uppdatera målinstansen '%s': %v"
 
-#: cmd/incus/image.go:297 cmd/incus/utils.go:211
+#: cmd/incus/image.go:295 cmd/incus/utils.go:234
 #, c-format
 msgid "Failed to remove alias %s: %w"
 msgstr "Det gick inte att ta bort alias %s: %w"
@@ -3805,7 +3805,7 @@ msgstr "Snabbläge (samma som --columns=nsacPt)"
 msgid "Fetch instance backup file: %w"
 msgstr "Hämta säkerhetskopia av instans: %w"
 
-#: cmd/incus/image.go:979
+#: cmd/incus/image.go:977
 #, c-format
 msgid "Fingerprint: %s"
 msgstr "Fingeravtryck: %s"
@@ -3949,7 +3949,7 @@ msgstr ""
 #: cmd/incus/admin_sql.go:58 cmd/incus/alias.go:118 cmd/incus/cluster.go:173
 #: cmd/incus/cluster_group.go:444 cmd/incus/config_template.go:272
 #: cmd/incus/config_trust.go:404 cmd/incus/config_trust.go:598
-#: cmd/incus/image.go:1086 cmd/incus/image_alias.go:210 cmd/incus/list.go:155
+#: cmd/incus/image.go:1084 cmd/incus/image_alias.go:210 cmd/incus/list.go:155
 #: cmd/incus/low_level.go:720 cmd/incus/low_level.go:1645
 #: cmd/incus/network.go:1055 cmd/incus/network.go:1256
 #: cmd/incus/network_acl.go:104 cmd/incus/network_allocations.go:71
@@ -4081,11 +4081,11 @@ msgstr ""
 "nyckeln. Detta är användbart för fjärrautentiseringsarbetsflöden där en "
 "token skickas till en annan Incus-server."
 
-#: cmd/incus/image.go:1770
+#: cmd/incus/image.go:1768
 msgid "Generate a metadata tarball"
 msgstr "Generera en metadata-tarball"
 
-#: cmd/incus/image.go:1772
+#: cmd/incus/image.go:1770
 msgid ""
 "Generate a metadata tarball\n"
 "\n"
@@ -4136,7 +4136,7 @@ msgstr "Hämta aktuell status för lastbalanseraren"
 msgid "Get current load-balancer status"
 msgstr "Hämta aktuell lastbalanserarstatus"
 
-#: cmd/incus/image.go:1565 cmd/incus/image.go:1566
+#: cmd/incus/image.go:1563 cmd/incus/image.go:1564
 msgid "Get image properties"
 msgstr "Hämta bildegenskaper"
 
@@ -4345,22 +4345,22 @@ msgstr "Värdnamn"
 msgid "Hugepages:\n"
 msgstr "Stora sidor:\n"
 
-#: cmd/incus/utils.go:726
+#: cmd/incus/utils.go:749
 #, c-format
 msgid "I/O copy from SSH to instance failed: %v"
 msgstr "I/O-kopiering från SSH till instans misslyckades: %v"
 
-#: cmd/incus/utils.go:715
+#: cmd/incus/utils.go:738
 #, c-format
 msgid "I/O copy from instance to SSH failed: %v"
 msgstr "I/O-kopiering från instans till SSH misslyckades: %v"
 
-#: cmd/incus/utils.go:547
+#: cmd/incus/utils.go:570
 #, c-format
 msgid "I/O copy from instance to sshfs failed: %v"
 msgstr "I/O-kopiering från instans till sshfs misslyckades: %v"
 
-#: cmd/incus/utils.go:557
+#: cmd/incus/utils.go:580
 #, c-format
 msgid "I/O copy from sshfs to instance failed: %v"
 msgstr "I/O-kopiering från sshfs till instans misslyckades: %v"
@@ -4462,7 +4462,7 @@ msgstr ""
 "Om kommandot är giltigt, förklara dess tolkade argument istället för att "
 "köra det"
 
-#: cmd/incus/image.go:708 cmd/incus/publish.go:46
+#: cmd/incus/image.go:706 cmd/incus/publish.go:46
 msgid "If the image alias already exists, delete and create a new one"
 msgstr "Om bildaliaset redan finns, ta bort det och skapa ett nytt"
 
@@ -4507,11 +4507,11 @@ msgstr ""
 msgid "Image alias description"
 msgstr "Bildaliasbeskrivning"
 
-#: cmd/incus/image.go:1481
+#: cmd/incus/image.go:1479
 msgid "Image already up to date."
 msgstr "Bilden är redan uppdaterad."
 
-#: cmd/incus/image.go:327
+#: cmd/incus/image.go:325
 msgid "Image copied successfully!"
 msgstr "Bilden har kopierats!"
 
@@ -4519,7 +4519,7 @@ msgstr "Bilden har kopierats!"
 msgid "Image expiration date (format: rfc3339)"
 msgstr "Bildens utgångsdatum (format: rfc3339)"
 
-#: cmd/incus/image.go:676
+#: cmd/incus/image.go:674
 msgid "Image exported successfully!"
 msgstr "Bilden exporterades utan problem!"
 
@@ -4527,12 +4527,12 @@ msgstr "Bilden exporterades utan problem!"
 msgid "Image format"
 msgstr "Bildformat"
 
-#: cmd/incus/image.go:872
+#: cmd/incus/image.go:870
 #, c-format
 msgid "Image imported with fingerprint: %s"
 msgstr "Avbild importerad med fingeravtryck: %s"
 
-#: cmd/incus/image.go:1479
+#: cmd/incus/image.go:1477
 msgid "Image refreshed successfully!"
 msgstr "Bilden har uppdaterats!"
 
@@ -4562,7 +4562,7 @@ msgstr "Importera anpassade lagringsvolymer"
 msgid "Import custom storage volumes."
 msgstr "Importera anpassade lagringsvolymer."
 
-#: cmd/incus/image.go:701
+#: cmd/incus/image.go:699
 msgid ""
 "Import image into the image store\n"
 "\n"
@@ -4572,7 +4572,7 @@ msgstr ""
 "\n"
 "Katalogimport är endast tillgängligt på Linux och måste utföras som root."
 
-#: cmd/incus/image.go:700
+#: cmd/incus/image.go:698
 msgid "Import images into the image store"
 msgstr "Importera avbilder till avbildslagring"
 
@@ -4682,11 +4682,11 @@ msgstr "Endast instans"
 msgid "Instance description"
 msgstr "Instansbeskrivning"
 
-#: cmd/incus/utils.go:549
+#: cmd/incus/utils.go:572
 msgid "Instance disconnected"
 msgstr "Instans frånkopplad"
 
-#: cmd/incus/utils.go:717
+#: cmd/incus/utils.go:740
 #, c-format
 msgid "Instance disconnected for client %q"
 msgstr "Instans frånkopplad för klient %q"
@@ -4932,12 +4932,12 @@ msgstr "PLATS"
 msgid "Last Used: %s"
 msgstr "Senast använd: %s"
 
-#: cmd/incus/image.go:999
+#: cmd/incus/image.go:997
 #, c-format
 msgid "Last used: %s"
 msgstr "Senast använd: %s"
 
-#: cmd/incus/image.go:1001
+#: cmd/incus/image.go:999
 msgid "Last used: never"
 msgstr "Senast använd: aldrig"
 
@@ -5715,11 +5715,11 @@ msgstr ""
 "Fingeravtryck\n"
 "t - Typ d - Beskrivning"
 
-#: cmd/incus/image.go:1056
+#: cmd/incus/image.go:1054
 msgid "List images"
 msgstr "Lista avbilder"
 
-#: cmd/incus/image.go:1057
+#: cmd/incus/image.go:1055
 #, fuzzy
 msgid ""
 "List images\n"
@@ -6624,12 +6624,12 @@ msgstr "Logisk router"
 msgid "Logical switch"
 msgstr "Logisk omkopplare"
 
-#: cmd/incus/utils.go:632
+#: cmd/incus/utils.go:655
 #, c-format
 msgid "Login with username %q and password %q"
 msgstr "Logga in med användarnamn %q och lösenord %q"
 
-#: cmd/incus/utils.go:634
+#: cmd/incus/utils.go:657
 msgid "Login without username and password"
 msgstr "Logga in utan användarnamn och lösenord"
 
@@ -6725,7 +6725,7 @@ msgstr "MTU: %d"
 msgid "Maintain remote connection for faster commands"
 msgstr "Behåll fjärranslutningen för snabbare kommandon"
 
-#: cmd/incus/image.go:177 cmd/incus/image.go:707
+#: cmd/incus/image.go:177 cmd/incus/image.go:705
 msgid "Make image public"
 msgstr "Gör avbildningen publik"
 
@@ -7035,12 +7035,12 @@ msgstr "Minnesanvändning:"
 msgid "Memory:"
 msgstr "Minne:"
 
-#: cmd/incus/move.go:405
+#: cmd/incus/move.go:402
 #, c-format
 msgid "Migration API failure: %w"
 msgstr "Fel i migrerings-API: %w"
 
-#: cmd/incus/move.go:424
+#: cmd/incus/move.go:421
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr "Migreringsfel: %w"
@@ -7187,7 +7187,7 @@ msgstr "Flera portar matchar. Använd --force för att ta bort dem alla"
 msgid "Multiple rules match. Use --force to remove them all"
 msgstr "Flera regler matchar. Använd --force för att ta bort dem alla"
 
-#: cmd/incus/image.go:732
+#: cmd/incus/image.go:730
 msgid "Must run as root to import from directory"
 msgstr "Måste köras som root för att importera från katalogen"
 
@@ -7538,7 +7538,7 @@ msgstr ""
 msgid "New alias to define at target (may be passed multiple times)"
 msgstr "Nytt alias att definiera vid målet"
 
-#: cmd/incus/image.go:181 cmd/incus/image.go:709
+#: cmd/incus/image.go:181 cmd/incus/image.go:707
 #, fuzzy
 msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr "Nya alias att lägga till i avbildningen"
@@ -7591,7 +7591,7 @@ msgstr "Ingen matchande backend hittades"
 msgid "No matching client found"
 msgstr "Ingen matchande backend hittades"
 
-#: cmd/incus/image.go:1395
+#: cmd/incus/image.go:1393
 #, fuzzy
 msgid "No matching image found"
 msgstr "Ingen matchande backend hittades"
@@ -7698,7 +7698,7 @@ msgstr "Endast \"anpassade\" volymer kan exporteras"
 msgid "Only https URLs are supported for oci and simplestreams"
 msgstr "Endast https-URL:er stöds för oci och simplestreams"
 
-#: cmd/incus/image.go:768
+#: cmd/incus/image.go:766
 msgid "Only https:// is supported for remote image import"
 msgstr "Endast https:// stöds för fjärrimport av avbildningar"
 
@@ -7797,7 +7797,7 @@ msgstr "PROCESSER"
 msgid "PROFILES"
 msgstr "PROFILER"
 
-#: cmd/incus/image.go:1115 cmd/incus/list.go:546 cmd/incus/network.go:1080
+#: cmd/incus/image.go:1113 cmd/incus/list.go:546 cmd/incus/network.go:1080
 #: cmd/incus/network_acl.go:168 cmd/incus/network_address_set.go:161
 #: cmd/incus/network_zone.go:144 cmd/incus/profile.go:735
 #: cmd/incus/storage_bucket.go:482 cmd/incus/storage_volume.go:1649
@@ -7813,7 +7813,7 @@ msgstr "PROJEKT"
 msgid "PROTOCOL"
 msgstr "PROTOKOLL"
 
-#: cmd/incus/image.go:1120 cmd/incus/remote.go:1330
+#: cmd/incus/image.go:1118 cmd/incus/remote.go:1330
 msgid "PUBLIC"
 msgstr "PUBLIK"
 
@@ -7835,7 +7835,7 @@ msgstr "Partitioner:"
 msgid "Password for %s: "
 msgstr "Lösenord för %s: "
 
-#: cmd/incus/utils.go:603
+#: cmd/incus/utils.go:626
 #, c-format
 msgid "Password rejected for %q"
 msgstr "Lösenordet avvisat för %q"
@@ -7945,14 +7945,14 @@ msgstr "Tryck på 's' + ENTER för att ändra sorteringsmetod"
 msgid "Press CTRL-C to exit"
 msgstr "Tryck på CTRL-C för att avsluta"
 
-#: cmd/incus/utils.go:527
+#: cmd/incus/utils.go:550
 msgid "Press ctrl+c to finish"
 msgstr "Tryck på Ctrl+C för att avsluta"
 
 #: cmd/incus/cluster.go:946 cmd/incus/cluster_group.go:377
 #: cmd/incus/config.go:270 cmd/incus/config.go:345
 #: cmd/incus/config_metadata.go:149 cmd/incus/config_template.go:234
-#: cmd/incus/config_trust.go:333 cmd/incus/image.go:493
+#: cmd/incus/config_trust.go:333 cmd/incus/image.go:491
 #: cmd/incus/low_level.go:575 cmd/incus/network.go:767
 #: cmd/incus/network_acl.go:672 cmd/incus/network_address_set.go:526
 #: cmd/incus/network_forward.go:730 cmd/incus/network_integration.go:298
@@ -8072,11 +8072,11 @@ msgstr "Profil som ska tillämpas på målinstansen"
 msgid "Profiles %s applied to %s"
 msgstr "Profiler %s tillämpas på %s"
 
-#: cmd/incus/image.go:1031
+#: cmd/incus/image.go:1029
 msgid "Profiles:"
 msgstr "Profiler:"
 
-#: cmd/incus/image.go:1029
+#: cmd/incus/image.go:1027
 msgid "Profiles: "
 msgstr "Profiler: "
 
@@ -8103,15 +8103,15 @@ msgstr "Projektbeskrivning"
 msgid "Project to use for the remote"
 msgstr "Projekt att använda för fjärrkontrollen"
 
-#: cmd/incus/image.go:1004
+#: cmd/incus/image.go:1002
 msgid "Properties:"
 msgstr "Egenskaper:"
 
-#: cmd/incus/image.go:1610
+#: cmd/incus/image.go:1608
 msgid "Property not found"
 msgstr "Egenskap hittades inte"
 
-#: cmd/incus/image.go:1024
+#: cmd/incus/image.go:1022
 #, c-format
 msgid "Protocol: %s"
 msgstr "Protokoll: %s"
@@ -8129,7 +8129,7 @@ msgstr "Proxy-timeout (avslutas när inga anslutningar finns)"
 msgid "Public image server"
 msgstr "Publik avbildningsserver"
 
-#: cmd/incus/image.go:983
+#: cmd/incus/image.go:981
 #, c-format
 msgid "Public: %s"
 msgstr "Publik: %s"
@@ -8175,7 +8175,7 @@ msgstr "Trycker %s till %s: %%s"
 msgid "Query path must start with /"
 msgstr "Sökvägen måste börja med /"
 
-#: cmd/incus/image.go:534 cmd/incus/image.go:919 cmd/incus/image.go:1504
+#: cmd/incus/image.go:532 cmd/incus/image.go:917 cmd/incus/image.go:1502
 msgid "Query virtual machine images"
 msgstr "Fråga virtuella maskinavbildningar"
 
@@ -8267,16 +8267,16 @@ msgstr "Överför filer rekursivt"
 msgid "Refresh and update the existing storage volume copies"
 msgstr "Uppdatera och uppdatera befintliga kopior av lagringsvolymer"
 
-#: cmd/incus/image.go:1424 cmd/incus/image.go:1425
+#: cmd/incus/image.go:1422 cmd/incus/image.go:1423
 msgid "Refresh images"
 msgstr "Uppdatera avbildningar"
 
-#: cmd/incus/copy.go:463
+#: cmd/incus/copy.go:458
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "Uppdateringsinstans: %s"
 
-#: cmd/incus/image.go:1448
+#: cmd/incus/image.go:1446
 #, c-format
 msgid "Refreshing the image: %s"
 msgstr "Uppdaterar avbildningen: %s"
@@ -8558,10 +8558,12 @@ msgid ""
 msgstr ""
 
 #: cmd/incus/snapshot.go:527
+#, fuzzy
 msgid ""
 "Restore instance from snapshots\n"
 "\n"
-"If --stateful is passed, then the running state will be restored too.\n"
+"If --stateful is passed, then the running state will be restored too (the "
+"snapshot must be stateful).\n"
 "If --diskonly is passed, then only the disk will be restored."
 msgstr ""
 "Återställ instans från\n"
@@ -8656,7 +8658,7 @@ msgstr "Kör mot alla projekt"
 msgid "SEVERITY"
 msgstr "ALLVARLIGHET"
 
-#: cmd/incus/image.go:1121
+#: cmd/incus/image.go:1119
 msgid "SIZE"
 msgstr "STORLEK"
 
@@ -8677,17 +8679,17 @@ msgstr "KÄLLA"
 msgid "SR-IOV information:"
 msgstr "SR-IOV-information:"
 
-#: cmd/incus/utils.go:629
+#: cmd/incus/utils.go:652
 #, c-format
 msgid "SSH SFTP listening on %v"
 msgstr "SSH SFTP lyssnar på %v"
 
-#: cmd/incus/utils.go:646
+#: cmd/incus/utils.go:669
 #, c-format
 msgid "SSH client connected %q"
 msgstr "SSH-klient ansluten %q"
 
-#: cmd/incus/utils.go:647
+#: cmd/incus/utils.go:670
 #, c-format
 msgid "SSH client disconnected %q"
 msgstr "SSH-klienten frånkopplad %q"
@@ -8808,7 +8810,7 @@ msgstr "Serverprotokoll (incus, oci eller simplestreams)"
 msgid "Server version: %s\n"
 msgstr "Serverversion: %s\n"
 
-#: cmd/incus/image.go:1023
+#: cmd/incus/image.go:1021
 #, c-format
 msgid "Server: %s"
 msgstr "Server: %s"
@@ -8865,7 +8867,7 @@ msgstr ""
 "in med:\n"
 "    incus profile device set [<fjärr>:]<profil> <enhet> <nyckel> <värde>"
 
-#: cmd/incus/image.go:1628 cmd/incus/image.go:1629
+#: cmd/incus/image.go:1626 cmd/incus/image.go:1627
 msgid "Set image properties"
 msgstr "Ställ in avbildningsegenskaper"
 
@@ -9317,7 +9319,7 @@ msgstr "Visa händelser från alla projekt"
 msgid "Show full device configuration"
 msgstr "Visa fullständig enhetskonfiguration"
 
-#: cmd/incus/image.go:1501 cmd/incus/image.go:1502
+#: cmd/incus/image.go:1499 cmd/incus/image.go:1500
 msgid "Show image properties"
 msgstr "Visa avbildningsegenskaper"
 
@@ -9512,7 +9514,7 @@ msgstr "Visa förtroendekonfigurationer"
 msgid "Show useful information about a cluster member"
 msgstr "Visa användbar information om en klustermedlem"
 
-#: cmd/incus/image.go:914 cmd/incus/image.go:915
+#: cmd/incus/image.go:912 cmd/incus/image.go:913
 msgid "Show useful information about images"
 msgstr "Visa användbar information om avbildningar"
 
@@ -9528,7 +9530,7 @@ msgstr "Visa varning"
 msgid "Size in GiB of the new loop device"
 msgstr "Storlek i GiB för den nya slinganheten"
 
-#: cmd/incus/image.go:980
+#: cmd/incus/image.go:978
 #, c-format
 msgid "Size: %.2fMiB"
 msgstr "Storlek: %.2fMiB"
@@ -9586,7 +9588,7 @@ msgstr ""
 "Källa för lagringspoolen (blockenhet, volymgrupp, dataset, sökväg, ... "
 "enligt tillämpligt):"
 
-#: cmd/incus/image.go:1022
+#: cmd/incus/image.go:1020
 msgid "Source:"
 msgstr "Källa:"
 
@@ -9820,7 +9822,7 @@ msgstr "TOKEN"
 msgid "TPM devices:"
 msgstr "PCI-enheter:"
 
-#: cmd/incus/config_trust.go:418 cmd/incus/image.go:1122
+#: cmd/incus/config_trust.go:418 cmd/incus/image.go:1120
 #: cmd/incus/image_alias.go:250 cmd/incus/list.go:559
 #: cmd/incus/low_level.go:1676 cmd/incus/network.go:1082
 #: cmd/incus/network.go:1283 cmd/incus/network_allocations.go:89
@@ -10154,14 +10156,14 @@ msgstr "Servern implementerar inte den nyare v2-resurs-API:n"
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr "Servern implementerar inte den nyare v2-resurs-API:n"
 
-#: cmd/incus/copy.go:390
+#: cmd/incus/copy.go:371
 msgid ""
 "The source may have handed its running state over to the target. Check both "
 "servers before recovery. Before starting or resuming a stopped or paused "
 "source, make sure the target is not running the instance."
 msgstr ""
 
-#: cmd/incus/copy.go:307
+#: cmd/incus/copy.go:299
 msgid ""
 "The source server does not support stopping the source after the hand-over. "
 "Both instances may run until the source is stopped; an interrupted or failed "
@@ -10258,7 +10260,7 @@ msgstr "Trådar:"
 msgid "Time to wait for the instance to shutdown cleanly"
 msgstr "Vänta tills instansen stängs av på ett korrekt sätt"
 
-#: cmd/incus/image.go:984
+#: cmd/incus/image.go:982
 msgid "Timestamps:"
 msgstr "Tidsstämplar:"
 
@@ -10322,12 +10324,12 @@ msgid ""
 "instance"
 msgstr ""
 
-#: cmd/incus/image.go:780
+#: cmd/incus/image.go:778
 #, c-format
 msgid "Transferring image: %s"
 msgstr "Överför avbildning: %s"
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:202
+#: cmd/incus/copy.go:362 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "Överföring av instans: %s"
@@ -10366,7 +10368,7 @@ msgstr ""
 msgid "Type of peer (local or remote)"
 msgstr "Typ av peer (lokal eller fjärrstyrd)"
 
-#: cmd/incus/image.go:982 cmd/incus/info.go:293 cmd/incus/info.go:454
+#: cmd/incus/image.go:980 cmd/incus/info.go:293 cmd/incus/info.go:454
 #: cmd/incus/info.go:465 cmd/incus/info.go:689 cmd/incus/network.go:926
 #: cmd/incus/storage_volume.go:1364
 #, c-format
@@ -10387,7 +10389,7 @@ msgstr "Profil %s raderad"
 msgid "UNLIMITED"
 msgstr "OBEGRÄNSAD"
 
-#: cmd/incus/image.go:1123
+#: cmd/incus/image.go:1121
 msgid "UPLOAD DATE"
 msgstr "UPPLADDNINGSDATUM"
 
@@ -10478,7 +10480,7 @@ msgstr "Fjärrserver otillgänglig"
 msgid "Unexpected input size"
 msgstr "Länk upptäckt: %v"
 
-#: cmd/incus/utils.go:806
+#: cmd/incus/utils.go:829
 #, c-format
 msgid "Unexpected mode %s; expected a “-”, “+” or “=” modifier"
 msgstr ""
@@ -10498,18 +10500,18 @@ msgstr "Okänd utdatatyp %q"
 msgid "Unknown certificate type %q"
 msgstr "Okänd certifikattyp %q"
 
-#: cmd/incus/utils.go:669
+#: cmd/incus/utils.go:692
 #, c-format
 msgid "Unknown channel type for client %q: %s"
 msgstr "Okänd kanaltyp för klient %q: %s"
 
-#: cmd/incus/utils.go:868
+#: cmd/incus/utils.go:891
 #, c-format
 msgid ""
 "Unknown character %c in %s; expected one of “r”, “w”, “x”, “X”, “s” or “t”"
 msgstr ""
 
-#: cmd/incus/utils.go:801
+#: cmd/incus/utils.go:824
 #, c-format
 msgid ""
 "Unknown character %c in %s; expected one of “u”, “g”, “o”, “a”, “-”, “+” or "
@@ -10518,7 +10520,7 @@ msgstr ""
 
 #: cmd/incus/cluster.go:219 cmd/incus/cluster.go:1169
 #: cmd/incus/cluster_group.go:483 cmd/incus/config_trust.go:440
-#: cmd/incus/config_trust.go:630 cmd/incus/image.go:1154
+#: cmd/incus/config_trust.go:630 cmd/incus/image.go:1152
 #: cmd/incus/image_alias.go:266 cmd/incus/list.go:620
 #: cmd/incus/low_level.go:759 cmd/incus/low_level.go:1690
 #: cmd/incus/network.go:1107 cmd/incus/network.go:1301
@@ -10594,7 +10596,7 @@ msgstr ""
 msgid "Unset device configuration keys"
 msgstr "Avmarkera enhetskonfigurationsnycklar"
 
-#: cmd/incus/image.go:1692 cmd/incus/image.go:1693
+#: cmd/incus/image.go:1690 cmd/incus/image.go:1691
 msgid "Unset image properties"
 msgstr "Ta bort avbildningsegenskaper"
 
@@ -10820,7 +10822,7 @@ msgstr "Uppdatera målprofilen från källan om den redan finns"
 msgid "Updated interval to %v"
 msgstr "Uppdaterat intervall till %v"
 
-#: cmd/incus/image.go:990
+#: cmd/incus/image.go:988
 #, c-format
 msgid "Uploaded: %s"
 msgstr "Uppladdad: %s"
@@ -11083,9 +11085,10 @@ msgstr ""
 "ögonblicksbild av instansens körningsstatus eller inte"
 
 #: cmd/incus/snapshot.go:538
+#, fuzzy
 msgid ""
-"Whether or not to restore the instance's running state from snapshot (if "
-"available)"
+"Whether or not to restore the instance's running state from snapshot "
+"(requires a stateful snapshot)"
 msgstr ""
 "Om instansens körningsstatus ska återställas från en ögonblicksbild (om "
 "tillgänglig) eller inte"
@@ -11308,7 +11311,7 @@ msgstr "PCI-enhet:"
 msgid "directory"
 msgstr "%s är inte en katalog"
 
-#: cmd/incus/image.go:969
+#: cmd/incus/image.go:967
 msgid "disabled"
 msgstr "inaktiverad"
 
@@ -11316,7 +11319,7 @@ msgstr "inaktiverad"
 msgid "driver"
 msgstr "drivrutin"
 
-#: cmd/incus/image.go:971
+#: cmd/incus/image.go:969
 msgid "enabled"
 msgstr "aktiverad"
 
@@ -11621,7 +11624,7 @@ msgstr ""
 "läsa \"Hello world\" från standardinmatningen och skriva det till /root/test "
 "i instansen \"foo\"."
 
-#: cmd/incus/image.go:401
+#: cmd/incus/image.go:399
 msgid ""
 "incus image edit <image>\n"
 "    Launch a text editor to edit the properties\n"
@@ -12474,8 +12477,8 @@ msgstr "nätverk eller integration"
 msgid "new %s name"
 msgstr "Nätverksnamn"
 
-#: cmd/incus/config_trust.go:487 cmd/incus/image.go:959 cmd/incus/image.go:964
-#: cmd/incus/image.go:1196
+#: cmd/incus/config_trust.go:487 cmd/incus/image.go:957 cmd/incus/image.go:962
+#: cmd/incus/image.go:1194
 msgid "no"
 msgstr "nej"
 
@@ -12563,7 +12566,7 @@ msgstr "<fjärr>"
 msgid "role"
 msgstr ""
 
-#: cmd/incus/image.go:695
+#: cmd/incus/image.go:693
 msgid "rootfs tarball"
 msgstr "rootfs-tarball"
 
@@ -12576,11 +12579,11 @@ msgstr "Ögonblicksbilder:"
 msgid "space used"
 msgstr "använt utrymme"
 
-#: cmd/incus/utils.go:567
+#: cmd/incus/utils.go:590
 msgid "sshfs has stopped"
 msgstr "sshfs har stoppat"
 
-#: cmd/incus/utils.go:526
+#: cmd/incus/utils.go:549
 #, c-format
 msgid "sshfs mounting %q on %q"
 msgstr "sshfs monterar %q på %q"
@@ -12675,8 +12678,8 @@ msgid "y"
 msgstr "j"
 
 #: cmd/incus/cluster.go:731 cmd/incus/config_trust.go:484
-#: cmd/incus/delete.go:56 cmd/incus/image.go:961 cmd/incus/image.go:966
-#: cmd/incus/image.go:1193 cmd/incus/project.go:225 cmd/incus/snapshot.go:280
+#: cmd/incus/delete.go:56 cmd/incus/image.go:959 cmd/incus/image.go:964
+#: cmd/incus/image.go:1191 cmd/incus/project.go:225 cmd/incus/snapshot.go:280
 msgid "yes"
 msgstr "ja"
 

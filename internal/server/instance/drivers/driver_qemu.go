@@ -8216,6 +8216,19 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		return err
 	}
 
+	// A stateless restore must not retain the saved-state marker.
+	if !stateful && d.stateful {
+		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.UpdateInstanceStatefulFlag(ctx, d.id, false)
+		})
+		if err != nil {
+			op.Done(err)
+			return fmt.Errorf("Failed clearing instance stateful flag: %w", err)
+		}
+
+		d.stateful = false
+	}
+
 	args := db.InstanceArgs{}
 	if !diskOnly {
 		// Restore the configuration.
@@ -12454,6 +12467,12 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		}
 
 		isRemoteClusterMove := clusterMove && poolInfo.Remote
+
+		// A failed receive deletes the dependent volumes it created, unless a live move on unchanged shared storage may be handed over.
+		if !volTargetArgs.Refresh && (!isRemoteClusterMove || storageMove || !args.Live) {
+			reverter.Add(func() { storagePools.DeleteDependentVolumesFromMigration(d.state, d, dependentVolumes) })
+		}
+
 		reverter.Add(func() {
 			// Delete the instance unless it is refreshed in place or moved within the same cluster on a shared pool.
 			if !volTargetArgs.Refresh && ((!isRemoteClusterMove && !storageMove) || storageMove) {
@@ -12539,7 +12558,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				for k := range snapshots {
 					// Delete the snapshots in reverse order.
 					k = snapshotCount - 1 - k
-					_ = pool.DeleteInstanceSnapshot(snapshots[k], true, nil)
+					_ = pool.DeleteInstanceSnapshot(snapshots[k], false, nil)
 				}
 
 				_ = pool.DeleteInstance(d, nil)

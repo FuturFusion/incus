@@ -4564,6 +4564,19 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		return err
 	}
 
+	// Discard the saved-state marker for the replaced instance volume.
+	if d.stateful {
+		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.UpdateInstanceStatefulFlag(ctx, d.id, false)
+		})
+		if err != nil {
+			op.Done(err)
+			return fmt.Errorf("Failed clearing instance stateful flag: %w", err)
+		}
+
+		d.stateful = false
+	}
+
 	args := db.InstanceArgs{}
 	if !diskOnly {
 		// Restore the configuration.
@@ -4663,6 +4676,8 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 			return fmt.Errorf("Failed taking stateful checkpoint: %w", err)
 		}
 
+		d.stateful = false
+
 		// Remove the state from the parent container; we only keep this in snapshots.
 		err = os.RemoveAll(d.StatePath())
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -4671,12 +4686,8 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		}
 
 		d.logger.Debug("Performed stateful restore", ctxMap)
-		d.logger.Info("Restored instance", ctxMap)
-		return nil
-	}
-
-	// Restart the container.
-	if wasRunning {
+	} else if wasRunning {
+		// Restart the container.
 		d.logger.Debug("Starting instance after snapshot restore")
 		err = d.Start(false)
 		if err != nil {
@@ -7372,6 +7383,11 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 
 		isRemoteClusterMove := clusterMove && pool.Driver().Info().Remote
 
+		// A failed receive deletes the dependent volumes it created, unless a live move on unchanged shared storage may be handed over.
+		if !volTargetArgs.Refresh && (!isRemoteClusterMove || storageMove || !args.Live) {
+			reverter.Add(func() { storagePools.DeleteDependentVolumesFromMigration(d.state, d, dependentVolumes) })
+		}
+
 		// Only delete all instance volumes on error if the pool volume creation has succeeded to
 		// avoid deleting an existing conflicting volume.
 		if !volTargetArgs.Refresh && !isRemoteClusterMove {
@@ -7381,7 +7397,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				for k := range snapshots {
 					// Delete the snapshots in reverse order.
 					k = snapshotCount - 1 - k
-					_ = pool.DeleteInstanceSnapshot(snapshots[k], true, nil)
+					_ = pool.DeleteInstanceSnapshot(snapshots[k], false, nil)
 				}
 
 				_ = pool.DeleteInstance(d, nil)

@@ -2429,7 +2429,7 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	defer reverter.Fail()
 
 	// Create dependent volumes if any were negotiated (the source may be a snapshot).
-	if !inst.IsSnapshot() && srcInfo.Config != nil && len(args.DependentVolumes) > 0 {
+	if !inst.IsSnapshot() && len(args.DependentVolumes) > 0 {
 		cleanupDependentVols, err := b.createDependentVolumesFromMigration(inst, conn, args, srcInfo, op)
 		if err != nil {
 			return err
