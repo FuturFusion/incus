@@ -11170,12 +11170,30 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 		}
 
 		// Only clean up dependent volumes that didn't exist before the receive.
-		_, err = VolumeDBGet(diskPool, storageProjectName, dependentVol.Name, drivers.VolumeTypeCustom)
+		dbVol, err := VolumeDBGet(diskPool, storageProjectName, dependentVol.Name, drivers.VolumeTypeCustom)
 		if err != nil && !response.IsNotFoundError(err) {
 			return nil, err
 		}
 
 		volumeExists := err == nil
+
+		// A refresh must never write into a dependent volume that another instance uses, such as its source's.
+		if args.Refresh && volumeExists {
+			var consumers []db.InstanceArgs
+			err = VolumeUsedByInstanceDevices(b.state, dependentVol.Pool, storageProjectName, &dbVol.StorageVolume, true, func(consumer db.InstanceArgs, _ api.Project, _ []string) error {
+				consumers = append(consumers, consumer)
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			for _, consumer := range consumers {
+				if consumer.Project != inst.Project().Name || consumer.Name != inst.Name() {
+					return nil, api.StatusErrorf(http.StatusConflict, "Cannot refresh dependent volume %q in project %q on pool %q for instance %q because it is used by instance %q in project %q", dependentVol.Name, storageProjectName, dependentVol.Pool, inst.Name(), consumer.Name, consumer.Project)
+				}
+			}
+		}
 
 		err = diskPool.CreateCustomVolumeFromMigration(storageProjectName, conn, volumeArgs, op)
 		if err != nil {
