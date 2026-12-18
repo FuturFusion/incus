@@ -26,6 +26,7 @@ import (
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
@@ -642,14 +643,19 @@ func instanceBackupPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// Handle requests targeted to a container on a different node
-	resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name)
-	if err != nil {
-		return response.SmartError(err)
-	}
+	// A member renaming an instance hands the rename of each backup over to the member holding its file.
+	handedOver := r.Context().Value(request.CtxProtocol) == "cluster" && isClusterNotification(r) && len(r.Header.Values(request.HeaderForwardedUsername)) == 0
 
-	if resp != nil {
-		return resp
+	// Handle requests targeted to a container on a different node, unless handed over to the holder of the backup's file.
+	if !handedOver {
+		resp, err := forwardedResponseIfInstanceIsRemote(s, r, projectName, name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if resp != nil {
+			return resp
+		}
 	}
 
 	req := api.InstanceBackupPost{}
@@ -658,18 +664,39 @@ func instanceBackupPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// Validate the name
-	if strings.Contains(req.Name, "/") {
+	oldName := name + internalInstance.SnapshotDelimiter + backupName
+	newName := name + internalInstance.SnapshotDelimiter + req.Name
+
+	// Validate the name. A member renaming the instance hands over the backup's full new name.
+	if handedOver {
+		newInstanceName, newBackupName, isFullName := api.GetParentAndSnapshotName(req.Name)
+		if !isFullName {
+			newInstanceName, newBackupName = name, req.Name
+		}
+
+		err = instance.ValidName(newInstanceName, false)
+		if err != nil {
+			return response.BadRequest(err)
+		}
+
+		if newBackupName == "" || newBackupName == "." || newBackupName == ".." || strings.Contains(newBackupName, "/") {
+			return response.BadRequest(fmt.Errorf("Invalid backup name %q", req.Name))
+		}
+
+		newName = newInstanceName + internalInstance.SnapshotDelimiter + newBackupName
+	} else if strings.Contains(req.Name, "/") {
 		return response.BadRequest(errors.New("Backup names may not contain slashes"))
 	}
 
-	oldName := name + internalInstance.SnapshotDelimiter + backupName
 	backup, err := instance.BackupLoadByName(s, projectName, oldName)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	newName := name + internalInstance.SnapshotDelimiter + req.Name
+	// A member hands a rename over only to the member holding the backup's file.
+	if handedOver && !util.PathExists(internalUtil.VarPath("backups", "instances", project.Instance(projectName, oldName))) {
+		return response.NotFound(errors.New("Backup file not found on this member"))
+	}
 
 	// Refuse a name that another backup of the instance already has.
 	if newName != oldName {

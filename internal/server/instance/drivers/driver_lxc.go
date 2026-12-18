@@ -4859,17 +4859,10 @@ func (d *lxc) delete(force bool, cleanupDependencies bool) error {
 
 	// Perform other cleanup steps if not snapshot.
 	if !d.IsSnapshot() {
-		// Remove all backups.
-		backups, err := d.Backups()
+		// Remove all backups, each on the cluster member holding its file.
+		err := d.deleteBackups()
 		if err != nil {
 			return err
-		}
-
-		for _, backup := range backups {
-			err = backup.Delete()
-			if err != nil {
-				return err
-			}
 		}
 
 		// Clean things up.
@@ -4935,6 +4928,41 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		return fmt.Errorf("Failed loading instance storage pool: %w", err)
 	}
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	// Once the last steps have started, regenerate what derives from the name after everything else is undone.
+	regenerate := false
+	reverter.Add(func() {
+		if !regenerate {
+			return
+		}
+
+		err := network.UpdateDNSMasqStatic(d.state, "")
+		if err != nil {
+			d.logger.Warn("Failed updating DNS records after a failed rename", logger.Ctx{"err": err})
+		}
+
+		err = d.UpdateBackupFile()
+		if err != nil {
+			d.logger.Warn("Failed updating backup file after a failed rename", logger.Ctx{"err": err})
+		}
+	})
+
+	reverter.Add(d.restoreVolatile("volatile.apply_template", "volatile.cloud-init.instance-id"))
+
+	renameRecord := func(from string, to string) error {
+		return d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			if d.IsSnapshot() {
+				fromParts := strings.SplitN(from, internalInstance.SnapshotDelimiter, 2)
+				toParts := strings.SplitN(to, internalInstance.SnapshotDelimiter, 2)
+				return cluster.RenameInstanceSnapshot(ctx, tx.Tx(), d.project.Name, fromParts[0], fromParts[1], toParts[1])
+			}
+
+			return cluster.RenameInstance(ctx, tx.Tx(), d.project.Name, from, to)
+		})
+	}
+
 	if d.IsSnapshot() {
 		_, newSnapName, _ := api.GetParentAndSnapshotName(newName)
 		err = pool.RenameInstanceSnapshot(d, newSnapName, nil)
@@ -4946,14 +4974,32 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		if err != nil {
 			return fmt.Errorf("Rename instance: %w", err)
 		}
+	}
 
-		if applyTemplateTrigger {
-			err = d.DeferTemplateApply(instance.TemplateTriggerRename)
+	// Undo the storage rename before the record's, as the storage lists an instance's snapshots by the record's name.
+	recordRenamed := false
+	reverter.Add(func() {
+		d.name = newName
+		var err error
+		if d.IsSnapshot() {
+			_, oldSnapName, _ := api.GetParentAndSnapshotName(oldName)
+			err = pool.RenameInstanceSnapshot(d, oldSnapName, nil)
+		} else {
+			err = pool.RenameInstance(d, oldName, nil)
+		}
+
+		d.name = oldName
+		if err != nil {
+			d.logger.Warn("Failed restoring the instance's storage name", logger.Ctx{"err": err})
+		}
+
+		if recordRenamed {
+			err = renameRecord(newName, oldName)
 			if err != nil {
-				return err
+				d.logger.Warn("Failed restoring the instance's database name", logger.Ctx{"err": err})
 			}
 		}
-	}
+	})
 
 	if !d.IsSnapshot() {
 		var results []string
@@ -4989,67 +5035,44 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 	}
 
 	// Rename the instance database entry.
-	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		if d.IsSnapshot() {
-			oldParts := strings.SplitN(oldName, internalInstance.SnapshotDelimiter, 2)
-			newParts := strings.SplitN(newName, internalInstance.SnapshotDelimiter, 2)
-			return cluster.RenameInstanceSnapshot(ctx, tx.Tx(), d.project.Name, oldParts[0], oldParts[1], newParts[1])
-		}
-
-		return cluster.RenameInstance(ctx, tx.Tx(), d.project.Name, oldName, newName)
-	})
+	err = renameRecord(oldName, newName)
 	if err != nil {
 		d.logger.Error("Failed renaming instance", ctxMap)
 		return fmt.Errorf("Failed renaming instance: %w", err)
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(internalUtil.LogPath(newFullName))
-	if util.PathExists(d.LogPath()) {
-		err := os.Rename(d.LogPath(), internalUtil.LogPath(newFullName))
+	recordRenamed = true
+
+	if applyTemplateTrigger && !d.IsSnapshot() {
+		err = d.DeferTemplateApply(instance.TemplateTriggerRename)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Rename the logging and runtime paths.
+	if !d.IsSnapshot() {
+		newFullName := project.Instance(d.Project().Name, newName)
+
+		err = renamePath(d.LogPath(), internalUtil.LogPath(newFullName), reverter)
+		if err == nil {
+			err = renamePath(d.RunPath(), internalUtil.RunPath(newFullName), reverter)
+		}
+
 		if err != nil {
 			d.logger.Error("Failed renaming instance", ctxMap)
 			return fmt.Errorf("Failed renaming instance: %w", err)
 		}
 	}
-
-	// Rename the runtime path.
-	newFullName = project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(internalUtil.RunPath(newFullName))
-	if util.PathExists(d.RunPath()) {
-		err := os.Rename(d.RunPath(), internalUtil.RunPath(newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return fmt.Errorf("Failed renaming instance: %w", err)
-		}
-	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
 
 	// Set the new name in the struct.
 	d.name = newName
 	reverter.Add(func() { d.name = oldName })
 
-	// Rename the backups.
-	backups, err := d.Backups()
+	// Rename the backups, each on the cluster member holding its file.
+	err = d.renameBackups(newName, reverter)
 	if err != nil {
 		return err
-	}
-
-	for _, backup := range backups {
-		b := backup
-		oldName := b.Name()
-		backupName := strings.Split(oldName, "/")[1]
-		newName := fmt.Sprintf("%s/%s", newName, backupName)
-
-		err = b.Rename(newName)
-		if err != nil {
-			return err
-		}
-
-		reverter.Add(func() { _ = b.Rename(oldName) })
 	}
 
 	// Invalidate the go-lxc cache.
@@ -5058,6 +5081,7 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 	d.cConfig = false
 
 	// Update lease files.
+	regenerate = true
 	err = network.UpdateDNSMasqStatic(d.state, "")
 	if err != nil {
 		return err
