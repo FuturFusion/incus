@@ -1026,8 +1026,14 @@ func genericRunFiller(d Driver, vol Volume, devPath string, filler *VolumeFiller
 		return nil
 	}
 
-	vol.driver.Logger().Debug("Running filler function", logger.Ctx{"dev": devPath, "path": vol.MountPath()})
-	volSize, err := filler.Fill(vol, devPath, allowUnsafeResize, !d.Info().ZeroUnpack, d.Info().TargetFormat)
+	// The volume's own config decides the format written, as a pool can hold both raw and qcow2 volumes.
+	targetFormat := BlockVolumeTypeRaw
+	if IsQcow2Block(vol) {
+		targetFormat = BlockVolumeTypeQcow2
+	}
+
+	vol.driver.Logger().Debug("Running filler function", logger.Ctx{"dev": devPath, "path": vol.MountPath(), "format": targetFormat})
+	volSize, err := filler.Fill(vol, devPath, allowUnsafeResize, !d.Info().ZeroUnpack, targetFormat)
 	if err != nil {
 		return err
 	}

@@ -22,7 +22,7 @@ type Info struct {
 	MountedRoot                  bool         // Whether the pool directory itself is a mount.
 	Deactivate                   bool         // Whether an unmount action is required prior to removing the pool.
 	ZeroUnpack                   bool         // Whether to write zeroes (no discard) during unpacking.
-	TargetFormat                 string       // Whether the output image format should be raw or qcow2.
+	TargetFormat                 string       // TargetFormat is a legacy pool-wide hint; use IsQcow2Block for per-volume decisions.
 }
 
 // VolumeFiller provides a struct for filling a volume.
