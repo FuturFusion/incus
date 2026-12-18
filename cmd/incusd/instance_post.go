@@ -683,6 +683,20 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 	offlineRelocation := targetMemberInfo != nil && sourceMemberInfo != nil && sourceMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) && sourcePool.Driver().Info().Remote
 
+	// A move to another member in the same project keeps the instance record, which takes only some overrides.
+	if len(req.Config) > 0 || len(req.Devices) > 0 || req.Profiles != nil {
+		if targetMemberInfo != nil && targetMemberInfo.Name != inst.Location() && req.Project == "" {
+			// A near-live pre-copy on member-local storage creates a new record, which takes all of them.
+			localNearLive := req.Refresh && !req.Live && inst.IsRunning() && !sourcePool.Driver().Info().Remote
+			if offlineRelocation || !localNearLive {
+				err = checkSameRecordMoveOverrides(inst, req, offlineRelocation)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	// Healing only leaves stored backups behind when it moves the instance away from an offline member on shared storage.
 	if healRelocation && !offlineRelocation {
 		err = checkMoveInstanceBackups(ctx, s, inst)
@@ -1723,6 +1737,80 @@ func checkMoveDependentVolumeBackups(s *state.State, inst instance.Instance, dev
 
 	if len(found) > 0 {
 		return fmt.Errorf("Can't move instance %q: the move deletes its dependent volumes from the source, which would delete their stored backups (%s). Download the backups you want to keep, then delete them from the volumes and try again", inst.Name(), strings.Join(found, "; "))
+	}
+
+	return nil
+}
+
+// checkSameRecordMoveOverrides refuses the overrides that a move into the instance's own record on another member would drop.
+func checkSameRecordMoveOverrides(inst instance.Instance, req api.InstancePost, offlineRelocation bool) error {
+	action := "moving an instance to another cluster member in the same project"
+	timing := "before or after"
+	if offlineRelocation {
+		action = "relocating an instance from an offline cluster member"
+		timing = "after"
+	}
+
+	localConfig := inst.LocalConfig()
+	for key, value := range req.Config {
+		current, ok := localConfig[key]
+		if !ok || current != value {
+			return fmt.Errorf("Can't change config key %q when %s; change it %s the move", key, action, timing)
+		}
+	}
+
+	if req.Profiles != nil {
+		profileNames := make([]string, 0, len(inst.Profiles()))
+		for _, profile := range inst.Profiles() {
+			profileNames = append(profileNames, profile.Name)
+		}
+
+		if !slices.Equal(req.Profiles, profileNames) {
+			return fmt.Errorf("Can't change the profiles when %s; change them %s the move", action, timing)
+		}
+	}
+
+	isDependentDisk := func(dev map[string]string) bool {
+		return dev["type"] == "disk" && !util.IsFalseOrEmpty(dev["dependent"]) && dev["path"] != "/" && dev["pool"] != ""
+	}
+
+	withoutPool := func(dev map[string]string) map[string]string {
+		clone := maps.Clone(dev)
+		delete(clone, "pool")
+
+		return clone
+	}
+
+	localDevices := inst.LocalDevices()
+	expandedDevices := inst.ExpandedDevices()
+	for name, requested := range req.Devices {
+		local, isLocal := localDevices[name]
+		if isLocal && maps.Equal(local, requested) {
+			continue
+		}
+
+		// The target only applies the move's pool to the root disk and merges changes into the local dependent disks.
+		current := expandedDevices[name]
+		if !offlineRelocation {
+			if req.Pool != "" && internalInstance.IsRootDiskDevice(current) && maps.Equal(withoutPool(requested), withoutPool(current)) {
+				continue
+			}
+
+			keysKept := true
+			for key := range local {
+				_, ok := requested[key]
+				if !ok {
+					keysKept = false
+					break
+				}
+			}
+
+			if isLocal && isDependentDisk(current) && isDependentDisk(requested) && keysKept {
+				continue
+			}
+		}
+
+		return fmt.Errorf("Can't change device %q when %s; change it %s the move", name, action, timing)
 	}
 
 	return nil
