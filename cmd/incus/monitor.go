@@ -51,7 +51,7 @@ incus monitor --type=lifecycle
     Only show lifecycle events.
 
 incus monitor --target=server01 --type=logging
-    Only show log messages from a specific cluster member.`,
+    Show the log stream served by a specific cluster member.`,
 	))
 	cmd.Hidden = true
 
