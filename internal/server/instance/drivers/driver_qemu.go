@@ -11982,8 +11982,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 
 		isRemoteClusterMove := clusterMove && poolInfo.Remote
 		reverter.Add(func() {
-			// Delete the instance unless it is moved within the same cluster on a shared pool.
-			if (!isRemoteClusterMove && !storageMove) || storageMove {
+			// Delete the instance unless it is refreshed in place or moved within the same cluster on a shared pool.
+			if !volTargetArgs.Refresh && ((!isRemoteClusterMove && !storageMove) || storageMove) {
 				_ = pool.DeleteInstance(d, d.op)
 			}
 		})
