@@ -958,8 +958,14 @@ func getSourceImageFromInstanceSource(ctx context.Context, s *state.State, tx *d
 	// If so then use the cached image fingerprint for loading the cache image profiles.
 	// As its possible for a remote cached image to have its profiles modified after download.
 	if source.Server != "" {
+		// Default protocol is Incus, as in imageDownload.
+		protocol := source.Protocol
+		if protocol == "" {
+			protocol = "incus"
+		}
+
 		for _, architecture := range s.OS.Architectures {
-			cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, projectName, source.Server, source.Protocol, *imageRef, instType, architecture)
+			cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, projectName, source.Server, protocol, *imageRef, instType, architecture)
 			if err == nil && cachedFingerprint != sourceImageHash {
 				sourceImageHash = cachedFingerprint
 				break
