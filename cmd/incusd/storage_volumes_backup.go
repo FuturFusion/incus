@@ -879,6 +879,21 @@ func storagePoolVolumeTypeCustomBackupPost(d *Daemon, r *http.Request) response.
 
 	newName := volumeName + internalInstance.SnapshotDelimiter + req.Name
 
+	// Refuse a name that another backup of the volume already has.
+	if newName != oldName {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.GetStoragePoolVolumeBackup(ctx, projectName, poolName, newName)
+			return err
+		})
+		if err == nil {
+			return response.Conflict(fmt.Errorf("Backup %q already exists", newName))
+		}
+
+		if !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return response.SmartError(err)
+		}
+	}
+
 	rename := func(op *operations.Operation) error {
 		err := entry.Rename(newName)
 		if err != nil {

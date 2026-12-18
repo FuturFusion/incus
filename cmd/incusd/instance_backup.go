@@ -649,6 +649,21 @@ func instanceBackupPost(d *Daemon, r *http.Request) response.Response {
 
 	newName := name + internalInstance.SnapshotDelimiter + req.Name
 
+	// Refuse a name that another backup of the instance already has.
+	if newName != oldName {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.GetInstanceBackup(ctx, projectName, newName)
+			return err
+		})
+		if err == nil {
+			return response.Conflict(fmt.Errorf("Backup %q already exists", newName))
+		}
+
+		if !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return response.SmartError(err)
+		}
+	}
+
 	rename := func(op *operations.Operation) error {
 		err := backup.Rename(newName)
 		if err != nil {

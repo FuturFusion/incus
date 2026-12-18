@@ -2,6 +2,8 @@ package backup
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/state"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/revert"
 	"github.com/lxc/incus/v7/shared/util"
 )
@@ -66,6 +69,18 @@ func (b *VolumeBackup) Rename(newName string) error {
 	newParentName, _, _ := api.GetParentAndSnapshotName(newName)
 	newParentBackupsPath := internalUtil.VarPath("backups", "custom", b.poolName, project.StorageVolume(b.projectName, newParentName))
 
+	// Never replace another archive; a rename onto the current name runs as before.
+	if newBackupPath != oldBackupPath {
+		_, err := os.Lstat(newBackupPath)
+		if err == nil {
+			return api.StatusErrorf(http.StatusConflict, "Backup %q already exists", newName)
+		}
+
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -75,6 +90,8 @@ func (b *VolumeBackup) Rename(newName string) error {
 		if err != nil {
 			return err
 		}
+
+		reverter.Add(func() { _ = os.Remove(newParentBackupsPath) })
 	}
 
 	// Rename the backup directory.
@@ -84,15 +101,6 @@ func (b *VolumeBackup) Rename(newName string) error {
 	}
 
 	reverter.Add(func() { _ = os.Rename(newBackupPath, oldBackupPath) })
-
-	// Check if we can remove the old parent directory.
-	empty, _ := internalUtil.PathIsEmpty(oldParentBackupsPath)
-	if empty {
-		err := os.Remove(oldParentBackupsPath)
-		if err != nil {
-			return err
-		}
-	}
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -104,6 +112,16 @@ func (b *VolumeBackup) Rename(newName string) error {
 
 	b.name = newName
 	reverter.Success()
+
+	// Remove the old parent directory once it is empty.
+	empty, _ := internalUtil.PathIsEmpty(oldParentBackupsPath)
+	if empty {
+		err := os.Remove(oldParentBackupsPath)
+		if err != nil {
+			logger.Warn("Failed removing old backup directory", logger.Ctx{"path": oldParentBackupsPath, "err": err})
+		}
+	}
+
 	return nil
 }
 

@@ -2,6 +2,8 @@ package backup
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/lxc/incus/v7/internal/server/state"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/revert"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
@@ -78,12 +82,29 @@ func (b *InstanceBackup) Rename(newName string) error {
 	newParentName, _, _ := api.GetParentAndSnapshotName(newName)
 	newParentBackupsPath := internalUtil.VarPath("backups", "instances", project.Instance(b.instance.Project().Name, newParentName))
 
+	// Never replace another archive; a rename onto the current name runs as before.
+	if newBackupPath != oldBackupPath {
+		_, err := os.Lstat(newBackupPath)
+		if err == nil {
+			return api.StatusErrorf(http.StatusConflict, "Backup %q already exists", newName)
+		}
+
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	// Create the new backup path if doesn't exist.
 	if !util.PathExists(newParentBackupsPath) {
 		err := os.MkdirAll(newParentBackupsPath, 0o700)
 		if err != nil {
 			return err
 		}
+
+		reverter.Add(func() { _ = os.Remove(newParentBackupsPath) })
 	}
 
 	// Rename the backup directory.
@@ -92,14 +113,7 @@ func (b *InstanceBackup) Rename(newName string) error {
 		return err
 	}
 
-	// Check if we can remove the old parent directory.
-	empty, _ := internalUtil.PathIsEmpty(oldParentBackupsPath)
-	if empty {
-		err := os.Remove(oldParentBackupsPath)
-		if err != nil {
-			return err
-		}
-	}
+	reverter.Add(func() { _ = os.Rename(newBackupPath, oldBackupPath) })
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -111,6 +125,17 @@ func (b *InstanceBackup) Rename(newName string) error {
 
 	oldName := b.name
 	b.name = newName
+	reverter.Success()
+
+	// Remove the old parent directory once it is empty.
+	empty, _ := internalUtil.PathIsEmpty(oldParentBackupsPath)
+	if empty {
+		err := os.Remove(oldParentBackupsPath)
+		if err != nil {
+			logger.Warn("Failed removing old backup directory", logger.Ctx{"path": oldParentBackupsPath, "err": err})
+		}
+	}
+
 	b.state.Events.SendLifecycle(b.instance.Project().Name, lifecycle.InstanceBackupRenamed.Event(b.name, b.instance, map[string]any{"old_name": oldName}))
 	return nil
 }
