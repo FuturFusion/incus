@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LXD\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-04 22:26+0000\n"
+"POT-Creation-Date: 2026-12-05 09:26+0000\n"
 "PO-Revision-Date: 2026-04-21 03:05+0000\n"
 "Last-Translator: Hiroaki Nakamura <hnakamur@gmail.com>\n"
 "Language-Team: Japanese <https://hosted.weblate.org/projects/incus/cli/ja/>\n"
@@ -809,7 +809,7 @@ msgstr ""
 msgid "--recursive/-r is required when pushing directories"
 msgstr ""
 
-#: cmd/incus/move.go:107
+#: cmd/incus/move.go:108
 #, fuzzy
 msgid "--refresh can only be used with --stateless"
 msgstr "--refresh はインスタンスの場合のみ使えます"
@@ -822,7 +822,7 @@ msgstr "--refresh はインスタンスの場合のみ使えます"
 msgid "--reuse requires --copy-aliases"
 msgstr ""
 
-#: cmd/incus/move.go:230
+#: cmd/incus/move.go:261
 msgid "--target can only be used with clusters"
 msgstr "--target はクラスターでのみ使えます"
 
@@ -1332,7 +1332,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:273
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:304
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1452,16 +1452,25 @@ msgstr "キャッシュ:"
 msgid "Can't bind address %q: %w"
 msgstr "アドレス %q をバインドできません: %w"
 
-#: cmd/incus/move.go:127
+#: cmd/incus/move.go:198
+#, c-format
+msgid ""
+"Can't move instance %s: this move copies the instance and then deletes the "
+"source, which would delete its stored backups (%s). Download the backups you "
+"want to keep, then delete all stored backups from the source and try again, "
+"or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/move.go:128
 msgid "Can't override configuration or profiles in local rename"
 msgstr "ローカル上のリネームでは、設定やプロファイルの上書きはできません"
 
-#: cmd/incus/move.go:131
+#: cmd/incus/move.go:132
 #, fuzzy
 msgid "Can't perform an incremental transfer in local rename"
 msgstr "新しいインスタンス名が取得できません"
 
-#: cmd/incus/move.go:123
+#: cmd/incus/move.go:124
 #, fuzzy
 msgid "Can't perform local rename without a new instance name"
 msgstr "新しいインスタンス名が取得できません"
@@ -1697,7 +1706,7 @@ msgstr "クラスターメンバー %s がグループ %s から削除されま�
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
 #: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
-#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:71
+#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:72
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
 #: cmd/incus/network.go:1528 cmd/incus/network.go:1590
@@ -1819,7 +1828,7 @@ msgid ""
 "Config key/value to apply to the new project (may be passed multiple times)"
 msgstr "新しいプロジェクトに適用するキー/値の設定"
 
-#: cmd/incus/move.go:62
+#: cmd/incus/move.go:63
 #, fuzzy
 msgid ""
 "Config key/value to apply to the target instance (may be passed multiple "
@@ -1887,7 +1896,7 @@ msgstr "コンテンツタイプ: %s"
 msgid "Control: %s (%s)"
 msgstr "コントロール: %s (%s)"
 
-#: cmd/incus/copy.go:67 cmd/incus/move.go:69
+#: cmd/incus/copy.go:67 cmd/incus/move.go:70
 msgid "Copy a stateful instance stateless"
 msgstr "ステートフルなインスタンスをステートレスにコピーします"
 
@@ -1963,7 +1972,7 @@ msgstr "インスタンスをコピーします。スナップショットはコ
 msgid "Copy the volume without its snapshots"
 msgstr "ボリュームをコピーします (スナップショットはコピーしません)"
 
-#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:72
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:73
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr "コピー／移動元とは異なるプロジェクトにコピーします"
@@ -3335,6 +3344,11 @@ msgstr "ピアのステータスの取得に失敗しました: %w"
 msgid "Failed import request: %w"
 msgstr "インポート要求が失敗しました: %w"
 
+#: cmd/incus/move.go:194
+#, fuzzy, c-format
+msgid "Failed listing the stored backups of instance %s: %w"
+msgstr "インスタンスのメモリーのダンプに失敗しました: %w"
+
 #: cmd/incus/create.go:152
 #, c-format
 msgid "Failed loading network %q: %w"
@@ -3476,7 +3490,7 @@ msgstr "ストレージボリュームのバックアップ作成に失敗しま
 msgid "Failed to delete bitmap: %w"
 msgstr "ダンプのリクエストに失敗しました: %w"
 
-#: cmd/incus/move.go:214
+#: cmd/incus/move.go:236
 #, c-format
 msgid "Failed to delete original instance after copying it: %w"
 msgstr "移動元のインスタンスをコピーしたあとの削除に失敗しました: %w"
@@ -4399,7 +4413,7 @@ msgstr "設定されている自動でのインスタンスの有効期限設定
 msgid "Ignore any configured auto-expiry for the storage volume"
 msgstr "設定されている自動でのストレージボリュームの有効期限設定を無視します"
 
-#: cmd/incus/copy.go:74 cmd/incus/move.go:73
+#: cmd/incus/copy.go:74 cmd/incus/move.go:74
 msgid "Ignore copy errors for volatile files"
 msgstr "コピー中にファイルが更新された場合のエラーを無視します"
 
@@ -4559,6 +4573,21 @@ msgstr ""
 #, fuzzy
 msgid "Input file contains no certificate"
 msgstr "クライアント証明書を生成します"
+
+#: cmd/incus/move.go:228
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because it got stored backups during "
+"the move (%s). Both instances now exist and may be running. Download the "
+"backups you want to keep before you delete the source instance, or keep it"
+msgstr ""
+
+#: cmd/incus/move.go:224
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because listing its stored backups "
+"failed. Both instances now exist and may be running: %w"
+msgstr ""
 
 #: cmd/incus/info.go:934
 msgid "Instance Only"
@@ -7028,12 +7057,12 @@ msgstr "メモリ消費量:"
 msgid "Memory:"
 msgstr "メモリ:"
 
-#: cmd/incus/move.go:307
+#: cmd/incus/move.go:338
 #, c-format
 msgid "Migration API failure: %w"
 msgstr "マイグレーション API が失敗しました: %w"
 
-#: cmd/incus/move.go:326
+#: cmd/incus/move.go:357
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr "マイグレーションが失敗しました: %w"
@@ -7127,12 +7156,12 @@ msgstr ""
 msgid "Move custom storage volumes between pools"
 msgstr "プール間でストレージボリュームを移動します"
 
-#: cmd/incus/move.go:41
+#: cmd/incus/move.go:42
 #, fuzzy
 msgid "Move instances within or in between servers"
 msgstr "LXD サーバ内もしくはサーバ間でインスタンスを移動します"
 
-#: cmd/incus/move.go:42
+#: cmd/incus/move.go:43
 #, fuzzy
 msgid ""
 "Move instances within or in between servers\n"
@@ -7160,7 +7189,7 @@ msgstr ""
 "\n"
 "すべての LXD バージョンとの互換性のため、pull 転送モードがデフォルトです。\n"
 
-#: cmd/incus/move.go:66
+#: cmd/incus/move.go:67
 msgid "Move the instance without its snapshots"
 msgstr "インスタンスを移動します。スナップショットは移動しません"
 
@@ -7550,7 +7579,7 @@ msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr "イメージに新しいエイリアスを追加します"
 
 #: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
-#: cmd/incus/move.go:63
+#: cmd/incus/move.go:64
 #, fuzzy
 msgid ""
 "New key/value to apply to a specific device (may be passed multiple times)"
@@ -8081,7 +8110,7 @@ msgstr "新しいイメージに適用するプロファイル"
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr "新しいインスタンスに適用するプロファイル"
 
-#: cmd/incus/move.go:64
+#: cmd/incus/move.go:65
 #, fuzzy
 msgid "Profile to apply to the target instance (may be passed multiple times)"
 msgstr "移動先のインスタンスに適用するプロファイル"
@@ -8293,7 +8322,7 @@ msgstr "既存のストレージボリュームのコピーの再読込と更新
 msgid "Refresh images"
 msgstr "イメージを更新します"
 
-#: cmd/incus/copy.go:457
+#: cmd/incus/copy.go:463
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "インスタンスの更新中: %s"
@@ -9765,7 +9794,7 @@ msgid "Storage pool description"
 msgstr "ストレージプール %s を作成しました"
 
 #: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
-#: cmd/incus/move.go:70
+#: cmd/incus/move.go:71
 msgid "Storage pool name"
 msgstr "ストレージプール名"
 
@@ -10218,7 +10247,7 @@ msgstr ""
 msgid "The server doesn't have a web UI installed"
 msgstr "サーバーに Web UI がインストールされていません"
 
-#: cmd/incus/move.go:235
+#: cmd/incus/move.go:266
 #, fuzzy
 msgid "The server doesn't implement incremental instance transfers"
 msgstr "サーバには新しい v2 resource API が実装されていません"
@@ -10394,12 +10423,12 @@ msgstr "トランシーバータイプ: %s"
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr "転送モード。pull, push, relay のいずれか(デフォルトはpull)"
 
-#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:67
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:68
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr "転送モード。pull, push, relay のいずれか"
 
-#: cmd/incus/move.go:68
+#: cmd/incus/move.go:69
 msgid ""
 "Transfer the instance incrementally, reducing the downtime of a running "
 "instance"
@@ -10410,7 +10439,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr "イメージを転送中: %s"
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:343 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "インスタンスを転送中: %s"
@@ -10667,7 +10696,7 @@ msgstr "クラスターメンバーの設定を削除します"
 msgid "Unset a cluster member's configuration keys"
 msgstr "クラスターメンバーの設定を削除します"
 
-#: cmd/incus/move.go:65
+#: cmd/incus/move.go:66
 msgid "Unset all profiles on the target instance"
 msgstr "移動先のインスタンスのすべてのプロファイルを削除します"
 
@@ -11845,7 +11874,7 @@ msgstr ""
 "lxc monitor --type=lifecycle\n"
 "    lifecycle イベントのみを表示します。"
 
-#: cmd/incus/move.go:53
+#: cmd/incus/move.go:54
 #, fuzzy
 msgid ""
 "incus move [<remote>:]<source instance> [<remote>:][<destination instance>] "

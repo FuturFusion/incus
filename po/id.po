@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: incus\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-04 22:26+0000\n"
+"POT-Creation-Date: 2026-12-05 09:26+0000\n"
 "PO-Revision-Date: 2026-04-21 03:03+0000\n"
 "Last-Translator: Kazantsev Mikhail <kazan417@mail.ru>\n"
 "Language-Team: Indonesian <https://hosted.weblate.org/projects/incus/cli/id/"
@@ -563,7 +563,7 @@ msgstr ""
 msgid "--recursive/-r is required when pushing directories"
 msgstr ""
 
-#: cmd/incus/move.go:107
+#: cmd/incus/move.go:108
 #, fuzzy
 msgid "--refresh can only be used with --stateless"
 msgstr "--expanded tidak bisa dipakai dengan server"
@@ -576,7 +576,7 @@ msgstr ""
 msgid "--reuse requires --copy-aliases"
 msgstr ""
 
-#: cmd/incus/move.go:230
+#: cmd/incus/move.go:261
 msgid "--target can only be used with clusters"
 msgstr ""
 
@@ -1061,7 +1061,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:273
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:304
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1182,15 +1182,24 @@ msgstr "Singgahan:"
 msgid "Can't bind address %q: %w"
 msgstr ""
 
-#: cmd/incus/move.go:127
+#: cmd/incus/move.go:198
+#, c-format
+msgid ""
+"Can't move instance %s: this move copies the instance and then deletes the "
+"source, which would delete its stored backups (%s). Download the backups you "
+"want to keep, then delete all stored backups from the source and try again, "
+"or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/move.go:128
 msgid "Can't override configuration or profiles in local rename"
 msgstr ""
 
-#: cmd/incus/move.go:131
+#: cmd/incus/move.go:132
 msgid "Can't perform an incremental transfer in local rename"
 msgstr ""
 
-#: cmd/incus/move.go:123
+#: cmd/incus/move.go:124
 msgid "Can't perform local rename without a new instance name"
 msgstr ""
 
@@ -1417,7 +1426,7 @@ msgstr ""
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
 #: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
-#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:71
+#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:72
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
 #: cmd/incus/network.go:1528 cmd/incus/network.go:1590
@@ -1528,7 +1537,7 @@ msgid ""
 "Config key/value to apply to the new project (may be passed multiple times)"
 msgstr ""
 
-#: cmd/incus/move.go:62
+#: cmd/incus/move.go:63
 #, fuzzy
 msgid ""
 "Config key/value to apply to the target instance (may be passed multiple "
@@ -1596,7 +1605,7 @@ msgstr ""
 msgid "Control: %s (%s)"
 msgstr ""
 
-#: cmd/incus/copy.go:67 cmd/incus/move.go:69
+#: cmd/incus/copy.go:67 cmd/incus/move.go:70
 msgid "Copy a stateful instance stateless"
 msgstr ""
 
@@ -1656,7 +1665,7 @@ msgstr ""
 msgid "Copy the volume without its snapshots"
 msgstr ""
 
-#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:72
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:73
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr ""
@@ -2933,6 +2942,11 @@ msgstr ""
 msgid "Failed import request: %w"
 msgstr ""
 
+#: cmd/incus/move.go:194
+#, c-format
+msgid "Failed listing the stored backups of instance %s: %w"
+msgstr ""
+
 #: cmd/incus/create.go:152
 #, c-format
 msgid "Failed loading network %q: %w"
@@ -3074,7 +3088,7 @@ msgstr ""
 msgid "Failed to delete bitmap: %w"
 msgstr ""
 
-#: cmd/incus/move.go:214
+#: cmd/incus/move.go:236
 #, c-format
 msgid "Failed to delete original instance after copying it: %w"
 msgstr ""
@@ -3948,7 +3962,7 @@ msgstr ""
 msgid "Ignore any configured auto-expiry for the storage volume"
 msgstr ""
 
-#: cmd/incus/copy.go:74 cmd/incus/move.go:73
+#: cmd/incus/copy.go:74 cmd/incus/move.go:74
 msgid "Ignore copy errors for volatile files"
 msgstr ""
 
@@ -4092,6 +4106,21 @@ msgstr ""
 
 #: cmd/incus/low_level.go:1203
 msgid "Input file contains no certificate"
+msgstr ""
+
+#: cmd/incus/move.go:228
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because it got stored backups during "
+"the move (%s). Both instances now exist and may be running. Download the "
+"backups you want to keep before you delete the source instance, or keep it"
+msgstr ""
+
+#: cmd/incus/move.go:224
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because listing its stored backups "
+"failed. Both instances now exist and may be running: %w"
 msgstr ""
 
 #: cmd/incus/info.go:934
@@ -5754,12 +5783,12 @@ msgstr ""
 msgid "Memory:"
 msgstr ""
 
-#: cmd/incus/move.go:307
+#: cmd/incus/move.go:338
 #, c-format
 msgid "Migration API failure: %w"
 msgstr ""
 
-#: cmd/incus/move.go:326
+#: cmd/incus/move.go:357
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr ""
@@ -5845,11 +5874,11 @@ msgstr ""
 msgid "Move custom storage volumes between pools"
 msgstr ""
 
-#: cmd/incus/move.go:41
+#: cmd/incus/move.go:42
 msgid "Move instances within or in between servers"
 msgstr ""
 
-#: cmd/incus/move.go:42
+#: cmd/incus/move.go:43
 msgid ""
 "Move instances within or in between servers\n"
 "\n"
@@ -5865,7 +5894,7 @@ msgid ""
 "versions.\n"
 msgstr ""
 
-#: cmd/incus/move.go:66
+#: cmd/incus/move.go:67
 msgid "Move the instance without its snapshots"
 msgstr ""
 
@@ -6244,7 +6273,7 @@ msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr ""
 
 #: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
-#: cmd/incus/move.go:63
+#: cmd/incus/move.go:64
 msgid ""
 "New key/value to apply to a specific device (may be passed multiple times)"
 msgstr ""
@@ -6745,7 +6774,7 @@ msgstr "Profil yang akan diterapkan ke image baru"
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr "Profil yang akan diterapkan ke instansi baru"
 
-#: cmd/incus/move.go:64
+#: cmd/incus/move.go:65
 #, fuzzy
 msgid "Profile to apply to the target instance (may be passed multiple times)"
 msgstr "Profil yang akan diterapkan ke instansi target"
@@ -6947,7 +6976,7 @@ msgstr ""
 msgid "Refresh images"
 msgstr ""
 
-#: cmd/incus/copy.go:457
+#: cmd/incus/copy.go:463
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr ""
@@ -8269,7 +8298,7 @@ msgid "Storage pool description"
 msgstr "deskripsi"
 
 #: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
-#: cmd/incus/move.go:70
+#: cmd/incus/move.go:71
 msgid "Storage pool name"
 msgstr ""
 
@@ -8672,7 +8701,7 @@ msgstr ""
 msgid "The server doesn't have a web UI installed"
 msgstr ""
 
-#: cmd/incus/move.go:235
+#: cmd/incus/move.go:266
 msgid "The server doesn't implement incremental instance transfers"
 msgstr ""
 
@@ -8823,12 +8852,12 @@ msgstr ""
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr ""
 
-#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:67
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:68
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr ""
 
-#: cmd/incus/move.go:68
+#: cmd/incus/move.go:69
 msgid ""
 "Transfer the instance incrementally, reducing the downtime of a running "
 "instance"
@@ -8839,7 +8868,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr ""
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:343 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr ""
@@ -9088,7 +9117,7 @@ msgstr ""
 msgid "Unset a cluster member's configuration keys"
 msgstr ""
 
-#: cmd/incus/move.go:65
+#: cmd/incus/move.go:66
 msgid "Unset all profiles on the target instance"
 msgstr ""
 
@@ -10068,7 +10097,7 @@ msgid ""
 "    Only show lifecycle events."
 msgstr ""
 
-#: cmd/incus/move.go:53
+#: cmd/incus/move.go:54
 msgid ""
 "incus move [<remote>:]<source instance> [<remote>:][<destination instance>] "
 "[--instance-only]\n"

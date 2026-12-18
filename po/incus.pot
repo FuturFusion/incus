@@ -7,7 +7,7 @@
 msgid   ""
 msgstr  "Project-Id-Version: incus\n"
         "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-        "POT-Creation-Date: 2026-12-04 22:26+0000\n"
+        "POT-Creation-Date: 2026-12-05 09:26+0000\n"
         "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
         "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
         "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -525,7 +525,7 @@ msgstr  ""
 msgid   "--recursive/-r is required when pushing directories"
 msgstr  ""
 
-#: cmd/incus/move.go:107
+#: cmd/incus/move.go:108
 msgid   "--refresh can only be used with --stateless"
 msgstr  ""
 
@@ -537,7 +537,7 @@ msgstr  ""
 msgid   "--reuse requires --copy-aliases"
 msgstr  ""
 
-#: cmd/incus/move.go:230
+#: cmd/incus/move.go:261
 msgid   "--target can only be used with clusters"
 msgstr  ""
 
@@ -999,7 +999,7 @@ msgstr  ""
 msgid   "Bad header, expecting \"name: value\": %q"
 msgstr  ""
 
-#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:273 cmd/incus/network_integration.go:139 cmd/incus/project.go:168
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:304 cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid   "Bad key=value pair: %q"
 msgstr  ""
@@ -1118,15 +1118,20 @@ msgstr  ""
 msgid   "Can't bind address %q: %w"
 msgstr  ""
 
-#: cmd/incus/move.go:127
+#: cmd/incus/move.go:198
+#, c-format
+msgid   "Can't move instance %s: this move copies the instance and then deletes the source, which would delete its stored backups (%s). Download the backups you want to keep, then delete all stored backups from the source and try again, or use \"incus copy\" and keep the source"
+msgstr  ""
+
+#: cmd/incus/move.go:128
 msgid   "Can't override configuration or profiles in local rename"
 msgstr  ""
 
-#: cmd/incus/move.go:131
+#: cmd/incus/move.go:132
 msgid   "Can't perform an incremental transfer in local rename"
 msgstr  ""
 
-#: cmd/incus/move.go:123
+#: cmd/incus/move.go:124
 msgid   "Can't perform local rename without a new instance name"
 msgstr  ""
 
@@ -1343,7 +1348,7 @@ msgstr  ""
 msgid   "Cluster member %s removed from group %s"
 msgstr  ""
 
-#: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529 cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69 cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:71 cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880 cmd/incus/network.go:1057 cmd/incus/network.go:1444 cmd/incus/network.go:1528 cmd/incus/network.go:1590 cmd/incus/network_forward.go:249 cmd/incus/network_forward.go:320 cmd/incus/network_forward.go:486 cmd/incus/network_forward.go:625 cmd/incus/network_forward.go:767 cmd/incus/network_forward.go:845 cmd/incus/network_forward.go:918 cmd/incus/network_load_balancer.go:252 cmd/incus/network_load_balancer.go:323 cmd/incus/network_load_balancer.go:472 cmd/incus/network_load_balancer.go:594 cmd/incus/network_load_balancer.go:747 cmd/incus/network_load_balancer.go:824 cmd/incus/network_load_balancer.go:889 cmd/incus/network_load_balancer.go:983 cmd/incus/network_load_balancer.go:1049 cmd/incus/storage.go:117 cmd/incus/storage.go:397 cmd/incus/storage.go:474 cmd/incus/storage.go:810 cmd/incus/storage.go:904 cmd/incus/storage.go:984 cmd/incus/storage_bucket.go:115 cmd/incus/storage_bucket.go:204 cmd/incus/storage_bucket.go:254 cmd/incus/storage_bucket.go:373 cmd/incus/storage_bucket.go:604 cmd/incus/storage_bucket.go:710 cmd/incus/storage_bucket.go:763 cmd/incus/storage_bucket.go:862 cmd/incus/storage_bucket.go:988 cmd/incus/storage_bucket.go:1078 cmd/incus/storage_bucket.go:1127 cmd/incus/storage_bucket.go:1249 cmd/incus/storage_bucket.go:1309 cmd/incus/storage_bucket.go:1490 cmd/incus/storage_volume.go:396 cmd/incus/storage_volume.go:607 cmd/incus/storage_volume.go:702 cmd/incus/storage_volume.go:962 cmd/incus/storage_volume.go:1174 cmd/incus/storage_volume.go:1292 cmd/incus/storage_volume.go:1740 cmd/incus/storage_volume.go:1808 cmd/incus/storage_volume.go:1892 cmd/incus/storage_volume.go:1976 cmd/incus/storage_volume.go:2126 cmd/incus/storage_volume.go:2216 cmd/incus/storage_volume.go:2272 cmd/incus/storage_volume.go:2480 cmd/incus/storage_volume_bitmap.go:79 cmd/incus/storage_volume_bitmap.go:144 cmd/incus/storage_volume_bitmap.go:234 cmd/incus/storage_volume_bitmap.go:365 cmd/incus/storage_volume_snapshot.go:99 cmd/incus/storage_volume_snapshot.go:247 cmd/incus/storage_volume_snapshot.go:484 cmd/incus/storage_volume_snapshot.go:553 cmd/incus/storage_volume_snapshot.go:618
+#: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529 cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69 cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:72 cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880 cmd/incus/network.go:1057 cmd/incus/network.go:1444 cmd/incus/network.go:1528 cmd/incus/network.go:1590 cmd/incus/network_forward.go:249 cmd/incus/network_forward.go:320 cmd/incus/network_forward.go:486 cmd/incus/network_forward.go:625 cmd/incus/network_forward.go:767 cmd/incus/network_forward.go:845 cmd/incus/network_forward.go:918 cmd/incus/network_load_balancer.go:252 cmd/incus/network_load_balancer.go:323 cmd/incus/network_load_balancer.go:472 cmd/incus/network_load_balancer.go:594 cmd/incus/network_load_balancer.go:747 cmd/incus/network_load_balancer.go:824 cmd/incus/network_load_balancer.go:889 cmd/incus/network_load_balancer.go:983 cmd/incus/network_load_balancer.go:1049 cmd/incus/storage.go:117 cmd/incus/storage.go:397 cmd/incus/storage.go:474 cmd/incus/storage.go:810 cmd/incus/storage.go:904 cmd/incus/storage.go:984 cmd/incus/storage_bucket.go:115 cmd/incus/storage_bucket.go:204 cmd/incus/storage_bucket.go:254 cmd/incus/storage_bucket.go:373 cmd/incus/storage_bucket.go:604 cmd/incus/storage_bucket.go:710 cmd/incus/storage_bucket.go:763 cmd/incus/storage_bucket.go:862 cmd/incus/storage_bucket.go:988 cmd/incus/storage_bucket.go:1078 cmd/incus/storage_bucket.go:1127 cmd/incus/storage_bucket.go:1249 cmd/incus/storage_bucket.go:1309 cmd/incus/storage_bucket.go:1490 cmd/incus/storage_volume.go:396 cmd/incus/storage_volume.go:607 cmd/incus/storage_volume.go:702 cmd/incus/storage_volume.go:962 cmd/incus/storage_volume.go:1174 cmd/incus/storage_volume.go:1292 cmd/incus/storage_volume.go:1740 cmd/incus/storage_volume.go:1808 cmd/incus/storage_volume.go:1892 cmd/incus/storage_volume.go:1976 cmd/incus/storage_volume.go:2126 cmd/incus/storage_volume.go:2216 cmd/incus/storage_volume.go:2272 cmd/incus/storage_volume.go:2480 cmd/incus/storage_volume_bitmap.go:79 cmd/incus/storage_volume_bitmap.go:144 cmd/incus/storage_volume_bitmap.go:234 cmd/incus/storage_volume_bitmap.go:365 cmd/incus/storage_volume_snapshot.go:99 cmd/incus/storage_volume_snapshot.go:247 cmd/incus/storage_volume_snapshot.go:484 cmd/incus/storage_volume_snapshot.go:553 cmd/incus/storage_volume_snapshot.go:618
 msgid   "Cluster member name"
 msgstr  ""
 
@@ -1392,7 +1397,7 @@ msgstr  ""
 msgid   "Config key/value to apply to the new project (may be passed multiple times)"
 msgstr  ""
 
-#: cmd/incus/move.go:62
+#: cmd/incus/move.go:63
 msgid   "Config key/value to apply to the target instance (may be passed multiple times)"
 msgstr  ""
 
@@ -1445,7 +1450,7 @@ msgstr  ""
 msgid   "Control: %s (%s)"
 msgstr  ""
 
-#: cmd/incus/copy.go:67 cmd/incus/move.go:69
+#: cmd/incus/copy.go:67 cmd/incus/move.go:70
 msgid   "Copy a stateful instance stateless"
 msgstr  ""
 
@@ -1499,7 +1504,7 @@ msgstr  ""
 msgid   "Copy the volume without its snapshots"
 msgstr  ""
 
-#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:72 cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:73 cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid   "Copy to a project different from the source"
 msgstr  ""
 
@@ -2676,6 +2681,11 @@ msgstr  ""
 msgid   "Failed import request: %w"
 msgstr  ""
 
+#: cmd/incus/move.go:194
+#, c-format
+msgid   "Failed listing the stored backups of instance %s: %w"
+msgstr  ""
+
 #: cmd/incus/create.go:152
 #, c-format
 msgid   "Failed loading network %q: %w"
@@ -2815,7 +2825,7 @@ msgstr  ""
 msgid   "Failed to delete bitmap: %w"
 msgstr  ""
 
-#: cmd/incus/move.go:214
+#: cmd/incus/move.go:236
 #, c-format
 msgid   "Failed to delete original instance after copying it: %w"
 msgstr  ""
@@ -3636,7 +3646,7 @@ msgstr  ""
 msgid   "Ignore any configured auto-expiry for the storage volume"
 msgstr  ""
 
-#: cmd/incus/copy.go:74 cmd/incus/move.go:73
+#: cmd/incus/copy.go:74 cmd/incus/move.go:74
 msgid   "Ignore copy errors for volatile files"
 msgstr  ""
 
@@ -3778,6 +3788,16 @@ msgstr  ""
 
 #: cmd/incus/low_level.go:1203
 msgid   "Input file contains no certificate"
+msgstr  ""
+
+#: cmd/incus/move.go:228
+#, c-format
+msgid   "Instance %s was copied but not deleted, because it got stored backups during the move (%s). Both instances now exist and may be running. Download the backups you want to keep before you delete the source instance, or keep it"
+msgstr  ""
+
+#: cmd/incus/move.go:224
+#, c-format
+msgid   "Instance %s was copied but not deleted, because listing its stored backups failed. Both instances now exist and may be running: %w"
 msgstr  ""
 
 #: cmd/incus/info.go:934
@@ -5370,12 +5390,12 @@ msgstr  ""
 msgid   "Memory:"
 msgstr  ""
 
-#: cmd/incus/move.go:307
+#: cmd/incus/move.go:338
 #, c-format
 msgid   "Migration API failure: %w"
 msgstr  ""
 
-#: cmd/incus/move.go:326
+#: cmd/incus/move.go:357
 #, c-format
 msgid   "Migration operation failure: %w"
 msgstr  ""
@@ -5454,11 +5474,11 @@ msgstr  ""
 msgid   "Move custom storage volumes between pools"
 msgstr  ""
 
-#: cmd/incus/move.go:41
+#: cmd/incus/move.go:42
 msgid   "Move instances within or in between servers"
 msgstr  ""
 
-#: cmd/incus/move.go:42
+#: cmd/incus/move.go:43
 msgid   "Move instances within or in between servers\n"
         "\n"
         "Transfer modes (--mode):\n"
@@ -5469,7 +5489,7 @@ msgid   "Move instances within or in between servers\n"
         "The pull transfer mode is the default as it is compatible with all server versions.\n"
 msgstr  ""
 
-#: cmd/incus/move.go:66
+#: cmd/incus/move.go:67
 msgid   "Move the instance without its snapshots"
 msgstr  ""
 
@@ -5819,7 +5839,7 @@ msgstr  ""
 msgid   "New aliases to add to the image (may be passed multiple times)"
 msgstr  ""
 
-#: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56 cmd/incus/move.go:63
+#: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56 cmd/incus/move.go:64
 msgid   "New key/value to apply to a specific device (may be passed multiple times)"
 msgstr  ""
 
@@ -6289,7 +6309,7 @@ msgstr  ""
 msgid   "Profile to apply to the new instance (may be passed multiple times)"
 msgstr  ""
 
-#: cmd/incus/move.go:64
+#: cmd/incus/move.go:65
 msgid   "Profile to apply to the target instance (may be passed multiple times)"
 msgstr  ""
 
@@ -6476,7 +6496,7 @@ msgstr  ""
 msgid   "Refresh images"
 msgstr  ""
 
-#: cmd/incus/copy.go:457
+#: cmd/incus/copy.go:463
 #, c-format
 msgid   "Refreshing instance: %s"
 msgstr  ""
@@ -7727,7 +7747,7 @@ msgstr  ""
 msgid   "Storage pool description"
 msgstr  ""
 
-#: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54 cmd/incus/move.go:70
+#: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54 cmd/incus/move.go:71
 msgid   "Storage pool name"
 msgstr  ""
 
@@ -8104,7 +8124,7 @@ msgstr  ""
 msgid   "The server doesn't have a web UI installed"
 msgstr  ""
 
-#: cmd/incus/move.go:235
+#: cmd/incus/move.go:266
 msgid   "The server doesn't implement incremental instance transfers"
 msgstr  ""
 
@@ -8237,11 +8257,11 @@ msgstr  ""
 msgid   "Transfer mode, one of pull (default), push or relay"
 msgstr  ""
 
-#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:67 cmd/incus/storage_volume.go:395
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:68 cmd/incus/storage_volume.go:395
 msgid   "Transfer mode. One of pull, push or relay"
 msgstr  ""
 
-#: cmd/incus/move.go:68
+#: cmd/incus/move.go:69
 msgid   "Transfer the instance incrementally, reducing the downtime of a running instance"
 msgstr  ""
 
@@ -8250,7 +8270,7 @@ msgstr  ""
 msgid   "Transferring image: %s"
 msgstr  ""
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:312 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:343 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid   "Transferring instance: %s"
 msgstr  ""
@@ -8470,7 +8490,7 @@ msgstr  ""
 msgid   "Unset a cluster member's configuration keys"
 msgstr  ""
 
-#: cmd/incus/move.go:65
+#: cmd/incus/move.go:66
 msgid   "Unset all profiles on the target instance"
 msgstr  ""
 
@@ -9353,7 +9373,7 @@ msgid   "incus monitor --type=logging\n"
         "    Only show lifecycle events."
 msgstr  ""
 
-#: cmd/incus/move.go:53
+#: cmd/incus/move.go:54
 msgid   "incus move [<remote>:]<source instance> [<remote>:][<destination instance>] [--instance-only]\n"
         "    Move an instance between two hosts, renaming it if destination name differs.\n"
         "\n"

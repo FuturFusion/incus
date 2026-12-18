@@ -36,6 +36,13 @@ You can add the `--mode` flag to choose a transfer mode, depending on your netwo
 
 If you need to adapt the configuration for the instance to run on the target server, you can either specify the new configuration directly (using `--config`, `--device`, `--storage` or `--target-project`) or through profiles (using `--no-profiles` or `--profile`). See [`incus move --help`](incus_move.md) for all available flags.
 
+For cross-server moves and same-server moves that use the copy-then-delete fallback, `incus move` copies the instance and then deletes the source.
+The copy doesn't include the stored backups of the instance (see [`incus info`](incus_info.md)), and deleting the source would delete them.
+Therefore, `incus move` refuses to start this fallback while the source has stored backups.
+Download the backups you want to keep (`GET /1.0/instances/<instance_name>/backups/<backup_name>/export`), then delete all stored backups from the source and retry, or use [`incus copy`](incus_copy.md) and keep the source instance.
+After a successful copy, `incus move` checks the source's stored backups again before deleting it.
+If this check finds backups or fails, the command reports an error and leaves both instances in place; either may be running.
+
 (live-migration)=
 ## Live migration
 

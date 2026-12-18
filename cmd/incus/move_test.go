@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
@@ -23,6 +26,296 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/cliconfig"
 )
+
+const backupMoveTimeout = 10 * time.Second
+
+// backupMoveRemote is a fake server on a unix socket that completes operations at once and records the changes asked of it.
+type backupMoveRemote struct {
+	path     string
+	instance api.Instance
+
+	mu         sync.Mutex
+	backups    []string
+	listFails  bool
+	listings   int
+	mutations  []string
+	operations int
+	onCreate   func()
+	websockets []*websocket.Conn
+}
+
+// newBackupMoveRemote starts a fake server holding the given instance under any name.
+func newBackupMoveRemote(t *testing.T, dir string, name string, instance api.Instance) *backupMoveRemote {
+	t.Helper()
+
+	r := &backupMoveRemote{path: filepath.Join(dir, name+".socket"), instance: instance}
+
+	reply := func(w http.ResponseWriter, code int, resp api.Response) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+
+	syncReply := func(w http.ResponseWriter, metadata any) {
+		data, _ := json.Marshal(metadata)
+		reply(w, http.StatusOK, api.Response{Type: api.SyncResponse, Status: api.Success.String(), StatusCode: int(api.Success), Metadata: data})
+	}
+
+	doneOp := func(id string) api.Operation {
+		return api.Operation{ID: id, Class: api.OperationClassTask, Status: api.Success.String(), StatusCode: api.Success}
+	}
+
+	// Every operation is returned already completed, so waiting on it needs no event.
+	opReply := func(w http.ResponseWriter) {
+		r.mu.Lock()
+		r.operations++
+		id := fmt.Sprintf("%s-op-%d", name, r.operations)
+		r.mu.Unlock()
+
+		data, _ := json.Marshal(doneOp(id))
+		reply(w, http.StatusAccepted, api.Response{Type: api.AsyncResponse, Status: api.OperationCreated.String(), StatusCode: int(api.OperationCreated), Operation: "/1.0/operations/" + id, Metadata: data})
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /1.0", func(w http.ResponseWriter, _ *http.Request) {
+		server := api.Server{ServerUntrusted: api.ServerUntrusted{APIExtensions: []string{"container_backup", "container_push", "container_push_target", "container_incremental_copy", "dependent"}, Auth: "trusted", APIVersion: "1.0"}}
+		server.Environment.ServerName = name
+		server.Environment.Addresses = []string{"127.0.0.1:8443"}
+		syncReply(w, server)
+	})
+
+	mux.HandleFunc("GET /1.0/events", func(w http.ResponseWriter, req *http.Request) {
+		upgrader := websocket.Upgrader{HandshakeTimeout: backupMoveTimeout, CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+
+		r.mu.Lock()
+		r.websockets = append(r.websockets, conn)
+		r.mu.Unlock()
+	})
+
+	mux.HandleFunc("GET /1.0/instances/{name}", func(w http.ResponseWriter, req *http.Request) {
+		inst := r.instance
+		inst.Name = req.PathValue("name")
+		syncReply(w, inst)
+	})
+
+	mux.HandleFunc("GET /1.0/instances/{name}/backups", func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		r.listings++
+		fails := r.listFails
+		urls := []string{}
+		for _, backup := range r.backups {
+			urls = append(urls, "/1.0/instances/"+req.PathValue("name")+"/backups/"+backup)
+		}
+
+		r.mu.Unlock()
+
+		if fails {
+			reply(w, http.StatusInternalServerError, api.Response{Type: api.ErrorResponse, Code: http.StatusInternalServerError, Error: "Injected backup listing failure"})
+			return
+		}
+
+		syncReply(w, urls)
+	})
+
+	mux.HandleFunc("POST /1.0/instances", func(w http.ResponseWriter, _ *http.Request) {
+		r.mu.Lock()
+		onCreate := r.onCreate
+		r.mu.Unlock()
+
+		if onCreate != nil {
+			onCreate()
+		}
+
+		opReply(w)
+	})
+
+	for _, pattern := range []string{"POST /1.0/instances/{name}", "PUT /1.0/instances/{name}/state", "DELETE /1.0/instances/{name}"} {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) { opReply(w) })
+	}
+
+	for _, pattern := range []string{"GET /1.0/operations/{id}", "GET /1.0/operations/{id}/wait"} {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, req *http.Request) { syncReply(w, doneOp(req.PathValue("id"))) })
+	}
+
+	// Record every change asked of the server, including the ones it doesn't serve.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			r.mu.Lock()
+			r.mutations = append(r.mutations, req.Method+" "+req.URL.Path)
+			r.mu.Unlock()
+		}
+
+		mux.ServeHTTP(w, req)
+	})
+
+	listener, err := net.Listen("unix", r.path)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(handler)
+	_ = srv.Listener.Close()
+	srv.Listener = listener
+	srv.Config.ReadTimeout = backupMoveTimeout
+	srv.Config.WriteTimeout = backupMoveTimeout
+	srv.Start()
+	t.Cleanup(func() {
+		srv.Close()
+		r.mu.Lock()
+		for _, conn := range r.websockets {
+			_ = conn.Close()
+		}
+
+		r.mu.Unlock()
+	})
+
+	return r
+}
+
+// setBackups sets the stored backups the server lists.
+func (r *backupMoveRemote) setBackups(names ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.backups = names
+}
+
+// failListing makes the backup listing fail.
+func (r *backupMoveRemote) failListing() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.listFails = true
+}
+
+// setOnCreate sets a function run when the server is asked to create an instance.
+func (r *backupMoveRemote) setOnCreate(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onCreate = fn
+}
+
+// recorded returns the changes asked of the server so far.
+func (r *backupMoveRemote) recorded() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.mutations...)
+}
+
+// listingCount returns how often the backups were listed.
+func (r *backupMoveRemote) listingCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.listings
+}
+
+// TestMoveFallbackStoredBackups checks that a move by copy never deletes a source with stored backups.
+func TestMoveFallbackStoredBackups(t *testing.T) {
+	stopped := api.Instance{Type: "container", Status: api.Stopped.String(), StatusCode: api.Stopped, InstancePut: api.InstancePut{Config: map[string]string{}, Devices: map[string]map[string]string{}}}
+	running := api.Instance{Type: "container", Status: api.Running.String(), StatusCode: api.Running, InstancePut: api.InstancePut{Config: map[string]string{}, Devices: map[string]map[string]string{}}}
+	ephemeral := api.Instance{Type: "container", Status: api.Running.String(), StatusCode: api.Running, InstancePut: api.InstancePut{Ephemeral: true, Config: map[string]string{}, Devices: map[string]map[string]string{}}}
+
+	refused := []string{"c1", "b1", "would delete its stored backups"}
+
+	for _, tc := range []struct {
+		name      string
+		instance  api.Instance
+		backups   []string
+		listFails bool
+		late      func(source *backupMoveRemote)
+		oneRemote bool
+		args      []string
+		flags     func(c *cmdMove)
+		wantErr   []string
+		want500   bool
+		listings  int
+		wantSrc   []string
+		wantDst   []string
+	}{
+		{name: "cross-server-before-copy", instance: stopped, backups: []string{"b1"}, args: []string{"src:c1", "dst:"}, wantErr: refused, listings: 1},
+		{name: "same-server-before-copy", instance: stopped, backups: []string{"b1"}, oneRemote: true, args: []string{"c1", "c2"}, flags: func(c *cmdMove) { c.flagMode = "relay"; c.flagStorage = "p2" }, wantErr: refused, listings: 1},
+		{name: "near-live-ephemeral-before-copy", instance: ephemeral, backups: []string{"b1"}, args: []string{"src:c1", "dst:"}, flags: func(c *cmdMove) { c.flagRefresh = true; c.flagStateless = true }, wantErr: refused, listings: 1},
+		{name: "listing-error-before-copy", instance: stopped, listFails: true, args: []string{"src:c1", "dst:"}, wantErr: []string{"Failed listing the stored backups", "Injected backup listing failure"}, want500: true, listings: 1},
+		{name: "backup-before-delete", instance: running, late: func(source *backupMoveRemote) { source.setBackups("b1") }, args: []string{"src:c1", "dst:"}, flags: func(c *cmdMove) { c.flagStateless = true }, wantErr: []string{"c1", "b1", "got stored backups during the move"}, listings: 2, wantSrc: []string{"POST /1.0/instances/c1"}, wantDst: []string{"POST /1.0/instances", "PUT /1.0/instances/c1/state"}},
+		{name: "listing-error-before-delete", instance: running, late: func(source *backupMoveRemote) { source.failListing() }, args: []string{"src:c1", "dst:"}, flags: func(c *cmdMove) { c.flagStateless = true }, wantErr: []string{"listing its stored backups failed", "Injected backup listing failure"}, want500: true, listings: 2, wantSrc: []string{"POST /1.0/instances/c1"}, wantDst: []string{"POST /1.0/instances", "PUT /1.0/instances/c1/state"}},
+		{name: "no-backups", instance: stopped, args: []string{"src:c1", "dst:"}, listings: -1, wantSrc: []string{"POST /1.0/instances/c1", "DELETE /1.0/instances/c1"}, wantDst: []string{"POST /1.0/instances"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := newBackupMoveRemote(t, dir, "src", tc.instance)
+			source.setBackups(tc.backups...)
+			if tc.listFails {
+				source.failListing()
+			}
+
+			remotes := map[string]cliconfig.Remote{"src": {Addrs: []string{"unix://" + source.path}, Protocol: "incus"}}
+
+			target := source
+			if !tc.oneRemote {
+				target = newBackupMoveRemote(t, dir, "dst", stopped)
+				remotes["dst"] = cliconfig.Remote{Addrs: []string{"unix://" + target.path}, Protocol: "incus"}
+			}
+
+			// A backup created on the source, or a listing failure, while the instance is being copied.
+			if tc.late != nil {
+				target.setOnCreate(func() { tc.late(source) })
+			}
+
+			c := cmdMove{global: &cmdGlobal{conf: &cliconfig.Config{DefaultRemote: "src", ConfigDir: t.TempDir(), Remotes: remotes}, flagQuiet: true}}
+			cmd := c.command()
+			if tc.flags != nil {
+				tc.flags(&c)
+			}
+
+			result := make(chan error, 1)
+			go func() {
+				result <- c.run(cmd, tc.args)
+			}()
+
+			var err error
+			select {
+			case err = <-result:
+			case <-time.After(backupMoveTimeout):
+				require.FailNow(t, "Move did not finish before the test deadline")
+			}
+
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				for _, part := range tc.wantErr {
+					require.ErrorContains(t, err, part)
+				}
+			}
+
+			if tc.want500 {
+				require.True(t, api.StatusErrorCheck(err, http.StatusInternalServerError), "The listing error wasn't kept: %v", err)
+			}
+
+			if tc.listings >= 0 {
+				require.Equal(t, tc.listings, source.listingCount(), "Unexpected number of backup listings")
+			}
+
+			// The source must never be stopped or deleted while it has stored backups.
+			if tc.wantSrc == nil {
+				require.Empty(t, source.recorded(), "The source was changed")
+			} else {
+				require.Equal(t, tc.wantSrc, source.recorded())
+			}
+
+			if !tc.oneRemote {
+				if tc.listings >= 0 {
+					require.Zero(t, target.listingCount(), "The target's backups were listed")
+				}
+
+				if tc.wantDst == nil {
+					require.Empty(t, target.recorded(), "The target was changed")
+				} else {
+					require.Equal(t, tc.wantDst, target.recorded())
+				}
+			}
+		})
+	}
+}
 
 // bug109Remote is a fake server on a unix socket recording the migration requests it gets.
 type bug109Remote struct {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/cmd/incus/color"
 	u "github.com/lxc/incus/v7/cmd/incus/usage"
 	"github.com/lxc/incus/v7/internal/i18n"
@@ -186,6 +187,17 @@ func (c *cmdMove) run(cmd *cobra.Command, args []string) error {
 		return c.moveInstance(parsed[0], parsed[1], stateful)
 	}
 
+	// The copy doesn't take the stored backups along, and deleting the source would delete them.
+	srcLabel := formatRemote(c.global.conf, parsed[0])
+	backups, err := moveSourceBackupNames(srcServer, srcInstanceName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed listing the stored backups of instance %s: %w"), srcLabel, err)
+	}
+
+	if len(backups) > 0 {
+		return fmt.Errorf(i18n.G("Can't move instance %s: this move copies the instance and then deletes the source, which would delete its stored backups (%s). Download the backups you want to keep, then delete all stored backups from the source and try again, or use \"incus copy\" and keep the source"), srcLabel, strings.Join(backups, ", "))
+	}
+
 	cpy := cmdCopy{}
 	cpy.global = c.global
 	cpy.flagTarget = c.flagTarget
@@ -206,6 +218,16 @@ func (c *cmdMove) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// Backups created during the copy would be deleted with the source too.
+	backups, err = moveSourceBackupNames(srcServer, srcInstanceName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Instance %s was copied but not deleted, because listing its stored backups failed. Both instances now exist and may be running: %w"), srcLabel, err)
+	}
+
+	if len(backups) > 0 {
+		return fmt.Errorf(i18n.G("Instance %s was copied but not deleted, because it got stored backups during the move (%s). Both instances now exist and may be running. Download the backups you want to keep before you delete the source instance, or keep it"), srcLabel, strings.Join(backups, ", "))
+	}
+
 	del := cmdDelete{global: c.global}
 	del.flagForce = true
 	del.flagForceProtected = true
@@ -215,6 +237,15 @@ func (c *cmdMove) run(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// moveSourceBackupNames returns the names of the instance's stored backups, none if the server has no backup support.
+func moveSourceBackupNames(server incus.InstanceServer, instanceName string) ([]string, error) {
+	if !server.HasExtension("container_backup") {
+		return nil, nil
+	}
+
+	return server.GetInstanceBackupNames(instanceName)
 }
 
 // Move an instance between pools and projects using special POST /instances/<name> API.
