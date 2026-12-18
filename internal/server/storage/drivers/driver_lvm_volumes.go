@@ -2409,7 +2409,7 @@ func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 	return nil
 }
 
-// Qcow2CommitHead runs a live commit of a volume's head into its newest snapshot, moving the head aside first so its name never refers to the image the guest leaves.
+// Qcow2CommitHead runs a live commit into a snapshot, moving the volume it replaces (the head or the next snapshot) aside first so its name never refers to an outdated image.
 func (d *lvm) Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error {
 	vgName := d.config["lvm.vg_name"]
 	headVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, headName)
@@ -2492,6 +2492,13 @@ func (d *lvm) Qcow2CommitHead(snapVol Volume, headName string, commit func() err
 	err = d.renameLogicalVolume(snapVolPath, headVolPath)
 	if err != nil {
 		err = fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", snapVolPath, headVolPath, err)
+
+		// The old child stays aside: put back, a running retry would commit the wrong layer of the shortened chain.
+		if headVol.IsSnapshot() {
+			d.logger.Error("Failed replacing qcow2 child LVM logical volume after a live commit, its data is in the snapshot: rename the snapshot to the child, remove the replaced volume and retry the snapshot deletion", logger.Ctx{"snapshot": snapVolPath, "child": headVolPath, "replaced": tmpVolPath, "err": err})
+			return err
+		}
+
 		d.logger.Error("Failed replacing qcow2 head LVM logical volume after a live commit, the instance runs on the snapshot: rename the snapshot to the head, remove the replaced volume and retry the snapshot deletion", logger.Ctx{"snapshot": snapVolPath, "head": headVolPath, "replaced": tmpVolPath, "err": err})
 		return err
 	}

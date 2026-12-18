@@ -115,7 +115,7 @@ type Driver interface {
 	RestoreVolume(vol Volume, snapshotName string, op *operations.Operation) error
 	Qcow2DeletionCleanup(vol Volume, childName string) error
 
-	// Qcow2CommitHead runs a live commit of a volume's head into its newest snapshot, which then takes the head's name.
+	// Qcow2CommitHead runs a live commit into a snapshot, which then takes the name of the volume it replaces, the head or the next snapshot.
 	Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error
 
 	// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.

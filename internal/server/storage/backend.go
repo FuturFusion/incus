@@ -9758,10 +9758,23 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 		}
 	}
 
-	// The commit into the newest snapshot runs within the driver, which also gives the snapshot the head's name.
-	headCommitted := false
+	// A live commit runs within the driver, which also gives the snapshot its child's name.
+	committed := false
 
 	if inst != nil && inst.IsRunning() {
+		// An unfinished deletion took a node out of the running chain, so the positions of the snapshots after it no longer match.
+		for index := 0; index < snapIndex; index++ {
+			earlierVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, volSnaps[index].Name, vol.Type()), nil)
+			exists, err := b.driver.HasVolume(earlierVol)
+			if err != nil {
+				return err
+			}
+
+			if !exists {
+				return fmt.Errorf("Cannot delete qcow2 snapshot %q while the deletion of earlier snapshot %q is unfinished, retry its deletion first", volSnaps[snapIndex].Name, volSnaps[index].Name)
+			}
+		}
+
 		if snapIndex+1 < len(volSnaps) {
 			tmpVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, volSnaps[snapIndex+1].Name, vol.Type()), nil)
 			diskPath, err := b.driver.GetQcow2BackingFilePath(tmpVol)
@@ -9770,28 +9783,23 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			}
 
 			backingFilename = diskPath
-
-			err = inst.DeleteQcow2Snapshot(devName, snapIndex, backingFilename)
-			if err != nil {
-				return err
-			}
-		} else {
-			// The head is moved aside before the commit, so that its name never refers to the image the guest leaves.
-			err = b.driver.Qcow2CommitHead(snapVol, childName, func() error {
-				return inst.DeleteQcow2Snapshot(devName, snapIndex, "")
-			})
-			if err != nil {
-				return err
-			}
-
-			headCommitted = true
 		}
+
+		// The child is moved aside before the commit and replaced by the merged snapshot after it, so a refusal changes nothing and no name keeps an outdated image.
+		err = b.driver.Qcow2CommitHead(snapVol, childName, func() error {
+			return inst.DeleteQcow2Snapshot(devName, snapIndex, backingFilename)
+		})
+		if err != nil {
+			return err
+		}
+
+		committed = true
 
 		// Only drop the snapshot's references, its block device lives on under the child's name.
 		err = b.qcow2UnmountRunningSnapshot(snapVol, op)
 		if err != nil {
 			// Once merged and unmounted, a retry no longer looks at the snapshot, so the reference the helper restored is dropped.
-			if headCommitted && !linux.IsMountPoint(snapVol.NewVMBlockFilesystemVolume().MountPath()) {
+			if committed && !linux.IsMountPoint(snapVol.NewVMBlockFilesystemVolume().MountPath()) {
 				snapVol.MountRefCountDecrement()
 			}
 
@@ -9899,7 +9907,7 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 		}
 	}
 
-	if headCommitted {
+	if committed {
 		return nil
 	}
 
