@@ -109,7 +109,8 @@ func (i *issue438Instance) throttled(block string) map[string]string {
 
 // issue438Disk returns the config of a pool-less disk with the given limits.
 func issue438Disk(name string, limits map[string]string) deviceConfig.Device {
-	config := deviceConfig.Device{"type": "disk", "source": "/srv/" + name, "path": "/mnt/" + name}
+	// An unstatable source keeps these fixtures on the staging-path fallback.
+	config := deviceConfig.Device{"type": "disk", "source": "/dev/null/" + name, "path": "/mnt/" + name}
 	maps.Copy(config, limits)
 
 	return config
@@ -276,9 +277,12 @@ func TestIssue438DiskUpdateLimitRemoval(t *testing.T) {
 // TestIssue438DiskUpdateLimitGuards checks the updates that must not look up or clear any throttle.
 func TestIssue438DiskUpdateLimitGuards(t *testing.T) {
 	t.Run("never_limited", func(t *testing.T) {
-		// The mount doesn't exist, so any block lookup fails.
-		inst := &issue438Instance{running: true, devicesPath: t.TempDir(), ioMax: map[string]map[string]string{}}
-		inst.devices = deviceConfig.Devices{"data": issue438Disk("data", map[string]string{"boot.priority": "1"})}
+		// The required root path is missing, so an accidental lookup fails.
+		inst := &issue438Instance{running: true, devicesPath: t.TempDir() + "/missing", ioMax: map[string]map[string]string{}}
+		inst.devices = deviceConfig.Devices{
+			"root": {"type": "disk", "path": "/", "pool": "default", "required": "true"},
+			"data": issue438Disk("data", map[string]string{"boot.priority": "1"}),
+		}
 
 		require.NoError(t, issue438Update(t, inst, "data", map[string]string{"boot.priority": "2"}))
 		require.Equal(t, 1, inst.events)

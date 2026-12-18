@@ -1,7 +1,6 @@
 package device
 
 import (
-	"fmt"
 	"maps"
 	"os"
 	"strings"
@@ -262,13 +261,12 @@ func TestIssue448DiskStopNoRecompute(t *testing.T) {
 // TestIssue448DiskStopComputationFails checks that calculation errors preserve detach.
 func TestIssue448DiskStopComputationFails(t *testing.T) {
 	tests := []struct {
-		name        string
-		oldRead     string
-		current     deviceConfig.Devices
-		mounted     []string
-		missingName string
-		before      map[string]string
-		wantError   string
+		name      string
+		oldRead   string
+		current   deviceConfig.Devices
+		mounted   []string
+		before    map[string]string
+		wantError string
 	}{
 		{
 			name:      "remaining_limited_placeholder",
@@ -277,20 +275,6 @@ func TestIssue448DiskStopComputationFails(t *testing.T) {
 			mounted:   []string{"other"},
 			before:    map[string]string{"rbps": "10000000", "wbps": "20000000"},
 			wantError: "Invalid block device \"tmpfs\"",
-		},
-		{
-			name:        "required_added_disk_missing",
-			oldRead:     "10MB",
-			current:     deviceConfig.Devices{"added": issue438Disk("added", nil)},
-			missingName: "added",
-			before:      map[string]string{"rbps": "10000000"},
-		},
-		{
-			name:        "replacement_changed_path",
-			oldRead:     "10MB",
-			current:     deviceConfig.Devices{"data": issue438Disk("data", map[string]string{"path": "/mnt/other", "required": "true"})},
-			missingName: "data",
-			before:      map[string]string{"rbps": "10000000"},
 		},
 		{
 			name:      "malformed_removed_limits",
@@ -314,12 +298,6 @@ func TestIssue448DiskStopComputationFails(t *testing.T) {
 				issue448Placeholder(t, issue448NewDisk(inst, name, inst.devices[name], recorder))
 			}
 
-			wantError := tt.wantError
-			if tt.missingName != "" {
-				missingPath := dev.getDevicePath(tt.missingName, inst.devices[tt.missingName])
-				wantError = fmt.Sprintf("Block device path doesn't exist %q", missingPath)
-			}
-
 			inst.ioMax[block] = maps.Clone(tt.before)
 			runConf := issue448Stop(t, inst, dev)
 			require.NotNil(t, runConf)
@@ -330,7 +308,7 @@ func TestIssue448DiskStopComputationFails(t *testing.T) {
 			require.Len(t, recorder.contexts, 1)
 			warningErr, ok := recorder.contexts[0]["err"].(error)
 			require.True(t, ok)
-			require.EqualError(t, warningErr, wantError)
+			require.EqualError(t, warningErr, tt.wantError)
 		})
 	}
 }

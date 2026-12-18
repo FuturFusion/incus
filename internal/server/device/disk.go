@@ -3112,16 +3112,17 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 		}
 
 		if !util.PathExists(source) {
-			// Require that device is mounted before resolving block device if required.
-			if d.isRequired(dev) {
+			// Keep the required root filesystem path check.
+			if dev["source"] == "" && d.isRequired(dev) {
 				return nil, fmt.Errorf("Block device path doesn't exist %q", source)
 			}
 
-			continue // Do not resolve block device if device isn't mounted.
+			// Skip unstaged data disks, including pending additions and tmpfs disks.
+			continue
 		}
 
 		// Get the backing block devices (major:minor)
-		blocks, err := d.getParentBlocks(source)
+		blocks, err := d.getDiskLimitBlocks(devName, dev, source)
 		if err != nil {
 			if limits.readBps == 0 && limits.readIops == 0 && limits.writeBps == 0 && limits.writeIops == 0 {
 				// If the device doesn't exist, there is no limit to clear so ignore the failure
@@ -3210,6 +3211,43 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 	}
 
 	return result, nil
+}
+
+// getDiskLimitBlocks returns the backing block devices (major:minor) of a disk for the limits calculation.
+// Once postStart detached a started disk's staging mount, its staging path is an empty placeholder on the devices tmpfs,
+// so the blocks are resolved from what the staging mount was made from when that is available, else from the staging path.
+func (d *disk) getDiskLimitBlocks(devName string, dev deviceConfig.Device, stagingPath string) ([]string, error) {
+	anchor := ""
+	if dev["source"] != "" {
+		if dev["pool"] != "" {
+			// The volume root stays mounted and avoids following a container-controlled sub-path.
+			volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+			instProject := d.inst.Project()
+			storageProjectName := project.StorageVolumeProjectFromRecord(&instProject, db.StoragePoolVolumeTypeCustom)
+			anchor = storageDrivers.GetVolumeMountPath(dev["pool"], storageDrivers.VolumeTypeCustom, project.StorageVolume(storageProjectName, volName))
+		} else if filepath.IsAbs(dev["source"]) {
+			// A host directory, file or block device.
+			anchor = dev["source"]
+		} else if strings.HasPrefix(dev["source"], "ceph:") {
+			// The mapped Ceph RBD device.
+			anchor = d.inst.LocalConfig()["volatile."+devName+".ceph_rbd"]
+		}
+	}
+
+	if anchor != "" {
+		var stat unix.Stat_t
+		err := unix.Stat(anchor, &stat)
+		if err == nil {
+			// A block device is its own backing block.
+			if stat.Mode&unix.S_IFMT == unix.S_IFBLK {
+				return []string{fmt.Sprintf("%d:%d", unix.Major(uint64(stat.Rdev)), unix.Minor(uint64(stat.Rdev)))}, nil
+			}
+
+			return d.getParentBlocks(anchor)
+		}
+	}
+
+	return d.getParentBlocks(stagingPath)
 }
 
 // diskValidateBurstLimits checks that the burst I/O limits of a device are consistent with its sustained limits.
@@ -3425,17 +3463,22 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 
 	defer logger.WarnOnError(file.Close, "Failed to close file")
 
+	// Decode mountinfo escapes before comparing mount points.
+	mountPointUnescaper := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\")
+
 	scanner := bufio.NewScanner(file)
 	match := ""
 	for scanner.Scan() {
 		line := scanner.Text()
 		rows := strings.Fields(line)
+		rows[4] = mountPointUnescaper.Replace(rows[4])
 
 		if len(rows[4]) <= len(match) {
 			continue
 		}
 
-		if expPath != rows[4] && !strings.HasPrefix(expPath, rows[4]) {
+		// Only match the mount point itself or a parent directory.
+		if expPath != rows[4] && rows[4] != "/" && !strings.HasPrefix(expPath, rows[4]+"/") {
 			continue
 		}
 
