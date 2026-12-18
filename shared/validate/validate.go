@@ -998,6 +998,10 @@ func IsValidCPUSet(value string) error {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
 			}
 
+			if low > high {
+				return fmt.Errorf("Invalid CPU range %q: start must not exceed end", chunk)
+			}
+
 			for i := low; i <= high; i++ {
 				cpus[i]++
 			}

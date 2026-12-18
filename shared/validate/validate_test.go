@@ -119,6 +119,11 @@ func ExampleIsValidCPUSet() {
 		"1,2,3,3", // invalid: Duplicate CPU
 		"1-2,2",   // invalid: Duplicate CPU
 		"1-2,2-3", // invalid: Duplicate CPU
+		"3-1",     // invalid: Descending range
+		"0,3-1",   // invalid: Descending range in a list
+		"1-2,5-3", // invalid: Descending range after a valid one
+		"0-0",     // valid: CPU zero in a range
+		"0",       // invalid: Zero CPU count
 	}
 
 	for _, t := range tests {
@@ -139,6 +144,11 @@ func ExampleIsValidCPUSet() {
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
 	// Cannot define CPU multiple times
+	// Invalid CPU range "3-1": start must not exceed end
+	// Invalid CPU range "3-1": start must not exceed end
+	// Invalid CPU range "5-3": start must not exceed end
+	// <nil>
+	// Invalid cpuset value: 0
 }
 
 func ExampleIsBGPCommunity() {
