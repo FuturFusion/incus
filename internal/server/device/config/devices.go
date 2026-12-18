@@ -163,10 +163,11 @@ func (list Devices) Update(newlist Devices, updateFields func(Device, Device) []
 		allChangedKeys = append(allChangedKeys, deviceEqualsDiffKeys(oldDevice, newDevice)...)
 
 		// Remove 'user.' fields that can be live-updated without adding/removing the device from instance.
-		for k := range d {
-			if strings.HasPrefix(k, "user.") {
-				delete(oldDevice, k)
-				delete(newDevice, k)
+		for _, dev := range []Device{oldDevice, newDevice} {
+			for k := range dev {
+				if strings.HasPrefix(k, "user.") {
+					delete(dev, k)
+				}
 			}
 		}
 

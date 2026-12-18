@@ -1641,6 +1641,11 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			continue
 		}
 
+		// A change of user.* keys only is metadata that no device applies.
+		if entry.Config.EqualsExceptUserKeys(oldExpandedDevices[entry.Name]) {
+			continue
+		}
+
 		err = dev.Update(oldExpandedDevices, instanceRunning)
 		if err != nil {
 			return fmt.Errorf("Failed to update device %q: %w", dev.Name(), err)
