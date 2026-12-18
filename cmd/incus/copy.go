@@ -415,9 +415,20 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 		// A restricted project doesn't let users set the target's protected volatile keys, so the target keeps its own.
 		writable.Config = refreshRestrictedVolatileConfig(dstServer, inst, writable.Config)
 
-		// Ensure we don't change the target's volatile.idmap.next value.
-		if inst.Config["volatile.idmap.next"] != writable.Config["volatile.idmap.next"] {
-			writable.Config["volatile.idmap.next"] = inst.Config["volatile.idmap.next"]
+		// Keep the target's idmap allocation, including whether each key is set.
+		for _, key := range []string{"volatile.idmap.base", "volatile.idmap.current", "volatile.idmap.next"} {
+			value, ok := inst.Config[key]
+			if ok {
+				writable.Config[key] = value
+			} else {
+				delete(writable.Config, key)
+			}
+		}
+
+		// A source without an on-disk map holds unshifted data, as after a rebuild.
+		_, ok := writable.Config["volatile.last_state.idmap"]
+		if !ok && inst.Config["volatile.last_state.idmap"] != "" {
+			writable.Config["volatile.last_state.idmap"] = "[]"
 		}
 
 		// Ensure we don't change the target's root disk pool.

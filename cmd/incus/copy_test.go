@@ -161,12 +161,13 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 	if instanceType == api.InstanceTypeContainer {
 		source := api.ConfigMap{
 			"limits.cpu":                      "2",
+			"security.idmap.isolated":         "true",
 			"user.note":                       "source",
 			"volatile.base_image":             "source-image",
 			"volatile.eth0.host_name":         "vethsource",
 			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
 			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
-			"volatile.idmap.base":             "0",
+			"volatile.idmap.base":             "165536",
 			"volatile.idmap.next":             "[source-next]",
 			"volatile.last_state.idmap":       "[source-last]",
 			"volatile.last_state.power":       "RUNNING",
@@ -177,12 +178,13 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 
 		target := api.ConfigMap{
 			"limits.cpu":                "1",
+			"security.idmap.isolated":   "true",
 			"user.note":                 "target",
 			"user.target-only":          "target",
 			"volatile.apply_template":   "copy",
 			"volatile.base_image":       "target-image",
 			"volatile.eth0.hwaddr":      "00:16:3e:00:00:0a",
-			"volatile.idmap.base":       "0",
+			"volatile.idmap.base":       "231072",
 			"volatile.idmap.current":    "[target-current]",
 			"volatile.idmap.next":       "[target-next]",
 			"volatile.last_state.idmap": "[target-last]",
@@ -193,11 +195,12 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 
 		restricted := api.ConfigMap{
 			"limits.cpu":                      "2",
+			"security.idmap.isolated":         "true",
 			"user.note":                       "source",
 			"volatile.base_image":             "source-image",
 			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
 			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
-			"volatile.idmap.base":             "0",
+			"volatile.idmap.base":             "231072",
 			"volatile.idmap.current":          "[target-current]",
 			"volatile.idmap.next":             "[target-next]",
 			"volatile.last_state.idmap":       "[target-last]",
@@ -208,12 +211,14 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 
 		unrestricted := api.ConfigMap{
 			"limits.cpu":                      "2",
+			"security.idmap.isolated":         "true",
 			"user.note":                       "source",
 			"volatile.base_image":             "source-image",
 			"volatile.eth0.host_name":         "vethsource",
 			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
 			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
-			"volatile.idmap.base":             "0",
+			"volatile.idmap.base":             "231072",
+			"volatile.idmap.current":          "[target-current]",
 			"volatile.idmap.next":             "[target-next]",
 			"volatile.last_state.idmap":       "[source-last]",
 			"volatile.root.apply_quota":       "true",
@@ -285,14 +290,16 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 	return source, target, restricted, unrestricted
 }
 
-// TestCopyRefreshVolatileConfig checks that only a restricted target keeps its protected volatile keys on refresh.
+// TestCopyRefreshVolatileConfig checks config replication and preservation of target-owned volatile keys.
 func TestCopyRefreshVolatileConfig(t *testing.T) {
 	tests := []struct {
-		name          string
-		instanceType  api.InstanceType
-		projectConfig map[string]string
-		projectErr    error
-		restricted    bool
+		name                string
+		instanceType        api.InstanceType
+		projectConfig       map[string]string
+		projectErr          error
+		restricted          bool
+		targetCurrentAbsent bool
+		sourceRebuilt       bool
 	}{
 		{name: "vm-restricted", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{"restricted": "true"}, restricted: true},
 		{name: "container-restricted-block", instanceType: api.InstanceTypeContainer, projectConfig: map[string]string{"restricted": "true", "restricted.containers.lowlevel": "block"}, restricted: true},
@@ -300,11 +307,27 @@ func TestCopyRefreshVolatileConfig(t *testing.T) {
 		{name: "vm-lowlevel-allow", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{"restricted": "true", "restricted.virtual-machines.lowlevel": "allow"}},
 		{name: "vm-unrestricted", instanceType: api.InstanceTypeVM, projectConfig: map[string]string{}},
 		{name: "vm-project-error", instanceType: api.InstanceTypeVM, projectErr: errors.New("not allowed")},
+		{name: "container-unrestricted", instanceType: api.InstanceTypeContainer, projectConfig: map[string]string{}},
+		{name: "container-unrestricted-target-current-absent", instanceType: api.InstanceTypeContainer, projectConfig: map[string]string{}, targetCurrentAbsent: true},
+		{name: "container-rebuilt-source", instanceType: api.InstanceTypeContainer, projectConfig: map[string]string{}, sourceRebuilt: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sourceConfig, targetConfig, restricted, unrestricted := copyRefreshVolatileFixture(tt.instanceType)
+
+			if tt.targetCurrentAbsent {
+				sourceConfig["volatile.idmap.current"] = "[source-current]"
+				delete(targetConfig, "volatile.idmap.current")
+				delete(restricted, "volatile.idmap.current")
+				delete(unrestricted, "volatile.idmap.current")
+			}
+
+			if tt.sourceRebuilt {
+				delete(sourceConfig, "volatile.idmap.next")
+				delete(sourceConfig, "volatile.last_state.idmap")
+				unrestricted["volatile.last_state.idmap"] = "[]"
+			}
 
 			source := &bug123CopyServer{
 				entry: api.Instance{
