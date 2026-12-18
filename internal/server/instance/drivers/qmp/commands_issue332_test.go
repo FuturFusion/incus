@@ -136,9 +136,11 @@ func TestIssue332UpdateBlockSize(t *testing.T) {
 		name       string
 		driver     string
 		nodeName   string
+		nodeSize   int64
 		size       int64
 		queryError bool
 		wantResize bool
+		wantSize   int64
 		wantErr    string
 	}{
 		{name: "qcow2_smaller", driver: "qcow2", nodeName: "incus_data", size: 63 << 20, wantErr: "Qcow2 volume cannot be shrunk"},
@@ -150,11 +152,27 @@ func TestIssue332UpdateBlockSize(t *testing.T) {
 		{name: "host_device_cached_size", driver: "host_device", nodeName: "incus_data", size: 66 << 20, wantResize: true},
 		{name: "node_absent", driver: "qcow2", nodeName: "missing", size: 65 << 20, wantErr: `Block node "missing" not found`},
 		{name: "query_error", driver: "qcow2", nodeName: "incus_data", size: 65 << 20, queryError: true, wantErr: "issue332 query failure"},
+		{name: "qcow2_unaligned_grow", driver: "qcow2", nodeName: "incus_data", size: 700000000, wantResize: true, wantSize: 700000256},
+		{name: "qcow2_unaligned_grow_remainder_1", driver: "qcow2", nodeName: "incus_data", size: 699999745, wantResize: true, wantSize: 700000256},
+		{name: "qcow2_unaligned_rounded_equal", driver: "qcow2", nodeName: "incus_data", nodeSize: 700000256, size: 700000000, wantResize: true, wantSize: 700000256},
+		{name: "qcow2_unaligned_shrink", driver: "qcow2", nodeName: "incus_data", size: 64<<20 - 1000, wantErr: "Qcow2 volume cannot be shrunk"},
+		{name: "file_unaligned_grow", driver: "file", nodeName: "incus_data", size: 700000000, wantResize: true},
+		{name: "host_device_unaligned_grow", driver: "host_device", nodeName: "incus_data", size: 700000000, wantResize: true},
+		{name: "rbd_unaligned_grow", driver: "rbd", nodeName: "incus_data", size: 700000000, wantResize: true},
+		{name: "host_device_equal", driver: "host_device", nodeName: "incus_data", size: 64 << 20, wantResize: true},
 	}
 
 	socketDir := t.TempDir()
 	for index, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.nodeSize == 0 {
+				tc.nodeSize = 64 << 20
+			}
+
+			if tc.wantSize == 0 {
+				tc.wantSize = tc.size
+			}
+
 			socketPath := filepath.Join(socketDir, fmt.Sprintf("%d.sock", index))
 			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
 			require.NoError(t, err)
@@ -166,7 +184,7 @@ func TestIssue332UpdateBlockSize(t *testing.T) {
 			server := &issue332Server{
 				nodes: []issue332Node{
 					{name: "unrelated", driver: "file", size: 32 << 20},
-					{name: "incus_data", driver: tc.driver, size: 64 << 20},
+					{name: "incus_data", driver: tc.driver, size: tc.nodeSize},
 				},
 				queryError: tc.queryError,
 			}
@@ -235,7 +253,7 @@ func TestIssue332UpdateBlockSize(t *testing.T) {
 			server.mu.Unlock()
 
 			if tc.wantResize {
-				require.Equal(t, []issue332Resize{{NodeName: tc.nodeName, Size: tc.size}}, resizes)
+				require.Equal(t, []issue332Resize{{NodeName: tc.nodeName, Size: tc.wantSize}}, resizes)
 			} else {
 				require.Empty(t, resizes)
 			}

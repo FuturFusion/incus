@@ -2005,6 +2005,11 @@ func (m *Monitor) UpdateBlockSize(id string, size int64) error {
 			continue
 		}
 
+		// Round qcow2 sizes up to a multiple of 512 bytes before checking for a shrink.
+		if node.Driver == "qcow2" && size%512 != 0 {
+			size += 512 - size%512
+		}
+
 		// Refuse qcow2 shrinks and preserve raw nodes that may include storage rounding.
 		if size < node.Image.VirtualSize {
 			if node.Driver == "qcow2" {
