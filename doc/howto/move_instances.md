@@ -74,7 +74,8 @@ The guest keeps running while most of its disks and memory are copied, and is th
 The length of that pause varies with the guest's activity during the migration.
 
 For disks copied using temporary migration snapshots, the guest's writes are redirected into snapshots on the source server.
-Those snapshots use local storage of the source server.
+Those snapshots use local storage of the source server: the storage for its backups, set with {config:option}`server-miscellaneous:storage.backups_volume`, when that is a separate file system with more free space than the file system holding `INCUS_DIR/virtual-machines-bitmaps`, and that file system otherwise (`INCUS_DIR` defaults to `/var/lib/incus`).
+On HypervisorOS as shipped, the backups location is on the `local` storage pool, shared with stored backups.
 The `size.state` of the root {ref}`disk device <devices-disk>` doesn't limit them: it only sets the size of the volume used for saving the virtual machine's runtime state.
 Their budget is based on the free space of that storage when the migration starts: the larger of 10% of it or 32 MiB is kept for other writers, and half of the rest is kept free so that the snapshots can always be merged back into source disks on the same storage.
 Free-space checks during the migration also keep room to merge the snapshots back at their current size.
@@ -94,6 +95,7 @@ The source server logs a warning and records the first guest pause such an error
 
 When source-local free space is short, free space on the source server or retry with fewer concurrent migrations.
 This protection requires that the source server's local storage for these snapshots has no quota of its own, as on HypervisorOS.
+In particular, a backups volume that can hold them must not have a `size` set: the choice between the backups volume and the Incus directory only compares their free space and can't detect a quota.
 Disks on the `nvme` bus can't be paused when such a snapshot fills up, so live migrations that copy them are refused: migrate such an instance while it is stopped.
 
 To allow for live migration, you must enable support for stateful migration.

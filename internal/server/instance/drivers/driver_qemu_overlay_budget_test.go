@@ -138,7 +138,7 @@ func TestQemuOverlayRegistrationAbort(t *testing.T) {
 			}
 
 			aborted := make(chan error, 1)
-			watch := d.watchMigrationOverlays(monitor, 1024*1024*1024, 64*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
+			watch := d.watchMigrationOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"), 1024*1024*1024, 64*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
 				aborted <- cause
 			})
 			defer watch.stop()
@@ -239,7 +239,7 @@ func TestQemuOverlayInitialSizeCharged(t *testing.T) {
 	}
 
 	aborted := make(chan error, 1)
-	watch := d.watchMigrationOverlays(monitor, 100*1024*1024, 10*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
+	watch := d.watchMigrationOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"), 100*1024*1024, 10*1024*1024, qemuOverlayReserveMinimum, "free space", func(cause error) {
 		aborted <- cause
 	})
 	defer watch.stop()

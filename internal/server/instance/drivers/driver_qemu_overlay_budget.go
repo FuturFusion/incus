@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lxc/incus/v7/internal/linux"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
@@ -73,6 +76,59 @@ func qemuOverlayAvailable(path string) (int64, error) {
 	}
 
 	return int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64)), nil
+}
+
+// qemuOverlayBackupsRoot returns the resolved backups location when temporary snapshots should go there, empty when they
+// stay with the metadata images. That is when storage.backups_volume puts it on another file system with more free
+// space, as HypervisorOS does with its local pool while INCUS_DIR sits on a small root file system. It is resolved once
+// so that an operation keeps its file system when the setting changes. Like INCUS_DIR's, that file system must not have
+// a quota of its own, which free space can't tell.
+func qemuOverlayBackupsRoot() string {
+	var localStat unix.Stat_t
+
+	// Without any metadata image yet, their directory would be created on INCUS_DIR's file system.
+	local := internalUtil.VarPath("virtual-machines-bitmaps")
+	err := unix.Stat(local, &localStat)
+	if errors.Is(err, unix.ENOENT) {
+		local = internalUtil.VarPath()
+		err = unix.Stat(local, &localStat)
+	}
+
+	if err != nil {
+		return ""
+	}
+
+	var rootStat unix.Stat_t
+
+	// Only storage.backups_volume makes the backups location a symlink, to a volume's mount path that stays put when the
+	// setting changes. A plain directory would be renamed away by such a change, moving the checked file system.
+	backups := internalUtil.VarPath("backups")
+	err = unix.Lstat(backups, &rootStat)
+	if err != nil || rootStat.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return ""
+	}
+
+	root, err := filepath.EvalSymlinks(backups)
+	if err != nil {
+		return ""
+	}
+
+	err = unix.Stat(root, &rootStat)
+	if err != nil || rootStat.Dev == localStat.Dev {
+		return ""
+	}
+
+	localAvailable, err := qemuOverlayAvailable(local)
+	if err != nil {
+		return ""
+	}
+
+	rootAvailable, err := qemuOverlayAvailable(root)
+	if err != nil || rootAvailable <= localAvailable {
+		return ""
+	}
+
+	return root
 }
 
 // qemuOverlayAbort records why a live migration was aborted for its snapshots and whether their writes got merged back.
@@ -157,13 +213,14 @@ type qemuOverlayWatch struct {
 }
 
 // watchMigrationOverlays watches snapshot growth, filesystem headroom and guest disk errors, calling abort at most once.
-func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, budget int64, margin int64, reserve int64, hint string, abort func(error)) *qemuOverlayWatch {
+// Free space is checked through path, a directory on the snapshots' file system that outlives their own.
+func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, path string, budget int64, margin int64, reserve int64, hint string, abort func(error)) *qemuOverlayWatch {
 	w := &qemuOverlayWatch{
 		monitor:  monitor,
 		logger:   d.logger,
 		budget:   budget,
 		margin:   margin,
-		path:     internalUtil.VarPath("virtual-machines-bitmaps"),
+		path:     path,
 		reserve:  reserve,
 		hint:     hint,
 		chDone:   make(chan struct{}),
@@ -181,7 +238,8 @@ func (d *qemu) watchMigrationOverlays(monitor *qmp.Monitor, budget int64, margin
 }
 
 // watchNBDOverlays admits a read-only NBD export whose snapshots go to overlayDir, its watch breaks the export when they run out of room.
-func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string) (*qemuOverlayWatch, error) {
+// Later free space checks go through path, a directory on the same file system that outlives overlayDir.
+func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string, path string) (*qemuOverlayWatch, error) {
 	available, err := qemuOverlayAvailable(overlayDir)
 	if err != nil {
 		return nil, fmt.Errorf("Read-only NBD export refused: failed checking free space in %q on this member: %w", overlayDir, err)
@@ -192,9 +250,6 @@ func (d *qemu) watchNBDOverlays(monitor *qmp.Monitor, overlayDir string) (*qemuO
 	if err != nil {
 		return nil, fmt.Errorf("Read-only NBD export refused: insufficient free space for temporary backup snapshots in %q on this member (at least %d MiB of snapshot budget is required); free space and retry", overlayDir, qemuOverlayBudgetMinimum/1024/1024)
 	}
-
-	// The snapshots' own directory goes once they are open, later checks look at the file system through its parent.
-	path := internalUtil.VarPath("virtual-machines-bitmaps")
 
 	w := &qemuOverlayWatch{
 		monitor:  monitor,

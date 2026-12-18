@@ -221,7 +221,7 @@ func TestIssue547RecoveryHeadroom(t *testing.T) {
 			aborted := make(chan error, 1)
 			var watch *qemuOverlayWatch
 			if name == "nbd-control" {
-				watch, err = d.watchNBDOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"))
+				watch, err = d.watchNBDOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"), internalUtil.VarPath("virtual-machines-bitmaps"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -237,7 +237,7 @@ func TestIssue547RecoveryHeadroom(t *testing.T) {
 				watch.budget = 2 * available
 				watch.mu.Unlock()
 			} else {
-				watch = d.watchMigrationOverlays(monitor, 2*available, 64*mib, qemuOverlayReserveMinimum, "free space", func(cause error) {
+				watch = d.watchMigrationOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"), 2*available, 64*mib, qemuOverlayReserveMinimum, "free space", func(cause error) {
 					aborted <- cause
 				})
 			}
@@ -315,7 +315,7 @@ func TestIssue547WatchMargin(t *testing.T) {
 	model.mu.Unlock()
 
 	aborted := make(chan error, 1)
-	watch := d.watchMigrationOverlays(monitor, 64*mib, 8*mib, qemuOverlayReserveMinimum, "free space", func(cause error) {
+	watch := d.watchMigrationOverlays(monitor, internalUtil.VarPath("virtual-machines-bitmaps"), 64*mib, 8*mib, qemuOverlayReserveMinimum, "free space", func(cause error) {
 		aborted <- cause
 	})
 	defer watch.stop()

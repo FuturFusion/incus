@@ -11096,11 +11096,38 @@ func (d *qemu) removeNBDOverlay(monitor *qmp.Monitor, overlayWatch *qemuOverlayW
 	return monitor.RemoveBlockDevice(ephemeralSnapshotAccessName(overlayNode))
 }
 
-// prepareNBDOverlayDir creates the member-local directory of an export's overlays, its cleanup removes it once they are open.
-func (d *qemu) prepareNBDOverlayDir() (string, func(), error) {
+// prepareOverlayDir creates the member-local directory of a live migration's ("migration") or an export's ("nbd")
+// temporary snapshots. It returns that directory, a directory on the same file system that outlives it for later free
+// space checks, and the cleanup that removes it once the snapshots are open.
+func (d *qemu) prepareOverlayDir(kind string) (string, string, func(), error) {
+	what := "temporary NBD snapshot directory"
+	if kind == "migration" {
+		what = "migration snapshot directory"
+	}
+
+	// Larger backups storage of their own takes the snapshots, each operation in a private directory.
+	backupsRoot := qemuOverlayBackupsRoot()
+	if backupsRoot != "" {
+		overlayDir, err := os.MkdirTemp(backupsRoot, "incus_"+kind+"_snapshots_")
+		if err != nil {
+			return "", "", nil, fmt.Errorf("Failed creating %s: %w", what, err)
+		}
+
+		cleanup := func() { _ = os.RemoveAll(overlayDir) }
+
+		// Label the directory for the confined QEMU process, the overlays inherit it.
+		err = d.selinuxLabelPath(overlayDir)
+		if err != nil {
+			cleanup()
+			return "", "", nil, err
+		}
+
+		return overlayDir, backupsRoot, cleanup, nil
+	}
+
 	metadataDir := d.localImageMetadataDir()
 	metadataDirExisted := util.PathExists(metadataDir)
-	overlayDir := filepath.Join(metadataDir, "nbd")
+	overlayDir := filepath.Join(metadataDir, kind)
 
 	// A missing metadata directory tells about older QEMU processes, keep it that way.
 	cleanup := func() {
@@ -11114,17 +11141,17 @@ func (d *qemu) prepareNBDOverlayDir() (string, func(), error) {
 	err := os.MkdirAll(overlayDir, 0o700)
 	if err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("Failed creating temporary NBD snapshot directory: %w", err)
+		return "", "", nil, fmt.Errorf("Failed creating %s: %w", what, err)
 	}
 
 	// Label the directories for the confined QEMU process, the overlays inherit it.
 	err = d.selinuxLabelPath(metadataDir)
 	if err != nil {
 		cleanup()
-		return "", nil, err
+		return "", "", nil, err
 	}
 
-	return overlayDir, cleanup, nil
+	return overlayDir, internalUtil.VarPath("virtual-machines-bitmaps"), cleanup, nil
 }
 
 // createEphemeralSnapshot creates a temporary snapshot of the disk that is intended for short-lived operations.
@@ -12047,29 +12074,13 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		// Keep the snapshots on this member, off the config volume: it gets transferred, is read-only while shared
 		// with the target, and its quota would fail the guest's writes once the snapshots fill it. A full file
 		// system without a quota pauses the guest instead.
-		metadataDir := d.localImageMetadataDir()
-		metadataDirExisted := util.PathExists(metadataDir)
-		snapshotDir := filepath.Join(metadataDir, "migration")
-
-		err = os.MkdirAll(snapshotDir, 0o700)
-		if err != nil {
-			return fmt.Errorf("Failed creating migration snapshot directory: %w", err)
-		}
-
-		// The snapshot files are unlinked once opened, a missing metadata directory tells about older QEMU processes.
-		defer func() {
-			_ = os.Remove(snapshotDir)
-
-			if !metadataDirExisted {
-				_ = os.Remove(metadataDir)
-			}
-		}()
-
-		// Label the directories for the confined QEMU process, the snapshots inherit it.
-		err = d.selinuxLabelPath(metadataDir)
+		snapshotDir, snapshotFS, removeSnapshotDir, err := d.prepareOverlayDir("migration")
 		if err != nil {
 			return err
 		}
+
+		// The snapshot files are unlinked once opened.
+		defer removeSnapshotDir()
 
 		fsStat, err := linux.StatVFS(snapshotDir)
 		if err != nil {
@@ -12081,14 +12092,14 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		available := int64(min(fsStat.Bavail*uint64(fsStat.Bsize), math.MaxInt64))
 		budget, margin, err := qemuOverlayBudget(available, true)
 		if err != nil {
-			return fmt.Errorf("Live migration refused: %w in %q", err, snapshotDir)
+			return fmt.Errorf("Live migration refused: %w in %q", err, snapshotFS)
 		}
 
-		hint := "free space in " + snapshotDir
+		hint := "free space in " + snapshotFS
 
 		// Abort the migration rather than let its snapshots outgrow their room or fail guest writes.
 		// Concurrent migrations and other writers share this file system; check headroom using the reserve fixed at admission.
-		overlayWatch = d.watchMigrationOverlays(monitor, budget, margin, qemuOverlayReserve(available), hint, func(cause error) {
+		overlayWatch = d.watchMigrationOverlays(monitor, snapshotFS, budget, margin, qemuOverlayReserve(available), hint, func(cause error) {
 			if !overlayAbort.set(cause) {
 				return
 			}
@@ -16571,7 +16582,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	if !writable {
 		// Expose a frozen view of the disk through a copy-before-write overlay
 		// (see ConnectNBDAllDisks).
-		overlayDir, removeOverlayDir, err := d.prepareNBDOverlayDir()
+		overlayDir, overlayFS, removeOverlayDir, err := d.prepareOverlayDir("nbd")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -16579,7 +16590,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 		defer removeOverlayDir()
 
 		// Keep the snapshot from filling this member's file system.
-		overlayWatch, err = d.watchNBDOverlays(monitor, overlayDir)
+		overlayWatch, err = d.watchNBDOverlays(monitor, overlayDir, overlayFS)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -16827,7 +16838,7 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		_ = os.Remove(d.nbdPath())
 	})
 
-	overlayDir, removeOverlayDir, err := d.prepareNBDOverlayDir()
+	overlayDir, overlayFS, removeOverlayDir, err := d.prepareOverlayDir("nbd")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -16835,7 +16846,7 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 	defer removeOverlayDir()
 
 	// Keep the snapshots from filling this member's file system.
-	overlayWatch, err := d.watchNBDOverlays(monitor, overlayDir)
+	overlayWatch, err := d.watchNBDOverlays(monitor, overlayDir, overlayFS)
 	if err != nil {
 		return nil, nil, err
 	}
