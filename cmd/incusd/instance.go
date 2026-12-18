@@ -562,6 +562,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				Config:       srcSnap.LocalConfig(),
 				Type:         opts.sourceInstance.Type(),
 				Snapshot:     true,
+				Stateful:     srcSnap.IsStateful(),
 				Devices:      snapLocalDevices,
 				Description:  srcSnap.Description(),
 				Ephemeral:    srcSnap.IsEphemeral(),
@@ -593,6 +594,22 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 		err = pool.RefreshInstance(inst, opts.sourceInstance, snapshots, opts.allowInconsistent, op)
 		if err != nil {
 			return nil, fmt.Errorf("Refresh instance: %w", err)
+		}
+
+		// Reconcile saved state before later refresh work can fail.
+		if inst.IsStateful() != opts.targetInstance.Stateful {
+			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.UpdateInstanceStatefulFlag(ctx, inst.ID(), opts.targetInstance.Stateful)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("Failed updating refreshed instance stateful flag: %w", err)
+			}
+
+			// Reload so that the backup file records the new flag.
+			inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		err = pool.CreateInstanceFromCopy(inst, opts.sourceInstance, !opts.instanceOnly, opts.allowInconsistent, op)

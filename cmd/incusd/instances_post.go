@@ -484,6 +484,19 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 			return err
 		}
 
+		// Reconcile saved state after a completed non-live refresh.
+		if migrationArgs.Refresh && !migrationArgs.Live && inst.IsStateful() != args.Stateful {
+			err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.UpdateInstanceStatefulFlag(ctx, inst.ID(), args.Stateful)
+			})
+			if err != nil {
+				err = fmt.Errorf("Failed updating refreshed instance stateful flag: %w", err)
+				instOp.Done(err)
+
+				return err
+			}
+		}
+
 		instOp.Done(nil) // Complete operation that was created earlier, to release lock.
 
 		if migrationArgs.StoragePool != "" || req.Devices != nil {
@@ -847,6 +860,14 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		req.Devices = refreshDevices
 	}
 
+	// Validate stateful copy names before contacting another cluster member.
+	if req.Stateful {
+		sourceName, _, _ := api.GetParentAndSnapshotName(source.Name())
+		if sourceName != req.Name {
+			return response.BadRequest(fmt.Errorf("Instance name cannot be changed during stateful copy (%q to %q)", sourceName, req.Name))
+		}
+	}
+
 	// When clustered, use the node name, otherwise use the hostname.
 	if s.ServerClustered {
 		serverName := s.ServerName
@@ -900,13 +921,6 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 					return clusterCopyContainerInternal(ctx, s, r, source, projectName, profiles, req)
 				}
 			}
-		}
-	}
-
-	if req.Stateful {
-		sourceName, _, _ := api.GetParentAndSnapshotName(source.Name())
-		if sourceName != req.Name {
-			return response.BadRequest(fmt.Errorf("Instance name cannot be changed during stateful copy (%q to %q)", sourceName, req.Name))
 		}
 	}
 
