@@ -10263,26 +10263,13 @@ func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 	return nil
 }
 
-// mergeEphemeralSnapshot merges an ephemeral snapshot back into its base disk and removes it.
+// mergeEphemeralSnapshot merges an ephemeral snapshot of a disk back into the node it was taken of and removes it.
 // On merge failure the overlay is kept attached as it still holds the guest's writes.
-func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) error {
+func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, diskName string, overlayNode string, baseNode string) error {
 	// Resume guest (this is needed as it will prevent merging the snapshot if paused).
 	err := d.resumeGuest(monitor)
 	if err != nil {
 		d.logger.Warn("Failed resuming instance", logger.Ctx{"err": err})
-	}
-
-	// Find the disk the snapshot belongs to, its writes get merged into the bottom of the disk's chain.
-	devNode := ""
-	for _, nodeName := range d.diskBlockNodes() {
-		if slices.Contains(ephemeralSnapshotNames(nodeName), overlayNode) {
-			devNode = nodeName
-			break
-		}
-	}
-
-	if devNode == "" {
-		d.logger.Warn("Disk of temporary storage snapshot not found, merging without checking its dirty bitmaps", logger.Ctx{"overlay": overlayNode})
 	}
 
 	// Merge the snapshot back into the source disk so we don't lose writes,
@@ -10292,14 +10279,13 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 			time.Sleep(time.Second)
 		}
 
-		if devNode != "" {
-			err = d.repairChainBottomBitmaps(monitor, devNode)
-			if err != nil {
-				continue
-			}
+		err = d.repairChainNodeBitmaps(monitor, diskName, baseNode)
+		if err != nil {
+			continue
 		}
 
-		err = monitor.BlockCommit(overlayNode, "", "")
+		// Without a base QEMU would merge into the deepest node, collapsing the disk's snapshot layers.
+		err = monitor.BlockCommit(overlayNode, "", baseNode)
 		if err == nil {
 			break
 		}
@@ -10356,7 +10342,7 @@ func (d *qemu) createEphemeralSnapshot(diskName string, diskSize int64, snapshot
 	}
 
 	cleanup := func() {
-		_ = d.mergeEphemeralSnapshot(monitor, snapshotDiskName)
+		_ = d.mergeEphemeralSnapshot(monitor, diskName, snapshotDiskName, blockDevName)
 	}
 
 	return cleanup, nil
@@ -10370,6 +10356,18 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 	if err != nil {
 		return nil, err
 	}
+
+	// The snapshot was taken of the disk's top node, which is where its writes get merged back into.
+	blockDevs, err := d.fetchBlockDeviceChain(monitor, diskName)
+	if err != nil {
+		return nil, fmt.Errorf("Failed fetching block device chain: %w", err)
+	}
+
+	if len(blockDevs) == 0 {
+		return nil, fmt.Errorf("No block device found for disk %q", diskName)
+	}
+
+	baseNode := blockDevs[len(blockDevs)-1]
 
 	reverter := revert.New()
 	defer reverter.Fail()
@@ -10570,7 +10568,7 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 		d.logger.Debug("Removed NBD storage target device")
 
 		// Merge snapshot back to the source disk so we don't lose the writes.
-		err = monitor.BlockCommit(snapshotDiskName, "", "")
+		err = monitor.BlockCommit(snapshotDiskName, "", baseNode)
 		if err != nil {
 			return fmt.Errorf("Failed merging migration storage snapshot: %w", err)
 		}
@@ -14107,10 +14105,10 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 	}
 
 	reverter.Add(func() {
-		// The merge writes into the bottom of the disk's chain, which a snapshot may have left refusing writes.
-		err := d.repairChainBottomBitmaps(monitor, devName)
+		// Snapshotting the disk may have left the commit base refusing writes.
+		err := d.repairChainNodeBitmaps(monitor, devName, currentRootNode)
 		if err == nil {
-			err = monitor.BlockCommit(nextOverlayName, "", "")
+			err = monitor.BlockCommit(nextOverlayName, "", currentRootNode)
 		}
 
 		if err != nil {
@@ -14298,18 +14296,32 @@ func (d *qemu) repairBitmaps(monitor *qmp.Monitor, nodeName string, backing any)
 	return nil
 }
 
-// repairChainBottomBitmaps makes the persistent dirty bitmaps of the chain bottom a commit without base writes into writable.
-func (d *qemu) repairChainBottomBitmaps(monitor *qmp.Monitor, devNode string) error {
-	blockDevs, err := d.fetchBlockDeviceChain(monitor, devNode)
+// repairChainNodeBitmaps repairs a chain node's persistent dirty bitmaps unless its names are ambiguous.
+func (d *qemu) repairChainNodeBitmaps(monitor *qmp.Monitor, diskName string, nodeName string) error {
+	blockDevs, err := d.fetchBlockDeviceChain(monitor, diskName)
 	if err != nil {
 		return err
 	}
 
-	if len(blockDevs) == 0 {
-		return fmt.Errorf("No block device found for disk %q", devNode)
+	index := slices.Index(blockDevs, nodeName)
+	if index < 0 {
+		return fmt.Errorf("Block node %q not found in the chain of disk %q", nodeName, diskName)
 	}
 
-	return d.repairBitmaps(monitor, blockDevs[0], nil)
+	var backing any
+	if index > 0 {
+		backing = blockDevs[index-1]
+	}
+
+	// Legacy layer names can collide with configured disks, so leave ambiguous chains unchanged.
+	for _, diskNode := range d.diskBlockNodes() {
+		if diskNode != diskName && (diskNode == nodeName || diskNode == backing) {
+			d.logger.Warn("Skipping dirty bitmap repair for ambiguous block node names", logger.Ctx{"disk": diskName, "node": nodeName, "backing": backing, "conflict": diskNode})
+			return nil
+		}
+	}
+
+	return d.repairBitmaps(monitor, nodeName, backing)
 }
 
 // diskBlockNodes returns the block node names of the instance's disks.

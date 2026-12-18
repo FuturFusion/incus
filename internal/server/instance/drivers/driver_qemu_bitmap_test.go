@@ -86,6 +86,7 @@ type bug107Monitor struct {
 	fdsets               []qmp.FdsetInfo
 	commands             []bug107Command
 	failReopen           bool
+	failBackingFile      bool
 	readOnlyOnParameters string
 	reverseNodeOrder     bool
 }
@@ -239,7 +240,13 @@ func (m *bug107Monitor) finish(job *bug107Job) {
 func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 	args := command.Arguments
 	switch command.Execute {
-	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "change-backing-file", "set-action":
+	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "set-action":
+		return map[string]any{}, nil
+	case "change-backing-file":
+		if m.failBackingFile {
+			return nil, errors.New("Injected backing file failure")
+		}
+
 		return map[string]any{}, nil
 	case "add-fd":
 		return map[string]int{"fdset-id": 99, "fd": 7}, nil
@@ -347,6 +354,12 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			m.nodes[name].damaged = false
 		}
 
+		return map[string]any{}, nil
+	case "blockdev-mirror":
+		m.jobs[args.JobID] = &bug107Job{status: "ready", ready: true}
+		return map[string]any{}, nil
+	case "block-job-cancel":
+		delete(m.jobs, args.Device)
 		return map[string]any{}, nil
 	case "block-commit":
 		top := args.Top
@@ -580,7 +593,7 @@ func TestBug107MergeEphemeralSnapshotReopensPersistentBitmaps(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			err = d.mergeEphemeralSnapshot(monitor, overlay)
+			err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -594,8 +607,8 @@ func TestBug107MergeEphemeralSnapshotReopensPersistentBitmaps(t *testing.T) {
 			}
 
 			commits := bug107Commands(model.commands, "block-commit")
-			if len(commits) != 1 || commits[0].Arguments.Base != "" || commits[0].Arguments.Top != "" {
-				t.Fatalf("Default-base commit changed: %#v", commits)
+			if len(commits) != 1 || commits[0].Arguments.Base != root || commits[0].Arguments.Top != "" {
+				t.Fatalf("Expected an active commit into %q: %#v", root, commits)
 			}
 
 			if base.damaged {
@@ -912,7 +925,7 @@ func testBug107DataFileDiscovery(t *testing.T, fdsets func(root string) []qmp.Fd
 		t.Fatal(err)
 	}
 
-	err = d.mergeEphemeralSnapshot(monitor, overlay)
+	err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
 
 	model.mu.Lock()
 	defer model.mu.Unlock()
@@ -996,7 +1009,7 @@ func TestBug107UnrelatedDiskCannotSupplyDataFile(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				err = d.mergeEphemeralSnapshot(monitor, overlay)
+				err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
 			}
 
 			if err == nil || !strings.Contains(err.Error(), "Failed identifying data-file") || !strings.Contains(err.Error(), root) {
@@ -1056,7 +1069,7 @@ func TestBug107ReopenFailurePreventsCommit(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					err = d.mergeEphemeralSnapshot(monitor, overlay)
+					err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
 				} else {
 					err = d.DeleteQcow2Snapshot("root", 0, "")
 				}
