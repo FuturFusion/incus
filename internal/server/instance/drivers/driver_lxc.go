@@ -4459,6 +4459,13 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 
 	defer op.Done(nil)
 
+	// A stateful restore requires a snapshot recorded as stateful.
+	if stateful && !sourceContainer.IsStateful() {
+		err = errors.New("Stateful snapshot restore requested but snapshot is stateless")
+		op.Done(err)
+		return err
+	}
+
 	// Initialize storage interface for the container.
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -4584,7 +4591,7 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 	} else {
 		args = db.InstanceArgs{
 			Architecture: d.Architecture(),
-			Config:       d.LocalConfig(),
+			Config:       maps.Clone(d.LocalConfig()),
 			Description:  d.Description(),
 			Devices:      d.LocalDevices(),
 			Ephemeral:    d.IsEphemeral(),
@@ -4602,6 +4609,21 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 			args.Config["volatile.last_state.idmap"] = lastIdmap
 		} else {
 			delete(args.Config, "volatile.last_state.idmap")
+		}
+	}
+
+	// A stateless restore clears readiness and preserves power unless it stopped the instance.
+	if !stateful {
+		args.Config["volatile.last_state.ready"] = "false"
+		if wasRunning {
+			args.Config["volatile.last_state.power"] = instance.PowerStateStopped
+		} else {
+			power, ok := d.localConfig["volatile.last_state.power"]
+			if ok {
+				args.Config["volatile.last_state.power"] = power
+			} else {
+				delete(args.Config, "volatile.last_state.power")
+			}
 		}
 	}
 
@@ -4642,13 +4664,8 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		}
 
 		// Remove the state from the parent container; we only keep this in snapshots.
-		err2 := os.RemoveAll(d.StatePath())
-		if err2 != nil && !errors.Is(err, fs.ErrNotExist) {
-			op.Done(err)
-			return err
-		}
-
-		if err != nil {
+		err = os.RemoveAll(d.StatePath())
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			op.Done(err)
 			return err
 		}

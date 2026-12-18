@@ -8146,6 +8146,13 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 
 	var ctxMap logger.Ctx
 
+	// A stateful restore requires a snapshot recorded as stateful.
+	if stateful && !source.IsStateful() {
+		err = errors.New("Stateful snapshot restore requested but snapshot is stateless")
+		op.Done(err)
+		return err
+	}
+
 	// Load the storage driver.
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -8167,29 +8174,14 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		ephemeral := d.IsEphemeral()
 		if ephemeral {
 			// Unset ephemeral flag.
-			args := db.InstanceArgs{
-				Architecture: d.Architecture(),
-				Config:       d.LocalConfig(),
-				Description:  d.Description(),
-				Devices:      d.LocalDevices(),
-				Ephemeral:    false,
-				Profiles:     d.Profiles(),
-				Project:      d.Project().Name,
-				Type:         d.Type(),
-				Snapshot:     d.IsSnapshot(),
-			}
-
-			err := d.Update(args, false)
+			err := d.setEphemeral(false)
 			if err != nil {
 				op.Done(err)
 				return err
 			}
 
 			// On function return, set the flag back on.
-			defer func() {
-				args.Ephemeral = ephemeral
-				_ = d.Update(args, false)
-			}()
+			defer d.restoreEphemeral(d, ephemeral)
 		}
 
 		// This will unmount the instance storage.
@@ -8229,7 +8221,7 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		// Restore the configuration.
 		args = db.InstanceArgs{
 			Architecture: source.Architecture(),
-			Config:       source.LocalConfig(),
+			Config:       maps.Clone(source.LocalConfig()),
 			Description:  source.Description(),
 			Devices:      source.LocalDevices(),
 			Ephemeral:    source.IsEphemeral(),
@@ -8241,7 +8233,7 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 	} else {
 		args = db.InstanceArgs{
 			Architecture: d.Architecture(),
-			Config:       d.LocalConfig(),
+			Config:       maps.Clone(d.LocalConfig()),
 			Description:  d.Description(),
 			Devices:      d.LocalDevices(),
 			Ephemeral:    d.IsEphemeral(),
@@ -8252,6 +8244,21 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		}
 
 		args.Config["volatile.uuid.generation"] = source.LocalConfig()["volatile.uuid.generation"]
+	}
+
+	// A stateless restore clears readiness and preserves power unless it stopped the instance.
+	if !stateful {
+		args.Config["volatile.last_state.ready"] = "false"
+		if wasRunning {
+			args.Config["volatile.last_state.power"] = instance.PowerStateStopped
+		} else {
+			power, ok := d.localConfig["volatile.last_state.power"]
+			if ok {
+				args.Config["volatile.last_state.power"] = power
+			} else {
+				delete(args.Config, "volatile.last_state.power")
+			}
+		}
 	}
 
 	// Don't pass as user-requested as there's no way to fix a bad config.
