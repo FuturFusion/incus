@@ -15722,6 +15722,21 @@ func (d *qemu) CreateBitmap(deviceNames []string, data api.StorageVolumeBitmapsP
 			return fmt.Errorf("Failed fetching disk chain: %w", err)
 		}
 
+		if len(blockDevs) == 0 {
+			// The root disk is always attached, so the bitmap must not go on without it.
+			if internalInstance.IsRootDiskDevice(d.expandedDevices[devName]) {
+				return fmt.Errorf("No block device found for root disk %q", devName)
+			}
+
+			// Only the instance-wide request names several disks, a disk asked for on its own must be attached.
+			if len(deviceNames) == 1 {
+				return fmt.Errorf("No block device found for disk %q", devName)
+			}
+
+			// Filesystem shares as well as detached or missing optional disks have no block node.
+			continue
+		}
+
 		blockNames = append(blockNames, blockDevs[len(blockDevs)-1])
 	}
 
@@ -15748,6 +15763,10 @@ func (d *qemu) DeleteBitmap(deviceName string, bitmapName string) error {
 		return fmt.Errorf("Failed fetching disk chain: %w", err)
 	}
 
+	if len(blockDevs) == 0 {
+		return fmt.Errorf("No block device found for disk %q", deviceName)
+	}
+
 	blockName := blockDevs[len(blockDevs)-1]
 
 	err = monitor.RemoveDirtyBitmap(blockName, bitmapName)
@@ -15771,6 +15790,10 @@ func (d *qemu) GetBitmaps(deviceName string) ([]api.StorageVolumeBitmap, error) 
 	blockDevs, err := d.fetchBlockDeviceChain(monitor, nodeName)
 	if err != nil {
 		return nil, fmt.Errorf("Failed fetching disk chain: %w", err)
+	}
+
+	if len(blockDevs) == 0 {
+		return nil, fmt.Errorf("No block device found for disk %q", deviceName)
 	}
 
 	// Look the node up directly, the device may sit behind a filter during an NBD export.
