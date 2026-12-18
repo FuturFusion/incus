@@ -12571,34 +12571,8 @@ func (b *backend) GetInstanceAllDisksNBD(inst instance.Instance, reuse bool) (ne
 		return nil, nil, errors.New("Exporting all disks over NBD is only available on running instances")
 	}
 
-	// Additional connections don't hold the NBD lock, the initial connection does.
-	if reuse {
-		return inst.ConnectNBDAllDisks(true)
-	}
-
-	unlock, err := nbdOperationLock(inst.Project().Name, inst.Name())
-	if err != nil {
-		return nil, nil, err
-	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
-
-	reverter.Add(func() { unlock() })
-
-	conn, disconnect, err := inst.ConnectNBDAllDisks(false)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	cleanup := func() {
-		disconnect()
-		unlock()
-	}
-
-	reverter.Success()
-
-	return conn, cleanup, nil
+	// The session holds the instance's NBD lock until its teardown is done, see ConnectNBDAllDisks.
+	return inst.ConnectNBDAllDisks(reuse)
 }
 
 // GetCustomVolumeNBD returns an NBD connection to a VM's additional disk.

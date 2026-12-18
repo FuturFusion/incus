@@ -1902,11 +1902,26 @@ func DevicesMapFromDevices(devices map[string]map[string]string) map[string]map[
 // nbdOperationLock acquires a lock for NBD operations on an instance and
 // returns an unlock function.
 func nbdOperationLock(projectName string, instanceName string) (locking.UnlockFunc, error) {
+	return NBDOperationLock(projectName, instanceName, 0)
+}
+
+// NBDOperationLock acquires the lock for NBD operations on an instance, waiting up to timeout for its current holder.
+func NBDOperationLock(projectName string, instanceName string, timeout time.Duration) (locking.UnlockFunc, error) {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "instance": instanceName})
 	l.Debug("Acquiring NBD lock for instance")
 	defer l.Debug("NBD lock acquired for instance")
 
-	unlock, _ := locking.TryLock(fmt.Sprintf("NBDInstanceOperation_%s", project.Instance(projectName, instanceName)))
+	lockName := fmt.Sprintf("NBDInstanceOperation_%s", project.Instance(projectName, instanceName))
+	unlock, _ := locking.TryLock(lockName)
+
+	// The holder may be ending, such as the teardown of the previous NBD session.
+	if unlock == nil && timeout > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		unlock, _ = locking.Lock(ctx, lockName)
+	}
+
 	if unlock == nil {
 		return nil, fmt.Errorf("NBD operation for instance %s already in progress", instanceName)
 	}

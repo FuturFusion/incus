@@ -16731,23 +16731,30 @@ var (
 	nbdSessions   = map[int]*nbdSession{}
 )
 
+// nbdAllDisksLockTimeout bounds how long a new NBD session waits for the instance's NBD lock.
+var nbdAllDisksLockTimeout = 30 * time.Second
+
 // releaseNBDSession drops one connection from the instance's NBD session, stopping the session
 // when no connections are left.
 func (d *qemu) releaseNBDSession() {
 	nbdSessionsMu.Lock()
-	defer nbdSessionsMu.Unlock()
 
 	session := nbdSessions[d.id]
 	if session == nil {
+		nbdSessionsMu.Unlock()
 		return
 	}
 
 	session.connections--
 	if session.connections > 0 {
+		nbdSessionsMu.Unlock()
 		return
 	}
 
 	delete(nbdSessions, d.id)
+	nbdSessionsMu.Unlock()
+
+	// The session's NBD lock keeps a new session out until the teardown is done.
 	session.stop()
 }
 
@@ -16755,6 +16762,22 @@ func (d *qemu) releaseNBDSession() {
 // When reuse is true, an additional connection to an already running NBD server is returned instead.
 // The NBD server is stopped once all of its connections are closed.
 func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
+	// A new session holds the instance's NBD lock until its teardown is done, waiting for the previous one's.
+	var releaseOperation func()
+	if !reuse {
+		var err error
+		releaseOperation, err = storagePools.NBDOperationLock(d.Project().Name, d.Name(), nbdAllDisksLockTimeout)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		defer func() {
+			if releaseOperation != nil {
+				releaseOperation()
+			}
+		}()
+	}
+
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return nil, nil, err
@@ -17036,9 +17059,11 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
 	}
 
-	// Register the session, it's stopped once its last connection is released.
+	// Register the session, it's stopped once its last connection is released and then releases the NBD lock.
+	sessionUnlock := releaseOperation
 	nbdSessionsMu.Lock()
-	nbdSessions[d.id] = &nbdSession{connections: 1, stop: stop}
+	nbdSessions[d.id] = &nbdSession{connections: 1, stop: func() { stop(); sessionUnlock() }}
+	releaseOperation = nil
 	nbdSessionsMu.Unlock()
 
 	return nbdConn, d.releaseNBDSession, nil
