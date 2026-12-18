@@ -1111,7 +1111,7 @@ func (d *qemu) runStopHook(target string, reason string) error {
 
 	// Reboot the instance on our own lock, other requests must not join it.
 	if target == "reboot" || autoRestart {
-		err = d.start(false, op)
+		err = d.start(false, op, nil)
 		if err != nil {
 			op.Done(err)
 			return err
@@ -2000,7 +2000,7 @@ func (d *qemu) checkStateStorage() error {
 
 // Start starts the instance.
 func (d *qemu) Start(stateful bool) error {
-	return d.start(stateful, nil)
+	return d.start(stateful, nil, nil)
 }
 
 // runStartupScriptlet runs startup scriptlets at config, early, pre-start and post-start stages.
@@ -2078,8 +2078,8 @@ func (d *qemu) startupHook(monitor *qmp.Monitor, stage string) error {
 	return d.runStartupScriptlet(monitor, stage)
 }
 
-// start starts the instance and can use an existing InstanceOperation lock.
-func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
+// start starts the instance, can use an existing InstanceOperation lock and marks executionCommitted once the guest may run.
+func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executionCommitted *bool) error {
 	d.logger.Debug("Start started", logger.Ctx{"stateful": stateful})
 	defer d.logger.Debug("Start finished", logger.Ctx{"stateful": stateful})
 
@@ -2998,6 +2998,11 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) error {
 			op.Done(err)
 			return err
 		}
+	}
+
+	// The guest may run from here on, even if the command reports an error.
+	if executionCommitted != nil {
+		*executionCommitted = true
 	}
 
 	// Start the VM.
@@ -11853,6 +11858,10 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	// The error is recorded before closing as errgroup only cancels the context after the routine returns.
 	var fsTransferErr error
 	fsTransferDone := make(chan struct{})
+
+	// Set once the guest may have run here, so that no rollback reclaims the target anymore.
+	var executionCommitted bool
+
 	g.Go(func() (retErr error) {
 		defer func() {
 			fsTransferErr = retErr
@@ -12108,10 +12117,13 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			// starting from the migrated state file or migration state connection.
 			d.stateful = true
 
-			err = d.start(true, args.InstanceOperation)
+			err = d.start(true, args.InstanceOperation, &executionCommitted)
 			if err != nil {
 				return err
 			}
+
+			// The guest runs here now, also when another start had already started it.
+			executionCommitted = true
 		}
 
 		return nil
@@ -12121,10 +12133,22 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Wait until the filesystem transfer routine has finished.
 		<-fsTransferDone
 
+		// Skip receive rollback once target execution may have been released.
+		if executionCommitted {
+			reverter.Success()
+
+			if clusterMove {
+				defer d.lockStorageExclusive(d, pool)
+			}
+		}
+
 		// If the transfer failed or the context is cancelled by this stage, then an error has occurred.
 		// Wait for all routines to finish and collect the first error that occurred.
 		if fsTransferErr != nil || ctx.Err() != nil {
 			err := g.Wait()
+			if err != nil && executionCommitted {
+				err = fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, err)
+			}
 
 			// Send failure response to source.
 			msg := migration.MigrationControl{
@@ -12153,7 +12177,12 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		err := args.ControlSend(&msg)
 		if err != nil {
 			d.logger.Warn("Failed sending migration success to source", logger.Ctx{"err": err})
-			return fmt.Errorf("Failed sending migration success to source: %w", err)
+			err = fmt.Errorf("Failed sending migration success to source: %w", err)
+			if executionCommitted {
+				return fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, err)
+			}
+
+			return err
 		}
 
 		// Wait for all routines to finish (in this case it will be the control monitor) but do
@@ -12161,10 +12190,6 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		_ = g.Wait()
 
 		reverter.Success()
-
-		if args.Live && clusterMove {
-			d.lockStorageExclusive(d, pool)
-		}
 
 		return nil
 	}

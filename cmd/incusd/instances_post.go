@@ -426,13 +426,25 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 	// Copy reverter so far so we can use it inside run after this function has finished.
 	runReverter := reverter.Clone()
 
-	run := func(op *operations.Operation) error {
+	run := func(op *operations.Operation) (retErr error) {
 		defer runReverter.Fail()
 
 		sink.instance.SetOperation(op)
 
 		// And finally run the migration.
 		err = sink.do(instOp)
+
+		// Skip creation rollback once a live VM may have run on the target.
+		if migrationArgs.Live && inst.Type() == instancetype.VM && (err == nil || errors.Is(err, instance.ErrMigrationTargetExecutionCommitted)) {
+			runReverter.Success()
+
+			defer func() {
+				if retErr != nil && !errors.Is(retErr, instance.ErrMigrationTargetExecutionCommitted) {
+					retErr = fmt.Errorf("%w: %w", instance.ErrMigrationTargetExecutionCommitted, retErr)
+				}
+			}()
+		}
+
 		if err != nil {
 			err = fmt.Errorf("Error transferring instance data: %w", err)
 			instOp.Done(err) // Complete operation that was created earlier, to release lock.
