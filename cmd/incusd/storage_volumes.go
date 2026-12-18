@@ -959,8 +959,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		req.Source.Type = "copy"
 	}
 
+	// A cluster member only sends the dependent flag for a volume it moves along with its instance.
+	memberTransfer := req.Source.Type == "migration" && req.Source.Mode == "pull" && isClusterNotification(r)
+
 	// A copy is a standalone volume, also when its source is a dependent volume and on every route below.
-	if req.Source.Type == "copy" || req.Source.Type == "migration" {
+	if req.Source.Type == "copy" || (req.Source.Type == "migration" && !memberTransfer) {
 		req.Config = standaloneVolumeConfig(req.Config)
 	}
 
@@ -1848,6 +1851,19 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 			newVolumeName = srcVolumeName
 		}
 
+		// The destination creates the volume from the request, so it needs the volume's own properties.
+		var srcVol *db.StorageVolume
+		err := s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			srcVol, err = tx.GetStoragePoolVolume(ctx, srcPool.ID(), srcProjectName, db.StoragePoolVolumeTypeCustom, srcVolumeName, true)
+
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed loading storage volume %q: %w", srcVolumeName, err)
+		}
+
 		networkCert := s.Endpoints.NetworkCert()
 
 		// Connect to the destination member, i.e. the member to migrate the custom volume to.
@@ -1898,8 +1914,13 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 
 		// Request pull mode migration on destination.
 		destOp, err := dest.CreateStoragePoolVolumeFromMigration(newPoolName, api.StorageVolumesPost{
-			Name: newVolumeName,
-			Type: "custom",
+			StorageVolumePut: api.StorageVolumePut{
+				Config:      standaloneVolumeConfig(srcVol.Config),
+				Description: srcVol.Description,
+			},
+			Name:        newVolumeName,
+			Type:        "custom",
+			ContentType: srcVol.ContentType,
 			Source: api.StorageVolumeSource{
 				Type:        "migration",
 				Mode:        "pull",

@@ -264,6 +264,24 @@ func (s *nearLiveMigrationTestSuite) TestDependentDiskTransferRollbackOwnership(
 		},
 	}
 
+	// The transfer reads the record of each source volume.
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, daemonTestSuiteDefaultStoragePool)
+		if err != nil {
+			return err
+		}
+
+		for _, volName := range []string{"existing", "new"} {
+			_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, volName, "", db.StoragePoolVolumeTypeCustom, poolID, nil, db.StoragePoolVolumeContentTypeFS, time.Now())
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	s.Req.NoError(err)
+
 	for _, tt := range tests {
 		s.Run(tt.name, func() {
 			req := s.Require()
@@ -300,10 +318,11 @@ func (s *nearLiveMigrationTestSuite) TestDependentDiskTransferRollbackOwnership(
 				wrapped.disks = append(wrapped.disks, deviceConfig.DeviceNamed{
 					Name: "disk-" + volName,
 					Config: deviceConfig.Device{
-						"type":   "disk",
-						"pool":   daemonTestSuiteDefaultStoragePool,
-						"source": volName,
-						"path":   "/mnt/" + volName,
+						"type":      "disk",
+						"pool":      daemonTestSuiteDefaultStoragePool,
+						"source":    volName,
+						"path":      "/mnt/" + volName,
+						"dependent": "true",
 					},
 				})
 			}

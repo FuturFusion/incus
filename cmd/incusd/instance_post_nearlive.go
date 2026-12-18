@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 	"time"
 
 	incus "github.com/lxc/incus/v7/client"
@@ -145,6 +146,30 @@ func (t *dependentDiskTransfer) transfer(ctx context.Context, snapName string, r
 			return fmt.Errorf("Failed loading storage pool: %w", err)
 		}
 
+		// The target creates the volume from the request, so it needs the volume's own properties.
+		var dbVol *db.StorageVolume
+		err = t.s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+
+			dbVol, err = tx.GetStoragePoolVolume(ctx, diskPool.ID(), t.storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed loading dependent volume %q: %w", volName, err)
+		}
+
+		// The volume stays dependent on the target, as it moves along with its instance.
+		config := maps.Clone(dbVol.Config)
+		if config == nil {
+			config = map[string]string{}
+		}
+
+		config["dependent"] = "true"
+
+		// A dependent volume follows its instance's snapshots, also when its source lost the flag.
+		maps.DeleteFunc(config, func(key string, _ string) bool { return strings.HasPrefix(key, "snapshots.") })
+
 		// Snapshot the volume.
 		if snapName != "" {
 			err = diskPool.CreateCustomVolumeSnapshot(t.storageProjectName, volName, snapName, time.Time{}, false, t.op)
@@ -187,8 +212,13 @@ func (t *dependentDiskTransfer) transfer(ctx context.Context, snapName string, r
 		}
 
 		err = t.target.CreateStoragePoolVolume(poolName, api.StorageVolumesPost{
-			Name: volName,
-			Type: "custom",
+			StorageVolumePut: api.StorageVolumePut{
+				Config:      config,
+				Description: dbVol.Description,
+			},
+			Name:        volName,
+			Type:        "custom",
+			ContentType: dbVol.ContentType,
 			Source: api.StorageVolumeSource{
 				Type:        "migration",
 				Mode:        "pull",
