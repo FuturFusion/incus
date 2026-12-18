@@ -619,6 +619,11 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 		// Allow overriding or adding properties
 		maps.Copy(info.Properties, req.Properties)
 
+		// Keep the stored filename unless the request sets one.
+		if req.Filename != "" {
+			info.Filename = req.Filename
+		}
+
 		// Get profile IDs
 		if req.Profiles == nil {
 			req.Profiles = []string{api.ProjectDefaultName}
@@ -639,7 +644,7 @@ func imgPostRemoteInfo(ctx context.Context, s *state.State, r *http.Request, req
 
 		// Update the DB record if needed
 		if req.Public || req.AutoUpdate || req.Filename != "" || len(req.Properties) > 0 || len(req.Profiles) > 0 {
-			err := tx.UpdateImage(ctx, id, req.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, project, profileIDs)
+			err := tx.UpdateImage(ctx, id, info.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, project, profileIDs)
 			if err != nil {
 				return err
 			}
@@ -744,8 +749,13 @@ func imgPostURLInfo(ctx context.Context, s *state.State, r *http.Request, req ap
 		// Allow overriding or adding properties
 		maps.Copy(info.Properties, req.Properties)
 
+		// Keep the stored filename unless the request sets one.
+		if req.Filename != "" {
+			info.Filename = req.Filename
+		}
+
 		if req.Public || req.AutoUpdate || req.Filename != "" || len(req.Properties) > 0 {
-			err := tx.UpdateImage(ctx, id, req.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, "", nil)
+			err := tx.UpdateImage(ctx, id, info.Filename, info.Size, req.Public, req.AutoUpdate, info.Architecture, info.CreatedAt, info.ExpiresAt, info.Properties, "", nil)
 			if err != nil {
 				return err
 			}
