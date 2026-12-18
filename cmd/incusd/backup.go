@@ -131,7 +131,7 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 		target := internalUtil.VarPath("backups", "instances", project.Instance(sourceInst.Project().Name, b.Name()))
 
 		l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
-		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
 		}
@@ -511,7 +511,7 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 		target := internalUtil.VarPath("backups", "custom", pool.Name(), project.StorageVolume(projectName, backupRow.Name))
 
 		l.Debug("Opening backup file for writing", logger.Ctx{"path": target})
-		fileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		fileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return fmt.Errorf("Error opening backup file for writing %q: %w", target, err)
 		}
@@ -793,7 +793,7 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 		target := internalUtil.VarPath("backups", "buckets", pool.Name(), project.StorageBucket(projectName, backupRow.Name))
 
 		l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
-		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
 		}
