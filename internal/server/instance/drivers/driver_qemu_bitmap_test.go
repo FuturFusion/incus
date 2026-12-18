@@ -802,7 +802,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		return map[string]any{}, nil
-	case "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
+	case "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add", "migrate-incoming":
 		return map[string]any{}, nil
 	case "cont":
 		for name := range m.nodes {
