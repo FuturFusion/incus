@@ -50,11 +50,17 @@ type StoragePoolBucketBackup struct {
 	CompressionAlgorithm string
 }
 
-// Returns the ID of the instance backup with the given name.
-func (c *ClusterTx) getInstanceBackupID(ctx context.Context, name string) (int, error) {
-	q := "SELECT id FROM instances_backups WHERE name=?"
+// Returns the ID of the instance backup with the given name in the given project.
+func (c *ClusterTx) getInstanceBackupID(ctx context.Context, projectName string, name string) (int, error) {
+	q := `
+SELECT instances_backups.id
+    FROM instances_backups
+    JOIN instances ON instances.id=instances_backups.instance_id
+    JOIN projects ON projects.id=instances.project_id
+    WHERE projects.name=? AND instances_backups.name=?
+`
 	id := -1
-	arg1 := []any{name}
+	arg1 := []any{projectName, name}
 	arg2 := []any{&id}
 
 	err := dbQueryRowScan(ctx, c, q, arg1, arg2)
@@ -196,9 +202,15 @@ func (c *ClusterTx) MoveInstanceBackups(ctx context.Context, sourceID int, targe
 
 // CreateInstanceBackup creates a new backup.
 func (c *ClusterTx) CreateInstanceBackup(ctx context.Context, args InstanceBackup) error {
-	_, err := c.getInstanceBackupID(ctx, args.Name)
+	// Backup names are unique per instance.
+	var id int
+	err := dbQueryRowScan(ctx, c, "SELECT id FROM instances_backups WHERE instance_id=? AND name=?", []any{args.InstanceID, args.Name}, []any{&id})
 	if err == nil {
 		return ErrAlreadyDefined
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 
 	instanceOnlyInt := 0
@@ -238,9 +250,9 @@ func (c *ClusterTx) CreateInstanceBackup(ctx context.Context, args InstanceBacku
 	return nil
 }
 
-// DeleteInstanceBackup removes the instance backup with the given name from the database.
-func (c *ClusterTx) DeleteInstanceBackup(ctx context.Context, name string) error {
-	id, err := c.getInstanceBackupID(ctx, name)
+// DeleteInstanceBackup removes the instance backup with the given name in the given project from the database.
+func (c *ClusterTx) DeleteInstanceBackup(ctx context.Context, projectName string, name string) error {
+	id, err := c.getInstanceBackupID(ctx, projectName, name)
 	if err != nil {
 		return err
 	}
@@ -253,10 +265,14 @@ func (c *ClusterTx) DeleteInstanceBackup(ctx context.Context, name string) error
 	return nil
 }
 
-// RenameInstanceBackup renames an instance backup from the given current name
-// to the new one.
-func (c *ClusterTx) RenameInstanceBackup(ctx context.Context, oldName, newName string) error {
-	str := "UPDATE instances_backups SET name = ? WHERE name = ?"
+// RenameInstanceBackup renames an instance backup in the given project from the given current name to the new one.
+func (c *ClusterTx) RenameInstanceBackup(ctx context.Context, projectName string, oldName string, newName string) error {
+	id, err := c.getInstanceBackupID(ctx, projectName, oldName)
+	if err != nil {
+		return err
+	}
+
+	str := "UPDATE instances_backups SET name = ? WHERE id = ?"
 	stmt, err := c.tx.PrepareContext(ctx, str)
 	if err != nil {
 		return err
@@ -267,12 +283,12 @@ func (c *ClusterTx) RenameInstanceBackup(ctx context.Context, oldName, newName s
 	logger.Debug(
 		"Calling SQL Query",
 		logger.Ctx{
-			"query":   "UPDATE instances_backups SET name = ? WHERE name = ?",
+			"query":   str,
 			"oldName": oldName,
 			"newName": newName,
 		},
 	)
-	_, err = stmt.ExecContext(ctx, newName, oldName)
+	_, err = stmt.ExecContext(ctx, newName, id)
 	if err != nil {
 		return err
 	}
@@ -362,7 +378,7 @@ func (c *ClusterTx) GetExpiredStorageVolumeBackups(ctx context.Context) ([]Stora
 	return backups, nil
 }
 
-// GetStoragePoolVolumeBackups returns a list of volume backups.
+// GetStoragePoolVolumeBackups returns a list of the backups of the custom volume on this member or on a remote pool.
 func (c *ClusterTx) GetStoragePoolVolumeBackups(ctx context.Context, projectName string, volumeName string, poolID int64) ([]StoragePoolVolumeBackup, error) {
 	q := `
 	SELECT
@@ -377,6 +393,7 @@ func (c *ClusterTx) GetStoragePoolVolumeBackups(ctx context.Context, projectName
 	JOIN storage_volumes ON storage_volumes.id=backups.storage_volume_id
 	JOIN projects ON projects.id=storage_volumes.project_id
 	WHERE projects.name=? AND storage_volumes.name=? AND storage_volumes.storage_pool_id=?
+		AND storage_volumes.type=? AND (storage_volumes.node_id=? OR storage_volumes.node_id IS NULL)
 	ORDER BY backups.id
 	`
 
@@ -396,7 +413,7 @@ func (c *ClusterTx) GetStoragePoolVolumeBackups(ctx context.Context, projectName
 		backups = append(backups, b)
 
 		return nil
-	}, projectName, volumeName, poolID)
+	}, projectName, volumeName, poolID, StoragePoolVolumeTypeCustom, c.nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -404,16 +421,17 @@ func (c *ClusterTx) GetStoragePoolVolumeBackups(ctx context.Context, projectName
 	return backups, nil
 }
 
-// GetStoragePoolVolumeBackupsNames returns the names of all backups of the storage volume with the given name.
+// GetStoragePoolVolumeBackupsNames returns the names of all backups of the custom volume on this member or on a remote pool.
 func (c *ClusterTx) GetStoragePoolVolumeBackupsNames(ctx context.Context, projectName string, volumeName string, poolID int64) ([]string, error) {
 	var result []string
 
 	q := `SELECT storage_volumes_backups.name FROM storage_volumes_backups
 JOIN storage_volumes ON storage_volumes_backups.storage_volume_id=storage_volumes.id
 JOIN projects ON projects.id=storage_volumes.project_id
-WHERE projects.name=? AND storage_volumes.name=?
+WHERE projects.name=? AND storage_volumes.name=? AND storage_volumes.storage_pool_id=?
+  AND storage_volumes.type=? AND (storage_volumes.node_id=? OR storage_volumes.node_id IS NULL)
 ORDER BY storage_volumes_backups.id`
-	inargs := []any{projectName, volumeName}
+	inargs := []any{projectName, volumeName, poolID, StoragePoolVolumeTypeCustom, c.nodeID}
 	outfmt := []any{volumeName}
 
 	dbResults, err := queryScan(ctx, c, q, inargs, outfmt)
@@ -430,9 +448,15 @@ ORDER BY storage_volumes_backups.id`
 
 // CreateStoragePoolVolumeBackup creates a new storage volume backup.
 func (c *ClusterTx) CreateStoragePoolVolumeBackup(ctx context.Context, args StoragePoolVolumeBackup) error {
-	_, err := c.getStoragePoolVolumeBackupID(ctx, args.Name)
+	// Backup names are unique per volume.
+	var id int
+	err := dbQueryRowScan(ctx, c, "SELECT id FROM storage_volumes_backups WHERE storage_volume_id=? AND name=?", []any{args.VolumeID, args.Name}, []any{&id})
 	if err == nil {
 		return ErrAlreadyDefined
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 
 	volumeOnlyInt := 0
@@ -467,11 +491,19 @@ func (c *ClusterTx) CreateStoragePoolVolumeBackup(ctx context.Context, args Stor
 	return nil
 }
 
-// Returns the ID of the storage volume backup with the given name.
-func (c *ClusterTx) getStoragePoolVolumeBackupID(ctx context.Context, name string) (int, error) {
-	q := "SELECT id FROM storage_volumes_backups WHERE name=?"
+// Returns the ID of the backup with the given name of a custom volume of the given project and pool on this member or on a remote pool.
+func (c *ClusterTx) getStoragePoolVolumeBackupID(ctx context.Context, projectName string, poolName string, name string) (int, error) {
+	q := `
+SELECT backups.id
+FROM storage_volumes_backups AS backups
+JOIN storage_volumes ON storage_volumes.id=backups.storage_volume_id
+JOIN projects ON projects.id=storage_volumes.project_id
+JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id
+WHERE projects.name=? AND storage_pools.name=? AND backups.name=?
+	AND storage_volumes.type=? AND (storage_volumes.node_id=? OR storage_volumes.node_id IS NULL)
+`
 	id := -1
-	arg1 := []any{name}
+	arg1 := []any{projectName, poolName, name, StoragePoolVolumeTypeCustom, c.nodeID}
 	arg2 := []any{&id}
 
 	err := dbQueryRowScan(ctx, c, q, arg1, arg2)
@@ -482,9 +514,9 @@ func (c *ClusterTx) getStoragePoolVolumeBackupID(ctx context.Context, name strin
 	return id, err
 }
 
-// DeleteStoragePoolVolumeBackup removes the storage volume backup with the given name from the database.
-func (c *ClusterTx) DeleteStoragePoolVolumeBackup(ctx context.Context, name string) error {
-	id, err := c.getStoragePoolVolumeBackupID(ctx, name)
+// DeleteStoragePoolVolumeBackup removes the backup with the given name of a custom volume of the given project and pool from the database.
+func (c *ClusterTx) DeleteStoragePoolVolumeBackup(ctx context.Context, projectName string, poolName string, name string) error {
+	id, err := c.getStoragePoolVolumeBackupID(ctx, projectName, poolName, name)
 	if err != nil {
 		return err
 	}
@@ -497,7 +529,7 @@ func (c *ClusterTx) DeleteStoragePoolVolumeBackup(ctx context.Context, name stri
 	return nil
 }
 
-// GetStoragePoolVolumeBackup returns the volume backup with the given name.
+// GetStoragePoolVolumeBackup returns the backup with the given name of a custom volume of the given project and pool on this member or on a remote pool.
 func (c *ClusterTx) GetStoragePoolVolumeBackup(ctx context.Context, projectName string, poolName string, backupName string) (StoragePoolVolumeBackup, error) {
 	args := StoragePoolVolumeBackup{}
 	q := `
@@ -512,9 +544,11 @@ SELECT
 FROM storage_volumes_backups AS backups
 JOIN storage_volumes ON storage_volumes.id=backups.storage_volume_id
 JOIN projects ON projects.id=storage_volumes.project_id
-WHERE projects.name=? AND backups.name=?
+JOIN storage_pools ON storage_pools.id=storage_volumes.storage_pool_id
+WHERE projects.name=? AND storage_pools.name=? AND backups.name=?
+	AND storage_volumes.type=? AND (storage_volumes.node_id=? OR storage_volumes.node_id IS NULL)
 `
-	arg1 := []any{projectName, backupName}
+	arg1 := []any{projectName, poolName, backupName, StoragePoolVolumeTypeCustom, c.nodeID}
 	outfmt := []any{&args.ID, &args.VolumeID, &args.Name, &args.CreationDate, &args.ExpiryDate, &args.VolumeOnly, &args.OptimizedStorage}
 
 	err := dbQueryRowScan(ctx, c, q, arg1, outfmt)
@@ -561,10 +595,14 @@ WHERE backups.id=?
 	return args, nil
 }
 
-// RenameVolumeBackup renames a volume backup from the given current name
-// to the new one.
-func (c *ClusterTx) RenameVolumeBackup(ctx context.Context, oldName, newName string) error {
-	str := "UPDATE storage_volumes_backups SET name = ? WHERE name = ?"
+// RenameVolumeBackup renames a backup of a custom volume of the given project and pool from the given current name to the new one.
+func (c *ClusterTx) RenameVolumeBackup(ctx context.Context, projectName string, poolName string, oldName string, newName string) error {
+	id, err := c.getStoragePoolVolumeBackupID(ctx, projectName, poolName, oldName)
+	if err != nil {
+		return err
+	}
+
+	str := "UPDATE storage_volumes_backups SET name = ? WHERE id = ?"
 	stmt, err := c.tx.Prepare(str)
 	if err != nil {
 		return err
@@ -575,12 +613,12 @@ func (c *ClusterTx) RenameVolumeBackup(ctx context.Context, oldName, newName str
 	logger.Debug(
 		"Calling SQL Query",
 		logger.Ctx{
-			"query":   "UPDATE storage_volumes_backups SET name = ? WHERE name = ?",
+			"query":   str,
 			"oldName": oldName,
 			"newName": newName,
 		},
 	)
-	_, err = stmt.Exec(newName, oldName)
+	_, err = stmt.Exec(newName, id)
 	if err != nil {
 		return err
 	}

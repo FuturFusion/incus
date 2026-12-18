@@ -74,7 +74,7 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 
 		reverter.Add(func() {
 			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.DeleteInstanceBackup(ctx, args.Name)
+				return tx.DeleteInstanceBackup(ctx, sourceInst.Project().Name, args.Name)
 			})
 		})
 
@@ -469,7 +469,7 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 
 		reverter.Add(func() {
 			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.DeleteStoragePoolVolumeBackup(ctx, args.Name)
+				return tx.DeleteStoragePoolVolumeBackup(ctx, projectName, poolName, args.Name)
 			})
 		})
 

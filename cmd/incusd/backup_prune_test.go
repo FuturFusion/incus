@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -103,9 +105,14 @@ var backupPruneVolumes = backupPruneKind{
 		return tx.CreateStoragePoolVolumeBackup(ctx, db.StoragePoolVolumeBackup{VolumeID: parentID, Name: fullName, CreationDate: created, ExpiryDate: expiry})
 	},
 	getParentID: func(ctx context.Context, tx *db.ClusterTx, fullName string) (int64, error) {
-		b, err := tx.GetStoragePoolVolumeBackup(ctx, api.ProjectDefaultName, daemonTestSuiteDefaultStoragePool, fullName)
+		// Read the record on any member: GetStoragePoolVolumeBackup only sees this member's and pool-wide volumes.
+		var volumeID int64
+		err := tx.Tx().QueryRowContext(ctx, "SELECT storage_volume_id FROM storage_volumes_backups WHERE name=?", fullName).Scan(&volumeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return -1, api.StatusErrorf(http.StatusNotFound, "Storage volume backup not found")
+		}
 
-		return b.VolumeID, err
+		return volumeID, err
 	},
 	path: func(fullName string) string {
 		return internalUtil.VarPath("backups", "custom", daemonTestSuiteDefaultStoragePool, project.StorageVolume(api.ProjectDefaultName, fullName))

@@ -2245,21 +2245,23 @@ func getVolumeFull(ctx context.Context, s *state.State, poolName string, vol api
 		return nil, err
 	}
 
-	// Add all backups.
-	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		volumeBackups, err := tx.GetStoragePoolVolumeBackups(ctx, vol.Project, vol.Name, pool.ID())
+	// Add all backups (only custom volumes have them).
+	if volType == db.StoragePoolVolumeTypeCustom {
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			volumeBackups, err := tx.GetStoragePoolVolumeBackups(ctx, vol.Project, vol.Name, pool.ID())
+			if err != nil {
+				return err
+			}
+
+			for _, entry := range volumeBackups {
+				resp.Backups = append(resp.Backups, *backup.NewVolumeBackup(s, vol.Project, poolName, vol.Name, entry.ID, entry.Name, entry.CreationDate, entry.ExpiryDate, entry.VolumeOnly, entry.OptimizedStorage).Render())
+			}
+
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-
-		for _, entry := range volumeBackups {
-			resp.Backups = append(resp.Backups, *backup.NewVolumeBackup(s, vol.Project, poolName, vol.Name, entry.ID, entry.Name, entry.CreationDate, entry.ExpiryDate, entry.VolumeOnly, entry.OptimizedStorage).Render())
-		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	// Add all snapshots.
