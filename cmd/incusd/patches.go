@@ -114,6 +114,7 @@ var patches = []patch{
 	{name: "auth_openfga_security_tags", stage: patchPostNetworks, run: patchGenericAuthorization},
 	{name: "instance_idmap_base_non_isolated", stage: patchPostDaemonStorage, run: patchInstanceIdmapBaseNonIsolated},
 	{name: "storage_lvmcluster_exclusive_instance_locks", stage: patchPostDaemonStorage, run: patchStorageLvmclusterExclusiveInstanceLocks},
+	{name: "fincus_auth_openfga_storage_bucket_backups", stage: patchPostNetworks, run: patchGenericAuthorization},
 }
 
 type patchRun func(name string, d *Daemon) error

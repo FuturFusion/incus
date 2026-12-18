@@ -130,6 +130,7 @@ type storage_bucket
   relations
     define project: [project]
     define can_edit: [user, group#member] or operator from project
+    define can_manage_backups: [user, group#member] or can_edit
     define can_view: [user, group#member] or can_edit or viewer from project
 
 type storage_pool
