@@ -30,6 +30,9 @@ func volIDFuncMake(s *state.State, poolID int64) func(volType drivers.VolumeType
 			return -1, err
 		}
 
+		// Snapshot names may contain underscores, so decode only the parent.
+		volName, snapshotName, isSnapshot := api.GetParentAndSnapshotName(volName)
+
 		// It is possible for the project name to be encoded into the volume name in the
 		// format <project>_<volume>. However not all volume types currently use this
 		// encoding format, so if there is no underscore in the volume name then we assume
@@ -44,6 +47,10 @@ func volIDFuncMake(s *state.State, poolID int64) func(volType drivers.VolumeType
 			projectName, volName = project.InstanceParts(volName)
 		case drivers.VolumeTypeCustom:
 			projectName, volName = project.StorageVolumeParts(volName)
+		}
+
+		if isSnapshot {
+			volName = drivers.GetSnapshotVolumeName(volName, snapshotName)
 		}
 
 		// Get the storage volume.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -434,14 +435,8 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 		args := []string{"replication", "start", "--recursive", "--readonly-policy=ignore"}
 
 		if refresh {
-			/*
-				refresh is essentially an optimized form of replace.
-
-				refresh implies that we may have a dest already, and since the source may be unrelated,
-				we may need to replicate from scratch. The retention policy ensures obsoleted snaps are
-				removed from the dest.
-			*/
-			args = append(args, "--retention-policy=source", "--allow-from-scratch=true")
+			// Require an incremental base rather than replacing the target from scratch.
+			args = append(args, "--retention-policy=source", "--allow-from-scratch=false")
 		}
 
 		/*
@@ -571,36 +566,139 @@ func (d *truenas) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser,
 
 // RefreshVolume updates an existing volume to match the state of another.
 func (d *truenas) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, allowInconsistent bool, op *operations.Operation) error {
-	var err error
-	var targetSnapshots []Volume
-	var srcSnapshotsAll []Volume
+	targetSnapshots, err := d.VolumeSnapshots(vol, op)
+	if err != nil {
+		return fmt.Errorf("Failed to get target snapshots: %w", err)
+	}
 
+	sourceSnapshots := map[string]struct{}{}
 	if !srcVol.IsSnapshot() {
-		// Get target snapshots
-		targetSnapshots, err = vol.Snapshots(op)
-		if err != nil {
-			return fmt.Errorf("Failed to get target snapshots: %w", err)
-		}
-
-		srcSnapshotsAll, err = srcVol.Snapshots(op)
+		snapshots, err := d.VolumeSnapshots(srcVol, op)
 		if err != nil {
 			return fmt.Errorf("Failed to get source snapshots: %w", err)
 		}
+
+		for _, snapshot := range snapshots {
+			sourceSnapshots[snapshot] = struct{}{}
+		}
 	}
 
-	// If there are no source or target snapshots, perform a simple replacement copy
-	if len(srcSnapshotsAll) == 0 || len(targetSnapshots) == 0 {
-		// this ensures that recursive deletions are performed.
-		err = d.DeleteVolume(vol, op)
+	// Refuse only snapshots with records; storage-only snapshots may be retired.
+	hasCommonSnapshot := false
+	for _, snapshot := range targetSnapshots {
+		_, exists := sourceSnapshots[snapshot]
+		if exists {
+			hasCommonSnapshot = true
+			continue
+		}
+
+		snapVol, err := vol.NewSnapshot(snapshot)
+		if err != nil {
+			return fmt.Errorf("Failed checking target snapshot %q: %w", snapshot, err)
+		}
+
+		_, err = d.getVolID(snapVol.volType, snapVol.name)
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed checking target snapshot %q: %w", snapshot, err)
+		}
+
+		return fmt.Errorf("Cannot refresh volume %q without snapshot transfer: target snapshot %q is absent from the source", vol.Name(), snapshot)
+	}
+
+	// Preserve the original until replacement succeeds when there is no common snapshot.
+	if !hasCommonSnapshot {
+		restore, retire, err := d.moveVolumeAside(vol, op)
 		if err != nil {
 			return err
 		}
 
-		return d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshotsAll) == 0, false, op)
+		err = d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshots) > 0, false, op)
+		if err != nil {
+			restore()
+			return err
+		}
+
+		retire()
+		return nil
 	}
 
-	// repl task can "refresh"
 	return d.createOrRefeshVolumeFromCopy(vol, srcVol, true, true, false, op)
+}
+
+// moveVolumeAside preserves the original components until their replacement has succeeded.
+func (d *truenas) moveVolumeAside(vol Volume, op *operations.Operation) (revert.Hook, func(), error) {
+	asideVol := NewVolume(d, d.name, vol.volType, vol.contentType, uuid.New().String()+tmpVolSuffix, vol.config, vol.poolConfig)
+	components := [][2]Volume{{vol, asideVol}}
+
+	if vol.IsVMBlock() {
+		components = append(components, [2]Volume{vol.NewVMBlockFilesystemVolume(), asideVol.NewVMBlockFilesystemVolume()})
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	for _, component := range components {
+		original := component[0]
+		dataset := d.dataset(original, false)
+		asideDataset := d.dataset(component[1], false)
+		restoreShare := func() {
+			err := d.createIscsiShare(dataset, false)
+			if err != nil {
+				d.logger.Warn("Failed restoring TrueNAS iSCSI share", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": err})
+			}
+		}
+
+		err := d.deleteIscsiShare(dataset)
+		if err != nil {
+			restoreShare()
+			return nil, nil, err
+		}
+
+		err = d.renameDataset(dataset, asideDataset, false)
+		if err != nil {
+			restoreErr := d.renameDataset(asideDataset, dataset, false)
+			if restoreErr != nil {
+				d.logger.Debug("Failed reversing unsuccessful TrueNAS volume rename", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": restoreErr})
+			}
+
+			restoreShare()
+			return nil, nil, err
+		}
+
+		d.logger.Debug("Moved TrueNAS volume aside", logger.Ctx{"dataset": dataset, "aside": asideDataset})
+		reverter.Add(func() {
+			err := d.renameDataset(asideDataset, dataset, false)
+			if err != nil {
+				d.logger.Warn("Failed restoring TrueNAS volume moved aside", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": err})
+				return
+			}
+
+			if original.contentType == ContentTypeFS {
+				err := original.EnsureMountPath(false)
+				if err != nil {
+					d.logger.Warn("Failed restoring TrueNAS volume mount path", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": err})
+				}
+			}
+
+			restoreShare()
+		})
+	}
+
+	restore := reverter.Clone().Fail
+	reverter.Success()
+
+	retire := func() {
+		err := d.DeleteVolume(asideVol, op)
+		if err != nil {
+			d.logger.Warn("Failed deleting TrueNAS volume moved aside", logger.Ctx{"dataset": d.dataset(vol, false), "aside": d.dataset(asideVol, false), "err": err})
+		}
+	}
+
+	return restore, retire, nil
 }
 
 // DeleteVolume deletes a volume of the storage device. If any snapshots of the volume remain then
