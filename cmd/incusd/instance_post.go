@@ -881,6 +881,16 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			return err
 		}
 
+		// Preserve a requested root replacement without changing the request.
+		requestedRoot, overridden := req.Devices[rootDevKey]
+		if overridden {
+			if !internalInstance.IsRootDiskDevice(requestedRoot) {
+				return fmt.Errorf("Device %q must remain a root disk when moving to another storage pool", rootDevKey)
+			}
+
+			rootDev = maps.Clone(requestedRoot)
+		}
+
 		// Apply the override.
 		rootDev["pool"] = req.Pool
 
