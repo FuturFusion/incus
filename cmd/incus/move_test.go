@@ -656,6 +656,7 @@ func TestBug109MoveRequestsSourceStop(t *testing.T) {
 type bug109FakeServer struct {
 	incus.InstanceServer
 
+	url     string
 	copyErr error
 	op      *bug109Operation
 	args    *incus.InstanceCopyArgs
@@ -664,6 +665,11 @@ type bug109FakeServer struct {
 // HasExtension reports every extension as supported.
 func (s *bug109FakeServer) HasExtension(string) bool {
 	return true
+}
+
+// GetConnectionInfo returns the fake server's connection identity.
+func (s *bug109FakeServer) GetConnectionInfo() (*incus.ConnectionInfo, error) {
+	return &incus.ConnectionInfo{URL: s.url}, nil
 }
 
 // GetInstance returns a running virtual machine.
@@ -712,8 +718,8 @@ func TestBug109MoveHintAfterTransferStart(t *testing.T) {
 	injected := errors.New("Injected transfer failure")
 	for _, mode := range []string{"handler-error", "wait-error", "refused", "success"} {
 		t.Run(mode, func(t *testing.T) {
-			source := &bug109FakeServer{}
-			target := &bug109FakeServer{op: &bug109Operation{}}
+			source := &bug109FakeServer{url: "https://source.invalid"}
+			target := &bug109FakeServer{url: "https://target.invalid", op: &bug109Operation{}}
 			switch mode {
 			case "handler-error":
 				target.op.handlerErr = injected

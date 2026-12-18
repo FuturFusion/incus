@@ -26,6 +26,7 @@ var (
 type issue128Server struct {
 	incus.InstanceServer
 
+	url      string
 	instType string
 	status   api.StatusCode
 	missing  string
@@ -39,6 +40,11 @@ type issue128Server struct {
 // HasExtension reports every extension but the missing one as supported.
 func (s *issue128Server) HasExtension(name string) bool {
 	return name != s.missing
+}
+
+// GetConnectionInfo returns the fake server's connection identity.
+func (s *issue128Server) GetConnectionInfo() (*incus.ConnectionInfo, error) {
+	return &incus.ConnectionInfo{URL: s.url}, nil
 }
 
 // GetInstance returns the instance in its configured status.
@@ -147,12 +153,12 @@ func TestIssue128LiveMoveOfReadyVM(t *testing.T) {
 		{name: "ready-old-source", status: api.Ready},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := &issue128Server{instType: string(api.InstanceTypeVM), status: tc.status}
+			source := &issue128Server{url: "https://source.invalid", instType: string(api.InstanceTypeVM), status: tc.status}
 			if !tc.supported {
 				source.missing = "fincus_instance_migration_move"
 			}
 
-			target := &issue128Server{instType: string(api.InstanceTypeVM), status: api.Stopped}
+			target := &issue128Server{url: "https://target.invalid", instType: string(api.InstanceTypeVM), status: api.Stopped}
 
 			stderr, err := issue128CopyOrMove(t, &cmdCopy{global: &cmdGlobal{flagQuiet: true}}, source, target, true, false)
 			require.ErrorIs(t, err, errIssue128CopyRefused)
@@ -177,8 +183,8 @@ func TestIssue128NearLiveMoveOfReadyContainer(t *testing.T) {
 		{name: "ready-instance-only", status: api.Ready, instanceOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := &issue128Server{instType: "container", status: tc.status}
-			target := &issue128Server{instType: "container", status: api.Stopped}
+			source := &issue128Server{url: "https://source.invalid", instType: "container", status: tc.status}
+			target := &issue128Server{url: "https://target.invalid", instType: "container", status: api.Stopped}
 
 			c := &cmdCopy{global: &cmdGlobal{flagQuiet: true}, flagRefresh: true}
 			_, err := issue128CopyOrMove(t, c, source, target, false, tc.instanceOnly)

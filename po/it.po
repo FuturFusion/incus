@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: lxd\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-07 04:18+0000\n"
+"POT-Creation-Date: 2026-12-08 19:51+0000\n"
 "PO-Revision-Date: 2026-04-21 02:57+0000\n"
 "Last-Translator: Alberto Donato <ack@users.noreply.hosted.weblate.org>\n"
 "Language-Team: Italian <https://hosted.weblate.org/projects/incus/cli/it/>\n"
@@ -1472,6 +1472,16 @@ msgid ""
 "source, which would delete its stored backups (%s). Download the backups you "
 "want to keep, then delete all stored backups from the source and try again, "
 "or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/copy.go:301
+#, c-format
+msgid ""
+"Can't move running instance %s: the copy on the same server doesn't transfer "
+"its running state, and the move would then stop and delete the source, "
+"losing the changes made since the copy. Stop the instance first, or use --"
+"stateless to start the target from the copy, accepting that changes made "
+"during the move are lost"
 msgstr ""
 
 #: cmd/incus/move.go:131
@@ -3567,7 +3577,7 @@ msgstr "Impossible leggere da stdin: %s"
 msgid "Failed to read from stdin: %w"
 msgstr "Impossible leggere da stdin: %s"
 
-#: cmd/incus/copy.go:393
+#: cmd/incus/copy.go:411
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr ""
@@ -7435,7 +7445,7 @@ msgstr ""
 msgid "Refresh images"
 msgstr ""
 
-#: cmd/incus/copy.go:458
+#: cmd/incus/copy.go:515
 #, fuzzy, c-format
 msgid "Refreshing instance: %s"
 msgstr "Creazione del container in corso"
@@ -9233,14 +9243,14 @@ msgstr ""
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr ""
 
-#: cmd/incus/copy.go:371
+#: cmd/incus/copy.go:389
 msgid ""
 "The source may have handed its running state over to the target. Check both "
 "servers before recovery. Before starting or resuming a stopped or paused "
 "source, make sure the target is not running the instance."
 msgstr ""
 
-#: cmd/incus/copy.go:299
+#: cmd/incus/copy.go:317
 msgid ""
 "The source server does not support stopping the source after the hand-over. "
 "Both instances may run until the source is stopped; an interrupted or failed "
@@ -9394,7 +9404,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr ""
 
-#: cmd/incus/copy.go:362 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
+#: cmd/incus/copy.go:380 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
 #, fuzzy, c-format
 msgid "Transferring instance: %s"
 msgstr "Creazione del container in corso"

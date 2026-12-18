@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LXD\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-07 04:18+0000\n"
+"POT-Creation-Date: 2026-12-08 19:51+0000\n"
 "PO-Revision-Date: 2026-04-21 03:05+0000\n"
 "Last-Translator: Hiroaki Nakamura <hnakamur@gmail.com>\n"
 "Language-Team: Japanese <https://hosted.weblate.org/projects/incus/cli/ja/>\n"
@@ -1468,6 +1468,16 @@ msgid ""
 "source, which would delete its stored backups (%s). Download the backups you "
 "want to keep, then delete all stored backups from the source and try again, "
 "or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/copy.go:301
+#, c-format
+msgid ""
+"Can't move running instance %s: the copy on the same server doesn't transfer "
+"its running state, and the move would then stop and delete the source, "
+"losing the changes made since the copy. Stop the instance first, or use --"
+"stateless to start the target from the copy, accepting that changes made "
+"during the move are lost"
 msgstr ""
 
 #: cmd/incus/move.go:131
@@ -3636,7 +3646,7 @@ msgstr "ファイルから読み込めません: %w"
 msgid "Failed to read from stdin: %w"
 msgstr "標準入力から読み込めません: %w"
 
-#: cmd/incus/copy.go:393
+#: cmd/incus/copy.go:411
 #, c-format
 msgid "Failed to refresh target instance '%s': %v"
 msgstr "コピー先のインスタンス '%s' のリフレッシュに失敗しました: %v"
@@ -8364,7 +8374,7 @@ msgstr "既存のストレージボリュームのコピーの再読込と更新
 msgid "Refresh images"
 msgstr "イメージを更新します"
 
-#: cmd/incus/copy.go:458
+#: cmd/incus/copy.go:515
 #, c-format
 msgid "Refreshing instance: %s"
 msgstr "インスタンスの更新中: %s"
@@ -10299,14 +10309,14 @@ msgstr "サーバには新しい v2 resource API が実装されていません"
 msgid "The server doesn't implement the newer v2 resources API"
 msgstr "サーバには新しい v2 resource API が実装されていません"
 
-#: cmd/incus/copy.go:371
+#: cmd/incus/copy.go:389
 msgid ""
 "The source may have handed its running state over to the target. Check both "
 "servers before recovery. Before starting or resuming a stopped or paused "
 "source, make sure the target is not running the instance."
 msgstr ""
 
-#: cmd/incus/copy.go:299
+#: cmd/incus/copy.go:317
 msgid ""
 "The source server does not support stopping the source after the hand-over. "
 "Both instances may run until the source is stopped; an interrupted or failed "
@@ -10482,7 +10492,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr "イメージを転送中: %s"
 
-#: cmd/incus/copy.go:362 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
+#: cmd/incus/copy.go:380 cmd/incus/move.go:407 cmd/incus/move_nearlive.go:202
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "インスタンスを転送中: %s"

@@ -40,6 +40,10 @@ Within a cluster, a move to another member in the same project (with the default
 A near-live move of a running instance (`--stateless --refresh`) on member-local storage applies such changes, while relocating an instance away from an offline cluster member accepts none of them.
 When the root disk is on shared storage, a near-live move can't change the pool or volume of a `dependent` disk on member-local storage; stop the instance to move it with such a change.
 
+When `incus move` uses a server-side copy within the same server or cluster and then deletes the source (for example, when `--mode push` or `--mode relay` is combined with `--target` and a new name, or with `--target-project` or `--storage`), the copy doesn't transfer the running state.
+Therefore, `incus move` refuses to move a running instance this way unless you specify `--stateless`.
+Stop the instance first, or use `--stateless` to start the target from the copy, accepting that changes made during the move are lost.
+
 For cross-server moves and same-server moves that use the copy-then-delete fallback, `incus move` copies the instance and then deletes the source.
 The copy doesn't include the stored backups of the instance (see [`incus info`](incus_info.md)), and deleting the source would delete them.
 Therefore, `incus move` refuses to start this fallback while the source has stored backups.

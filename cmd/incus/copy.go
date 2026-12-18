@@ -284,6 +284,24 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 		// A guest that reported itself ready is still running.
 		running := entry.StatusCode == api.Running || entry.StatusCode == api.Ready
 
+		// A copy within one server doesn't keep the running state, so the move would stop and delete a running source.
+		if running && move && stateful {
+			sourceInfo, err := srcServer.GetConnectionInfo()
+			if err != nil {
+				return err
+			}
+
+			destInfo, err := dstServer.GetConnectionInfo()
+			if err != nil {
+				return err
+			}
+
+			// The client copies within the server under these conditions.
+			if destInfo.URL == sourceInfo.URL && destInfo.SocketPath == sourceInfo.SocketPath && (!dstServer.IsClustered() || entry.Location == c.flagTarget || dstServer.HasExtension("cluster_internal_copy")) {
+				return fmt.Errorf(i18n.G("Can't move running instance %s: the copy on the same server doesn't transfer its running state, and the move would then stop and delete the source, losing the changes made since the copy. Stop the instance first, or use --stateless to start the target from the copy, accepting that changes made during the move are lost"), formatRemote(c.global.conf, src))
+			}
+		}
+
 		// Only start the instance back up if doing a stateless migration.
 		// It's the server's job to start things back up when receiving a stateful migration.
 		if running && move && !stateful {
