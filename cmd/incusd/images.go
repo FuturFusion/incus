@@ -955,6 +955,11 @@ func getImgPostInfo(ctx context.Context, s *state.State, r *http.Request, buildd
 		info.Properties = imageMeta.Properties
 	}
 
+	// Neither the archive nor the token metadata has to provide properties.
+	if info.Properties == nil {
+		info.Properties = map[string]string{}
+	}
+
 	if len(propHeaders) > 0 {
 		for _, ph := range propHeaders {
 			p, _ := url.ParseQuery(ph)
@@ -3615,6 +3620,10 @@ func imagePatch(d *Daemon, r *http.Request) response.Response {
 	// Get Properties
 	_, ok := reqRaw["properties"]
 	if ok {
+		if req.Properties == nil {
+			req.Properties = map[string]string{}
+		}
+
 		properties := req.Properties
 		for k, v := range info.Properties {
 			_, ok := req.Properties[k]
