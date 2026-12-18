@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -321,8 +322,8 @@ func (d *truenas) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcD
 	return genericVFSBackupUnpack(d, d.state.OS, vol, srcBackup.Snapshots, srcData, basePrefix, op)
 }
 
-// same as CreateVolumeFromCopy, but will refresh if refresh is true.
-func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refresh bool, copySnapshots bool, allowInconsistent bool, op *operations.Operation) error {
+// Copy or refresh a volume, creating the named source snapshots on the target.
+func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refresh bool, snapshots []string, allowInconsistent bool, op *operations.Operation) error {
 	var err error
 
 	// Revert handling
@@ -340,12 +341,11 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 	}
 
 	// For VMs, also copy the filesystem dataset.
-	if vol.IsVMBlock() {
-		// For VMs, also copy the filesystem volume.
+	copyFilesystemVolume := func() error {
 		srcFSVol := srcVol.NewVMBlockFilesystemVolume()
 		fsVol := vol.NewVMBlockFilesystemVolume()
 
-		err = d.createOrRefeshVolumeFromCopy(fsVol, srcFSVol, refresh, copySnapshots, false, op)
+		err := d.createOrRefeshVolumeFromCopy(fsVol, srcFSVol, refresh, snapshots, false, op)
 		if err != nil {
 			return err
 		}
@@ -354,12 +354,13 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 		if !refresh {
 			reverter.Add(func() { _ = d.DeleteVolume(fsVol, op) })
 		}
+
+		return nil
 	}
 
-	// Retrieve snapshots on the source.
-	snapshots := []string{}
-	if !srcVol.IsSnapshot() && copySnapshots {
-		snapshots, err = d.VolumeSnapshots(srcVol, op)
+	// A refresh copies the filesystem volume only after the block volume, see below.
+	if vol.IsVMBlock() && !refresh {
+		err = copyFilesystemVolume()
 		if err != nil {
 			return err
 		}
@@ -381,6 +382,9 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 
 	srcDataset := d.dataset(srcVol, false)
 
+	// A refresh, a disabled truenas.clone_copy or snapshots to copy need a full copy rather than a clone.
+	fullCopy := refresh || util.IsFalse(d.config["truenas.clone_copy"]) || len(snapshots) > 0
+
 	var srcSnapshot string
 	if srcVol.volType == VolumeTypeImage {
 		srcSnapshot = fmt.Sprintf("%s@readonly", srcDataset)
@@ -395,8 +399,8 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 			return err
 		}
 
-		// If truenas.clone_copy is disabled delete the snapshot at the end.
-		if util.IsFalse(d.config["truenas.clone_copy"]) || len(snapshots) > 0 {
+		// A full copy doesn't clone the snapshot, so delete it at the end.
+		if fullCopy {
 			// Delete the snapshot at the end.
 			defer func() {
 				// Delete snapshot (or mark for deferred deletion if cannot be deleted currently).
@@ -429,8 +433,8 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 
 	destDataset := d.dataset(vol, false)
 
-	// If truenas.clone_copy is disabled or source volume has snapshots, then use full copy mode.
-	if util.IsFalse(d.config["truenas.clone_copy"]) || len(snapshots) > 0 {
+	// If truenas.clone_copy is disabled, snapshots are copied or the volume is refreshed, then use full copy mode.
+	if fullCopy {
 		// Run the replication, snaps + copy- snap. TODO: verify necessary props are replicated.
 		args := []string{"replication", "start", "--recursive", "--readonly-policy=ignore"}
 
@@ -439,12 +443,16 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 			args = append(args, "--retention-policy=source", "--allow-from-scratch=false")
 		}
 
-		/*
-			instead of using full replication, and then removing snapshots, we instead take advantage of the replication task's
-			ability to filter snapshots as they are sent.
-		*/
 		snapName := strings.SplitN(srcSnapshot, "@", 2)[1]
-		snapRegex := fmt.Sprintf("(snapshot-.*|%s)", snapName)
+
+		// Select exactly the requested snapshots and the terminal snapshot by their whole names.
+		names := make([]string, 0, len(snapshots)+1)
+		for _, snapshot := range snapshots {
+			names = append(names, regexp.QuoteMeta("snapshot-"+snapshot))
+		}
+
+		names = append(names, regexp.QuoteMeta(snapName))
+		snapRegex := fmt.Sprintf("^(%s)$", strings.Join(names, "|"))
 
 		args = append(args, "--name-regex", snapRegex, srcDataset, destDataset)
 
@@ -453,8 +461,24 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 			return fmt.Errorf("Failed to replicate dataset: %w", err)
 		}
 
+		destSnapshot := fmt.Sprintf("%s@%s", destDataset, snapName)
+
+		// A refresh changes the filesystem volume only once the block volume has been received, so a failed block transfer leaves it untouched.
+		if vol.IsVMBlock() && refresh {
+			err = copyFilesystemVolume()
+			if err != nil {
+				// Don't leave the copy snapshot behind, it would prevent restoring earlier snapshots.
+				cleanupErr := d.deleteSnapshot(destSnapshot, true)
+				if cleanupErr != nil {
+					d.logger.Warn("Failed deleting temporary snapshot for copy", logger.Ctx{"snapshot": destSnapshot, "err": cleanupErr})
+				}
+
+				return err
+			}
+		}
+
 		// Delete the copy- snapshot on the dest.
-		err = d.deleteSnapshot(fmt.Sprintf("%s@%s", destDataset, snapName), true)
+		err = d.deleteSnapshot(destSnapshot, true)
 		if err != nil {
 			return err
 		}
@@ -508,14 +532,8 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 		}
 	}
 
-	// Pass allowUnsafeResize as true when resizing block backed filesystem volumes because we want to allow
-	// the filesystem to be shrunk as small as possible without needing the safety checks that would prevent
-	// leaving the filesystem in an inconsistent state if the resize couldn't be completed. This is because if
-	// the resize fails we will delete the volume anyway so don't have to worry about it being inconsistent.
-	var allowUnsafeResize bool
-	if vol.contentType == ContentTypeFS {
-		allowUnsafeResize = true
-	}
+	// Unsafe resizing is limited to new volumes, which are deleted if it fails.
+	allowUnsafeResize := vol.contentType == ContentTypeFS && !refresh
 
 	// Resize volume to the size specified. Only uses volume "size" property and does not use pool/defaults
 	// to give the caller more control over the size being used.
@@ -531,7 +549,18 @@ func (d *truenas) createOrRefeshVolumeFromCopy(vol Volume, srcVol Volume, refres
 
 // CreateVolumeFromCopy provides same-pool volume copying functionality.
 func (d *truenas) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool, allowInconsistent bool, op *operations.Operation) error {
-	return d.createOrRefeshVolumeFromCopy(vol, srcVol, false, copySnapshots, allowInconsistent, op) // not refreshing.
+	// Retrieve snapshots on the source.
+	snapshots := []string{}
+	if !srcVol.IsSnapshot() && copySnapshots {
+		var err error
+
+		snapshots, err = d.VolumeSnapshots(srcVol, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	return d.createOrRefeshVolumeFromCopy(vol, srcVol, false, snapshots, allowInconsistent, op)
 }
 
 // CreateVolumeFromMigration creates a volume being sent via a migration. TODO: need to ensure that incus:content_type is copied.
@@ -566,20 +595,27 @@ func (d *truenas) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser,
 
 // RefreshVolume updates an existing volume to match the state of another.
 func (d *truenas) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, allowInconsistent bool, op *operations.Operation) error {
+	snapshots := make([]string, 0, len(srcSnapshots))
+	for _, snapshot := range srcSnapshots {
+		_, name, _ := api.GetParentAndSnapshotName(snapshot.Name())
+		snapshots = append(snapshots, name)
+	}
+
 	targetSnapshots, err := d.VolumeSnapshots(vol, op)
 	if err != nil {
 		return fmt.Errorf("Failed to get target snapshots: %w", err)
 	}
 
-	sourceSnapshots := map[string]struct{}{}
+	var sourceSnapshotNames []string
+	sourceSnapshots := map[string]int{}
 	if !srcVol.IsSnapshot() {
-		snapshots, err := d.VolumeSnapshots(srcVol, op)
+		sourceSnapshotNames, err = d.VolumeSnapshots(srcVol, op)
 		if err != nil {
 			return fmt.Errorf("Failed to get source snapshots: %w", err)
 		}
 
-		for _, snapshot := range snapshots {
-			sourceSnapshots[snapshot] = struct{}{}
+		for i, snapshot := range sourceSnapshotNames {
+			sourceSnapshots[snapshot] = i
 		}
 	}
 
@@ -616,7 +652,7 @@ func (d *truenas) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume
 			return err
 		}
 
-		err = d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshots) > 0, false, op)
+		err = d.createOrRefeshVolumeFromCopy(vol, srcVol, false, snapshots, false, op)
 		if err != nil {
 			restore()
 			return err
@@ -626,7 +662,33 @@ func (d *truenas) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume
 		return nil
 	}
 
-	return d.createOrRefeshVolumeFromCopy(vol, srcVol, true, true, false, op)
+	// Refuse requested snapshots that incremental replication cannot send.
+	targetSnapshotSet := make(map[string]struct{}, len(targetSnapshots))
+	for _, snapshot := range targetSnapshots {
+		targetSnapshotSet[snapshot] = struct{}{}
+	}
+
+	newestCommon := -1
+	for i, snapshot := range sourceSnapshotNames {
+		_, exists := targetSnapshotSet[snapshot]
+		if exists {
+			newestCommon = i
+		}
+	}
+
+	for _, snapshot := range snapshots {
+		sourceIndex, exists := sourceSnapshots[snapshot]
+		if !exists || sourceIndex >= newestCommon {
+			continue
+		}
+
+		_, exists = targetSnapshotSet[snapshot]
+		if !exists {
+			return fmt.Errorf("Cannot refresh volume %q: snapshot %q is missing on the target and precedes the newest common snapshot %q", vol.Name(), snapshot, sourceSnapshotNames[newestCommon])
+		}
+	}
+
+	return d.createOrRefeshVolumeFromCopy(vol, srcVol, true, snapshots, false, op)
 }
 
 // moveVolumeAside preserves the original components until their replacement has succeeded.

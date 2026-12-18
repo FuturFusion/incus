@@ -165,11 +165,11 @@ case "$verb" in
 	fi
 	;;
 "replication start")
-	copy=""
+	regex=""
 	retention=false
 	while [ $# -gt 2 ]; do
 		case "$1" in
-			--name-regex) copy="${2#*|}"; copy="${copy%)}"; shift 2 ;;
+			--name-regex) regex="$2"; shift 2 ;;
 			--retention-policy=source) retention=true; shift ;;
 			*) shift ;;
 		esac
@@ -189,12 +189,10 @@ case "$verb" in
 	: > "$q.order"
 	# External replication is represented by head and regex-selected snapshot copying.
 	while IFS= read -r snap; do
-		case "$snap" in
-			snapshot-*|"$copy")
-				cp "$p@$snap" "$q@$snap"
-				printf '%s\n' "$snap" >> "$q.order"
-				;;
-		esac
+		if printf '%s\n' "$snap" | grep -Eqx "$regex"; then
+			cp "$p@$snap" "$q@$snap"
+			printf '%s\n' "$snap" >> "$q.order"
+		fi
 	done < "$p.order"
 	fail replicate "$2"
 	cp "$p" "$q"
@@ -854,7 +852,7 @@ func TestIssue536Replication(t *testing.T) {
 			}
 
 			require.Len(t, replications, 1)
-			require.Contains(t, replications[0], " --name-regex (snapshot-.*|copy-")
+			require.Regexp(t, ` --name-regex \^\(snapshot-s0\|snapshot-s1\|copy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\)\$ `, replications[0])
 			switch mode {
 			case "refresh-flags":
 				require.Contains(t, replications[0], " --retention-policy=source ")

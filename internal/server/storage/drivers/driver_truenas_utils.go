@@ -160,17 +160,17 @@ func (d *truenas) getDatasetOrSnapshot(dataset string) string {
 }
 
 func (d *truenas) datasetExists(dataset string) (bool, error) {
+	// The tool lists a missing dataset as empty output, so any error is a real failure.
 	out, err := d.runTool(d.getDatasetOrSnapshot(dataset), "list", "--no-headers", "-o", "name", dataset)
 	if err != nil {
-		return false, nil // TODO: need to check if tool returns errors for bad connections, vs not-found. Ie, this occurs when recovering with a bad API key or HOST.
+		return false, fmt.Errorf("Failed checking existence of %q: %w", dataset, err)
 	}
 
 	return strings.TrimSpace(out) == dataset, nil
 }
 
 // objectsExist returns a map of existence for a number of objects (snaps, vols, etc).
-// unused currently but planned to be used in DeleteVolume.
-func (d *truenas) objectsExist(objects []string, optType string) (map[string]bool, error) { //nolint:unused
+func (d *truenas) objectsExist(objects []string, optType string) (map[string]bool, error) {
 	var t string
 
 	// unlike zfs, `list` will return nfs and other objects for all.
@@ -188,7 +188,7 @@ func (d *truenas) objectsExist(objects []string, optType string) (map[string]boo
 
 	out, err := d.runTool(args...)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("Failed checking existence of storage objects: %w", err)
 	}
 
 	existsMap := make(map[string]bool)
