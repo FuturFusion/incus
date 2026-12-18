@@ -20,6 +20,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
@@ -502,24 +503,28 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			}
 		}()
 
+		// The snapshots refer to the dependent volumes copied for the new instance, matched by volume as device names can change.
+		copiedVolumes := &instance.DiskVolumeMap{}
 		instDevices := inst.LocalDevices()
+		err = opts.sourceInstance.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+			instDev, ok := instDevices[dev.Name]
+			if !ok || instDev["pool"] == "" {
+				return nil
+			}
+
+			srcVolName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+			newVolName, _ := internalInstance.SplitVolumeSource(instDev["source"])
+			copiedVolumes.Add(instance.DiskVolume{Pool: dev.Config["pool"], Name: srcVolName}, instance.DiskVolume{Pool: instDev["pool"], Name: newVolName})
+
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
 		for _, srcSnap := range snapshots {
 			snapLocalDevices := srcSnap.LocalDevices().Clone()
-
-			// The snapshots refer to the dependent volumes of the new instance rather than the source's.
-			for devName, dev := range snapLocalDevices {
-				if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
-					continue
-				}
-
-				instDev, ok := instDevices[devName]
-				if !ok {
-					continue
-				}
-
-				dev["source"] = instDev["source"]
-				dev["pool"] = instDev["pool"]
-			}
+			copiedVolumes.Remap(snapLocalDevices)
 
 			// Load snap root disk from expanded devices (in case it doesn't have its own root disk).
 			snapExpandedRootDiskDevKey, snapExpandedRootDiskDev, err := internalInstance.GetRootDiskDevice(srcSnap.ExpandedDevices().CloneNative())

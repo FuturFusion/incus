@@ -4584,7 +4584,7 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 			Architecture: sourceContainer.Architecture(),
 			Config:       maps.Clone(sourceContainer.LocalConfig()),
 			Description:  sourceContainer.Description(),
-			Devices:      sourceContainer.LocalDevices(),
+			Devices:      d.restoreDevices(sourceContainer),
 			Ephemeral:    sourceContainer.IsEphemeral(),
 			Profiles:     sourceContainer.Profiles(),
 			Project:      sourceContainer.Project().Name,
@@ -7133,10 +7133,12 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	}
 
 	dependentVolumes := []localMigration.DependentVolumeArgs{}
+	receivedVolumes := &instance.DiskVolumeMap{}
 	for _, volWithType := range volumesWithTypes {
 		respHeader.DependentVolumes = append(respHeader.DependentVolumes, volWithType.Volume)
 		vol := localMigration.ProtobufToDependentVolume(volWithType.Volume, volWithType.VolumeTypes[0], localDevices[volWithType.Volume.GetDeviceName()])
 		dependentVolumes = append(dependentVolumes, vol)
+		receivedVolumes.Add(instance.DiskVolume{Pool: volWithType.Volume.GetPool(), Name: volWithType.Volume.GetName()}, instance.DiskVolume{Pool: vol.Pool, Name: vol.Name})
 	}
 
 	if args.Refresh {
@@ -7376,6 +7378,9 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 					if err != nil {
 						return err
 					}
+
+					// The snapshot's disks follow their dependent volumes to the names they're received under.
+					receivedVolumes.Remap(snapArgs.Devices)
 
 					// Ensure that snapshot and parent container have the same
 					// storage pool in their local root disk device. If the root

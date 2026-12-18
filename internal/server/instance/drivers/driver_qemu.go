@@ -8236,7 +8236,7 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 			Architecture: source.Architecture(),
 			Config:       maps.Clone(source.LocalConfig()),
 			Description:  source.Description(),
-			Devices:      source.LocalDevices(),
+			Devices:      d.restoreDevices(source),
 			Ephemeral:    source.IsEphemeral(),
 			Profiles:     source.Profiles(),
 			Project:      source.Project().Name,
@@ -12163,10 +12163,12 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	}
 
 	dependentVolumes := []localMigration.DependentVolumeArgs{}
+	receivedVolumes := &instance.DiskVolumeMap{}
 	for _, volWithType := range volumesWithTypes {
 		respHeader.DependentVolumes = append(respHeader.DependentVolumes, volWithType.Volume)
 		vol := localMigration.ProtobufToDependentVolume(volWithType.Volume, volWithType.VolumeTypes[0], localDevices[volWithType.Volume.GetDeviceName()])
 		dependentVolumes = append(dependentVolumes, vol)
+		receivedVolumes.Add(instance.DiskVolume{Pool: volWithType.Volume.GetPool(), Name: volWithType.Volume.GetName()}, instance.DiskVolume{Pool: vol.Pool, Name: vol.Name})
 	}
 
 	if args.Refresh {
@@ -12449,6 +12451,9 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 					if err != nil {
 						return err
 					}
+
+					// The snapshot's disks follow their dependent volumes to the names they're received under.
+					receivedVolumes.Remap(snapArgs.Devices)
 
 					// The offerHeader, depending on the case, stores information about either an InstanceSnapshot
 					// or a StorageVolumeSnapshot. In the Config, we pass information about the volume size,

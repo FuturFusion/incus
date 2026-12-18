@@ -2082,6 +2082,33 @@ func (d *common) ForEachDependentDiskType(diskAction func(dev deviceConfig.Devic
 	return nil
 }
 
+// restoreDevices returns the local devices that a full restore of the snapshot applies.
+func (d *common) restoreDevices(source instance.Instance) deviceConfig.Devices {
+	held := map[instance.DiskVolume]bool{}
+	_ = d.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		held[instance.DiskVolume{Pool: dev.Config["pool"], Name: volName}] = true
+
+		return nil
+	})
+
+	devices := source.LocalDevices().Clone()
+	for name, dev := range devices {
+		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
+			continue
+		}
+
+		// A restore only preserves dependencies the instance already holds.
+		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+		if !held[instance.DiskVolume{Pool: dev["pool"], Name: volName}] {
+			d.logger.Warn("Restoring disk without dependent as the instance doesn't hold its volume as dependent", logger.Ctx{"device": name, "pool": dev["pool"], "volume": volName})
+			delete(dev, "dependent")
+		}
+	}
+
+	return devices
+}
+
 // selinuxCollectUsedLevels loads expanded configs of all instances on
 // this node and asks the selinux package to extract the in-use levels.
 func (d *common) selinuxCollectUsedLevels() (map[string]struct{}, error) {
