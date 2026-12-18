@@ -1604,13 +1604,18 @@ func (n *ovn) checkReparentAllowed() error {
 	return nil
 }
 
-// childNetworks returns the networks sharing our logical router as their parent.
+// childNetworks reloads children by ID, retaining renames and skipping missing or re-parented children.
 func (n *ovn) childNetworks() ([]*ovn, error) {
 	if n.parentID != 0 {
 		return nil, nil
 	}
 
-	var childNames []string
+	type childCandidate struct {
+		id   int64
+		name string
+	}
+
+	var candidates []childCandidate
 
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		networks, err := tx.GetCreatedNetworksByProject(ctx, n.project)
@@ -1618,11 +1623,14 @@ func (n *ovn) childNetworks() ([]*ovn, error) {
 			return err
 		}
 
-		for _, network := range networks {
+		listed := make([]childCandidate, 0, len(networks))
+		for id, network := range networks {
 			if network.Type == "ovn" && network.Config["parent"] == n.name {
-				childNames = append(childNames, network.Name)
+				listed = append(listed, childCandidate{id: id, name: network.Name})
 			}
 		}
+
+		candidates = listed
 
 		return nil
 	})
@@ -1630,19 +1638,47 @@ func (n *ovn) childNetworks() ([]*ovn, error) {
 		return nil, fmt.Errorf("Failed loading child networks: %w", err)
 	}
 
-	children := make([]*ovn, 0, len(childNames))
-	for _, childName := range childNames {
-		childNet, err := LoadByName(n.state, n.project, childName)
+	children := make([]*ovn, 0, len(candidates))
+	for _, candidate := range candidates {
+		var resolvedProject string
+		var info *api.Network
+		var nodes map[int64]db.NetworkNode
+
+		err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			name, projectName, err := tx.GetNetworkNameAndProjectWithID(ctx, int(candidate.id))
+			if err != nil {
+				return err
+			}
+
+			resolvedProject = projectName
+			_, info, nodes, err = tx.GetNetworkInAnyState(ctx, resolvedProject, name)
+			return err
+		})
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			// The child was deleted since it was listed.
+			continue
+		}
+
 		if err != nil {
-			return nil, fmt.Errorf("Failed loading child network %q: %w", childName, err)
+			return nil, fmt.Errorf("Failed loading child network %q: %w", candidate.name, err)
 		}
 
-		ovnChild, ok := childNet.(*ovn)
-		if !ok {
-			return nil, fmt.Errorf("Child network %q isn't an OVN network", childName)
+		if info.Type != "ovn" {
+			return nil, fmt.Errorf("Child network %q isn't an OVN network", info.Name)
 		}
 
-		children = append(children, ovnChild)
+		if info.Config["parent"] != n.name {
+			// The child moved to another parent since it was listed.
+			continue
+		}
+
+		child := &ovn{}
+		err = child.init(n.state, candidate.id, resolvedProject, info, nodes)
+		if err != nil {
+			return nil, fmt.Errorf("Failed loading child network %q: %w", info.Name, err)
+		}
+
+		children = append(children, child)
 	}
 
 	return children, nil
