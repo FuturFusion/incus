@@ -770,15 +770,18 @@ func (d *lvm) restoreActivation(vol Volume, wasActive bool) {
 	_, _ = lvmTryRunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", volDevPath)
 }
 
-// releaseExclusive switches a volume locked by acquireExclusive back to shared mode if several members may use it.
+// releaseExclusive switches a volume locked by acquireExclusive back to shared mode if it is normally activated shared.
 func (d *lvm) releaseExclusive(vol Volume) {
 	if !d.clustered {
 		return
 	}
 
-	if vol.ContentType() == ContentTypeBlock && vol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2 && !d.exclusiveVolume(vol) {
+	if d.sharedActivation(vol) {
 		volDevPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
-		_, _ = lvmTryRunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volDevPath)
+		_, err := lvmTryRunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volDevPath)
+		if err != nil {
+			d.logger.Warn("Failed to restore shared activation of LVM logical volume", logger.Ctx{"volName": vol.name, "dev": volDevPath, "err": err})
+		}
 	}
 }
 
@@ -1271,7 +1274,7 @@ func (d *lvm) activateVolume(vol Volume) (bool, error) {
 
 	if d.clustered {
 		// Block and ISO volumes may be used from several members at once.
-		if (vol.Type() == VolumeTypeVM || vol.ContentType() == ContentTypeBlock || vol.ContentType() == ContentTypeISO) && !d.exclusiveVolume(vol) {
+		if d.sharedActivation(vol) {
 			_, err := subprocess.RunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volPath)
 			if err != nil {
 				return false, fmt.Errorf("Failed to activate LVM logical volume %q: %w", volPath, err)
@@ -1301,6 +1304,11 @@ func (d *lvm) exclusiveVolume(vol Volume) bool {
 	}
 
 	return vol.volType == VolumeTypeVM || (vol.IsCustomBlock() && util.IsTrue(vol.config["dependent"]))
+}
+
+// sharedActivation returns whether a volume is activated in shared mode on a clustered pool, so that several members can use it.
+func (d *lvm) sharedActivation(vol Volume) bool {
+	return (vol.Type() == VolumeTypeVM || vol.ContentType() == ContentTypeBlock || vol.ContentType() == ContentTypeISO) && !d.exclusiveVolume(vol)
 }
 
 // activateVolumeShared activates an LVM logical volume in shared mode if not already active.
