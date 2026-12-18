@@ -8,6 +8,7 @@ import (
 
 	"github.com/lxc/incus/v7/internal/server/auth"
 	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
@@ -175,8 +176,6 @@ var storagePoolVolumeTypeBitmapCmd = APIEndpoint{
 func storagePoolVolumeTypeBitmapsGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	projectName := request.ProjectParam(r)
-
 	// Get the volume details.
 	volumeTypeName, err := pathVar(r, "type")
 	if err != nil {
@@ -202,6 +201,12 @@ func storagePoolVolumeTypeBitmapsGet(d *Daemon, r *http.Request) response.Respon
 	// Check that the storage volume type is valid.
 	if !slices.Contains([]int{db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom}, volumeDBType) {
 		return response.BadRequest(fmt.Errorf("Unsupported storage volume type %q", volumeTypeName))
+	}
+
+	// Get the storage project name.
+	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), volumeDBType)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Forward if needed.
@@ -329,8 +334,6 @@ func storagePoolVolumeTypeBitmapsGet(d *Daemon, r *http.Request) response.Respon
 func storagePoolVolumeTypeBitmapsPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	projectName := request.ProjectParam(r)
-
 	// Get the volume details.
 	volumeTypeName, err := pathVar(r, "type")
 	if err != nil {
@@ -356,6 +359,12 @@ func storagePoolVolumeTypeBitmapsPost(d *Daemon, r *http.Request) response.Respo
 	// Check that the storage volume type is valid.
 	if !slices.Contains([]int{db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom}, volumeDBType) {
 		return response.BadRequest(fmt.Errorf("Unsupported storage volume type %q", volumeTypeName))
+	}
+
+	// Get the storage project name.
+	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), volumeDBType)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Forward if needed.
@@ -491,8 +500,6 @@ func storagePoolVolumeTypeBitmapsPost(d *Daemon, r *http.Request) response.Respo
 func storagePoolVolumeTypeBitmapGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	projectName := request.ProjectParam(r)
-
 	// Get the volume details.
 	volumeTypeName, err := pathVar(r, "type")
 	if err != nil {
@@ -523,6 +530,12 @@ func storagePoolVolumeTypeBitmapGet(d *Daemon, r *http.Request) response.Respons
 	// Check that the storage volume type is valid.
 	if !slices.Contains([]int{db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom}, volumeDBType) {
 		return response.BadRequest(fmt.Errorf("Unsupported storage volume type %q", volumeTypeName))
+	}
+
+	// Get the storage project name.
+	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), volumeDBType)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Forward if needed.
@@ -642,8 +655,6 @@ func storagePoolVolumeTypeBitmapGet(d *Daemon, r *http.Request) response.Respons
 func storagePoolVolumeTypeBitmapDelete(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	projectName := request.ProjectParam(r)
-
 	// Get the volume details.
 	volumeTypeName, err := pathVar(r, "type")
 	if err != nil {
@@ -674,6 +685,12 @@ func storagePoolVolumeTypeBitmapDelete(d *Daemon, r *http.Request) response.Resp
 	// Check that the storage volume type is valid.
 	if !slices.Contains([]int{db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeTypeCustom}, volumeDBType) {
 		return response.BadRequest(fmt.Errorf("Unsupported storage volume type %q", volumeTypeName))
+	}
+
+	// Get the storage project name.
+	projectName, err := project.StorageVolumeProject(s.DB.Cluster, request.ProjectParam(r), volumeDBType)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Forward if needed.
