@@ -1730,7 +1730,10 @@ func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrid
 			continue
 		}
 
-		_ = vol.pool.DeleteCustomVolume(vol.project, vol.name, op)
+		err = vol.pool.DeleteCustomVolume(vol.project, vol.name, op)
+		if err != nil {
+			logger.Warn("Failed deleting dependent volume on the source after the move", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volumeProject": vol.project, "pool": vol.pool.Name(), "volume": vol.name, "err": err})
+		}
 	}
 
 	return nil
@@ -1744,7 +1747,10 @@ func cleanupFollowingDisks(s *state.State, inst instance.Instance, op *operation
 	}
 
 	return storagePools.ForEachFollowingDisk(s, inst, func(dev deviceConfig.DeviceNamed, pool storagePools.Pool, dbVol *db.StorageVolume) error {
-		_ = pool.DeleteCustomVolume(volProject, dbVol.Name, op)
+		err := pool.DeleteCustomVolume(volProject, dbVol.Name, op)
+		if err != nil {
+			logger.Warn("Failed deleting following volume on the source after the move", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volumeProject": volProject, "pool": pool.Name(), "volume": dbVol.Name, "err": err})
+		}
 
 		return nil
 	})
