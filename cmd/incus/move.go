@@ -392,10 +392,7 @@ func (c *cmdMove) moveInstance(src *u.Parsed, dst *u.Parsed, stateful bool) erro
 		}
 
 		for devName, dev := range deviceMap {
-			fullDev := inst.ExpandedDevices[devName]
-			maps.Copy(fullDev, dev)
-
-			req.Devices[devName] = fullDev
+			req.Devices[devName] = applyInstanceDeviceOverride(inst.Devices[devName], inst.ExpandedDevices[devName], dev)
 		}
 	}
 

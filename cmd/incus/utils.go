@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"net"
 	"os"
@@ -145,6 +146,28 @@ func parseDeviceOverrides(deviceOverrideArgs []string) (map[string]map[string]st
 	}
 
 	return deviceMap, nil
+}
+
+// applyInstanceDeviceOverride applies a --device override to the local device, or else to the expanded one unless the override changes its type.
+func applyInstanceDeviceOverride(local map[string]string, expanded map[string]string, override map[string]string) map[string]string {
+	// Overriding with the "none" type clears the entire device.
+	if override["type"] == "none" {
+		return map[string]string{"type": "none"}
+	}
+
+	base := local
+	if base == nil {
+		base = expanded
+		if override["type"] != "" && override["type"] != base["type"] {
+			base = nil
+		}
+	}
+
+	device := map[string]string{}
+	maps.Copy(device, base)
+	maps.Copy(device, override)
+
+	return device
 }
 
 // isAliasesSubset returns true if the first array is completely contained in the second array.
