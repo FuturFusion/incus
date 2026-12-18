@@ -147,6 +147,20 @@ func TestClusterRebalanceServersMigrationRefusal(t *testing.T) {
 			wantPosts:  []string{"a"},
 		},
 		{
+			name:           "busy_backup_operation",
+			operationError: true,
+			cause:          "Failed reserving cross-member instance move: Instance is busy creating backups",
+			wantPosts:      []string{"a", "b"},
+			wantWaits:      []string{"a", "b"},
+		},
+		{
+			name:           "busy_move_operation",
+			operationError: true,
+			cause:          "Failed reserving cross-member instance move: Instance is already being moved to another cluster member",
+			wantPosts:      []string{"a", "b"},
+			wantWaits:      []string{"a", "b"},
+		},
+		{
 			name:           "operation_failure",
 			operationError: true,
 			cause:          "Injected migration failure",

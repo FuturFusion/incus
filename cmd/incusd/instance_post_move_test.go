@@ -855,9 +855,9 @@ func (s *instanceMoveTestSuite) TestEvacuateRefusesDependentVolumeBackupsBeforeS
 			stops++
 			return nil
 		},
-		migrateInstance: func(_ context.Context, _ *state.State, _ instance.Instance, _ *db.NodeInfo, _ *db.NodeInfo, _ string, _ bool, _ *operations.Operation) error {
+		migrateInstance: func(_ context.Context, _ *state.State, _ instance.Instance, _ *db.NodeInfo, _ *db.NodeInfo, _ string, _ bool, _ *operations.Operation) (bool, error) {
 			moves++
-			return nil
+			return false, nil
 		},
 		op: &operations.Operation{},
 	}

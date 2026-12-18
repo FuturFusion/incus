@@ -339,12 +339,12 @@ func (s *instanceMoveTestSuite) TestHealFollowsEvacuationPolicyWithStoredBackups
 	// Healing hands the instances it moves to this callback, which records them instead.
 	var mu sync.Mutex
 	var dispatched []string
-	migrate := func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, _ *db.NodeInfo, _ string, _ bool, _ *operations.Operation) error {
+	migrate := func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, _ *db.NodeInfo, _ string, _ bool, _ *operations.Operation) (bool, error) {
 		mu.Lock()
 		dispatched = append(dispatched, inst.Name())
 		mu.Unlock()
 
-		return nil
+		return false, nil
 	}
 
 	err = evacuateClusterMember(context.Background(), st, &operations.Operation{}, "A", "heal", nil, migrate)

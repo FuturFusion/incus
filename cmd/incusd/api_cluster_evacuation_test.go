@@ -406,15 +406,15 @@ func TestEvacuateProjectInstancesStoredBackups(t *testing.T) {
 					current.running = false
 					return nil
 				},
-				migrateInstance: func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, target *db.NodeInfo, _ string, _ bool, _ *operations.Operation) error {
+				migrateInstance: func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, target *db.NodeInfo, _ string, _ bool, _ *operations.Operation) (bool, error) {
 					current := byName[inst.Name()]
 					current.moves++
 					current.target = target.Name
 					if current.name == "failing" {
-						return errors.New("Injected migration failure")
+						return false, errors.New("Injected migration failure")
 					}
 
-					return nil
+					return false, nil
 				},
 				op: &operations.Operation{},
 			}
@@ -469,6 +469,72 @@ func TestEvacuateProjectInstancesStoredBackups(t *testing.T) {
 				assert.ErrorContains(t, err, "Injected migration failure")
 			}
 		})
+	}
+}
+
+// TestEvacuationDelaysAfterStartedInstance checks that the boot delay still follows an instance the evacuation started on its target.
+func TestEvacuationDelaysAfterStartedInstance(t *testing.T) {
+	s, byName := issue349EvacuationFixture(t, true)
+	a, b := byName["a"], byName["b"]
+	probes := map[string]*issue349DelayProbe{"a": {}, "b": {}}
+
+	// A delay the probe fails to catch then only costs a second.
+	a.config["boot.autostart.delay"] = "1"
+
+	opts := evacuateOpts{
+		s:             s,
+		srcMemberName: "none",
+		stopInstance: func(_ *state.State, inst instance.Instance, _ string) error {
+			byName[inst.Name()].running = false
+			return nil
+		},
+		migrateInstance: func(_ context.Context, _ *state.State, inst instance.Instance, _ *db.NodeInfo, target *db.NodeInfo, _ string, start bool, _ *operations.Operation) (bool, error) {
+			current := byName[inst.Name()]
+			current.moves++
+			current.target = target.Name
+			current.running = start
+			probes[inst.Name()].arm()
+
+			return start, nil
+		},
+		op: &operations.Operation{},
+	}
+
+	instances := []instance.Instance{&issue349ProbeInstance{Instance: a, probe: probes["a"]}, &issue349ProbeInstance{Instance: b, probe: probes["b"]}}
+	err := evacuateProjectInstances(context.Background(), newInstanceLimiter(2), instances, opts)
+	require.NoError(t, err)
+
+	// Only the last instance in the order has nothing to wait for.
+	_, reads := probes["a"].counts()
+	assert.Equal(t, 1, reads)
+	_, reads = probes["b"].counts()
+	assert.Zero(t, reads)
+
+	for _, inst := range []*evacuationBackupTestInstance{a, b} {
+		assert.Equal(t, 1, inst.moves, inst.name)
+		assert.Equal(t, "B", inst.target, inst.name)
+		assert.True(t, inst.running, inst.name)
+	}
+}
+
+// TestEvacuateMigrateInstanceStartOutcome checks that the evacuation callback doesn't report a start it didn't make.
+func TestEvacuateMigrateInstanceStartOutcome(t *testing.T) {
+	// The instance is already on the target, so the callback has nothing to move.
+	inst := &evacuationBackupTestInstance{name: "c1", config: map[string]string{}}
+	target := &db.NodeInfo{Name: inst.Location()}
+	migrate := evacuateMigrateInstance(nil)
+
+	for _, tt := range []struct {
+		action string
+		start  bool
+	}{
+		{action: "live-migrate", start: true},
+		{action: "refresh-migrate", start: true},
+		{action: "migrate", start: false},
+	} {
+		started, err := migrate(context.Background(), nil, inst, nil, target, tt.action, tt.start, nil)
+		require.NoError(t, err, tt.action)
+		assert.False(t, started, tt.action)
 	}
 }
 

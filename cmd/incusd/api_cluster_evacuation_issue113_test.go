@@ -336,25 +336,25 @@ func (s *issue113TestSuite) options(st *state.State, target *issue113Target, cal
 			*calls = append(*calls, "stop")
 			return nil
 		},
-		migrateInstance: func(ctx context.Context, st *state.State, inst instance.Instance, src *db.NodeInfo, dst *db.NodeInfo, action string, start bool, op *operations.Operation) error {
+		migrateInstance: func(ctx context.Context, st *state.State, inst instance.Instance, src *db.NodeInfo, dst *db.NodeInfo, action string, start bool, op *operations.Operation) (bool, error) {
 			*calls = append(*calls, fmt.Sprintf("%s %s %v", action, inst.Location(), start))
 			if action == "refresh-migrate" {
 				rendered, _, err := inst.Render()
 				if err != nil {
-					return err
+					return false, err
 				}
 
 				info, ok := rendered.(*api.Instance)
 				if !ok {
-					return errors.New("Unexpected instance render")
+					return false, errors.New("Unexpected instance render")
 				}
 
-				return migrateInstanceNearLive(ctx, st, inst, target, info, src, nil, op, func(api.Operation) {})
+				return false, migrateInstanceNearLive(ctx, st, inst, target, info, src, nil, op, func(api.Operation) {})
 			}
 
 			// Only an instance already on the target goes through the real callback, which then just starts it.
 			if inst.Location() != dst.Name {
-				return errors.New("Unexpected migration from the evacuated member")
+				return false, errors.New("Unexpected migration from the evacuated member")
 			}
 
 			return evacuationCallback(ctx, st, inst, src, dst, action, start, op)
@@ -389,8 +389,9 @@ func (s *issue113TestSuite) TestEvacuationReportsStrandedCopy() {
 	target.rename = "fail"
 
 	var calls []string
-	err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+	started, err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
 	s.Req.Error(err)
+	s.False(started)
 	s.ErrorContains(err, "Injected rename failure")
 	s.ErrorContains(err, fmt.Sprintf("%q", tmpName))
 	s.ErrorContains(err, `"B"`)
@@ -446,8 +447,9 @@ func (s *issue113TestSuite) TestEvacuationCommittedRename() {
 			}
 
 			var calls []string
-			err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+			started, err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
 			req.Error(err)
+			s.True(started, "the start on the target is reported along with the kept copy's error")
 			s.ErrorContains(err, "Injected failure after the rename committed")
 			s.ErrorContains(err, fmt.Sprintf("%q", tmpName))
 			s.ErrorContains(err, `"B"`)
@@ -494,7 +496,8 @@ func (s *issue113TestSuite) TestEvacuationStartsInstanceLeftOnTarget() {
 			target.startPower = tt.startPower
 
 			var calls []string
-			err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+			started, err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+			s.Equal(tt.startErr == "", started)
 			if tt.startErr != "" {
 				s.ErrorContains(err, tt.startErr)
 			} else {
@@ -521,8 +524,9 @@ func (s *issue113TestSuite) TestEvacuationSourceDeleteFailure() {
 		target := s.target(st, source)
 
 		var calls []string
-		err := evacuateMoveInstanceStep(context.Background(), &issue113DeleteFailingSource{nearLiveTestSource: source}, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+		started, err := evacuateMoveInstanceStep(context.Background(), &issue113DeleteFailingSource{nearLiveTestSource: source}, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
 		req.Error(err)
+		s.False(started)
 		s.ErrorContains(err, "Injected delete failure")
 		s.ErrorContains(err, fmt.Sprintf("%q", tmpName))
 		s.ErrorContains(err, `"B"`)
@@ -547,7 +551,8 @@ func (s *issue113TestSuite) TestEvacuationSourceDeleteFailure() {
 		target.refuseDelete = true
 
 		var calls []string
-		err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+		started, err := evacuateMoveInstanceStep(context.Background(), source, evacuateInstancePlan{action: "refresh-migrate", isRunning: true}, s.options(st, target, &calls))
+		s.False(started)
 		s.ErrorContains(err, "Unexpected migration from the evacuated member")
 		s.Equal([]string{"refresh-migrate none true", "migrate none true"}, calls)
 

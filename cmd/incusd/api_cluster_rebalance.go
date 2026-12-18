@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cowsql/go-cowsql/cluster/membership"
@@ -28,6 +29,9 @@ import (
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/osarch"
 )
+
+// clusterRebalanceMoveReservationErrorPrefix matches migrateInstance's refusal in instance_post.go, pinned by TestCrossMemberMoveRefusedWhileChangesRun.
+const clusterRebalanceMoveReservationErrorPrefix = "Failed reserving cross-member instance move: "
 
 // ServerScore represents server score taken into account during load balancing.
 type ServerScore struct {
@@ -369,6 +373,12 @@ func clusterRebalanceServers(ctx context.Context, s *state.State, srcServer *Ser
 
 		err = migrationOp.Wait()
 		if err != nil {
+			// A busy instance is refused inside the operation before anything moves; only the text comes back over the API.
+			if strings.HasPrefix(err.Error(), clusterRebalanceMoveReservationErrorPrefix) {
+				logger.Warn("Skipping instance during cluster rebalancing because its move was refused", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "source": srcServer.NodeInfo.Name, "target": chosenTarget.Name, "err": err})
+				continue
+			}
+
 			return -1, fmt.Errorf("Failed to wait for migration to finish: %w", err)
 		}
 

@@ -494,7 +494,8 @@ func (s *instanceMoveTestSuite) TestCrossMemberMoveRefusedWhileChangesRun() {
 		err = migrateInstance(context.Background(), st, inst, api.InstancePost{Project: "p2", Migration: true}, nil, &db.NodeInfo{Name: "m2"}, "", false, &operations.Operation{}, func(api.Operation) {})
 		release()
 
-		s.ErrorContains(err, "Failed reserving cross-member instance move: "+change.refusal)
+		// The cluster rebalance skips an instance refused with this text.
+		s.EqualError(err, clusterRebalanceMoveReservationErrorPrefix+change.refusal)
 	}
 
 	createBackup := s.allowStoredBackups(client)

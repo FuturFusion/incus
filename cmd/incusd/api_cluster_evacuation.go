@@ -41,7 +41,7 @@ import (
 
 type (
 	evacuateStopFunc    func(s *state.State, inst instance.Instance, action string) error
-	evacuateMigrateFunc func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) error
+	evacuateMigrateFunc func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) (bool, error)
 )
 
 // evacuationProgressHandler allows wrapping progress data with a prefix string (instance identifier).
@@ -180,8 +180,9 @@ func evacuateStopInstance(s *state.State, inst instance.Instance, action string)
 	return nil
 }
 
+// evacuateMigrateInstance returns the evacuation callback, which reports whether it started the instance on its target.
 func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
-	return func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) error {
+	return func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) (bool, error) {
 		// An instance that a failed move already left on the target only needs starting there.
 		if inst.Location() != targetMemberInfo.Name {
 			// Migrate the instance.
@@ -195,18 +196,18 @@ func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
 
 			err := migrateInstance(ctx, s, inst, req, sourceMemberInfo, targetMemberInfo, "", false, op, progressHandler)
 			if err != nil {
-				return fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
+				return false, fmt.Errorf("Failed to migrate instance %q in project %q: %w", inst.Name(), inst.Project().Name, err)
 			}
 		}
 
 		if !startInstance || action == "live-migrate" || action == "refresh-migrate" {
-			return nil
+			return false, nil
 		}
 
 		// Start it back up on target.
 		dest, err := cluster.Connect(targetMemberInfo.Address, s.Endpoints.NetworkCert(), s.ServerCert(), r, true)
 		if err != nil {
-			return fmt.Errorf("Failed to connect to destination %q for instance %q in project %q: %w", targetMemberInfo.Address, inst.Name(), inst.Project().Name, err)
+			return false, fmt.Errorf("Failed to connect to destination %q for instance %q in project %q: %w", targetMemberInfo.Address, inst.Name(), inst.Project().Name, err)
 		}
 
 		dest = dest.UseProject(inst.Project().Name)
@@ -215,7 +216,9 @@ func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
 			_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
 		}
 
-		return evacuateStartInstance(dest, inst.Name())
+		err = evacuateStartInstance(dest, inst.Name())
+
+		return err == nil, err
 	}
 }
 
@@ -463,7 +466,9 @@ func evacuateProjectInstances(ctx context.Context, limit *instanceLimiter, insta
 			return err
 		}
 
-		return evacuateMoveInstanceStep(ctx, inst, plans[inst], opts)
+		_, err = evacuateMoveInstanceStep(ctx, inst, plans[inst], opts)
+
+		return err
 	}
 
 	// Keep everything in parallel unless the order was configured.
@@ -502,10 +507,9 @@ func evacuateProjectInstances(ctx context.Context, limit *instanceLimiter, insta
 		return nil
 	})
 
+	// Only an instance actually started on its target delays the next one.
 	moveErr := instancesInStartOrder(ctx, limit, moving, "Failed to evacuate instances", func(inst instance.Instance) (bool, error) {
-		err := evacuateMoveInstanceStep(ctx, inst, plans[inst], opts)
-
-		return err == nil, err
+		return evacuateMoveInstanceStep(ctx, inst, plans[inst], opts)
 	})
 
 	wg.Wait()
@@ -550,8 +554,8 @@ func evacuateStopInstanceStep(inst instance.Instance, plan evacuateInstancePlan,
 	return err
 }
 
-// evacuateMoveInstanceStep moves the instance to another member if its action requires it.
-func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan evacuateInstancePlan, opts evacuateOpts) error {
+// evacuateMoveInstanceStep moves the instance to another member if its action requires it and returns whether it started it there.
+func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan evacuateInstancePlan, opts evacuateOpts) (bool, error) {
 	instProject := inst.Project()
 	l := logger.AddContext(logger.Ctx{"project": instProject.Name, "instance": inst.Name()})
 
@@ -566,16 +570,16 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 			var err error
 			inst, err = evacuateReloadInstance(opts.s, inst)
 			if err != nil {
-				return err
+				return false, err
 			}
 
 			if inst == nil {
-				return nil
+				return false, nil
 			}
 		}
 	} else if action != "migrate" {
 		// Done with this instance.
-		return nil
+		return false, nil
 	}
 
 	// Find a new location for the instance.
@@ -588,13 +592,13 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 			if opts.stopInstance != nil && inst.IsRunning() {
 				_ = opts.op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Stopping %q in project %q", inst.Name(), instProject.Name)})
 
-				return opts.stopInstance(opts.s, inst, "")
+				return false, opts.stopInstance(opts.s, inst, "")
 			}
 
-			return nil
+			return false, nil
 		}
 
-		return err
+		return false, err
 	}
 
 	defer scriptlet.InstancePlacementPendingClear(instProject.Name, inst.Name())
@@ -608,6 +612,15 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 	}
 
 	start := isRunning || instanceShouldAutoStart(inst)
+
+	// Every migration callback goes through here, so that a start on the target by any of them is reported.
+	started := false
+	migrate := func(moved instance.Instance, moveAction string, startInstance bool) error {
+		ok, err := opts.migrateInstance(ctx, opts.s, moved, sourceMemberInfo, targetMemberInfo, moveAction, startInstance, opts.op)
+		started = started || ok
+
+		return err
+	}
 
 	// After a failed move, return the instance to move again, or nil with the result once it was deleted, reported or started where the move left it.
 	handleFailure := func(moved instance.Instance, failedAction string, moveErr error) (instance.Instance, error) {
@@ -636,7 +649,7 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 		if current.Location() == targetMemberInfo.Name {
 			l.Warn("Live migration failed after moving the instance to its target, starting it there", logger.Ctx{"err": moveErr})
 
-			startErr := opts.migrateInstance(ctx, opts.s, current, sourceMemberInfo, targetMemberInfo, "migrate", start, opts.op)
+			startErr := migrate(current, "migrate", start)
 			if keptCopy {
 				return nil, errors.Join(moveErr, startErr)
 			}
@@ -651,21 +664,21 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 		return current, moveErr
 	}
 
-	err = opts.migrateInstance(ctx, opts.s, inst, sourceMemberInfo, targetMemberInfo, action, start, opts.op)
+	err = migrate(inst, action, start)
 	if err == nil {
-		return nil
+		return started, nil
 	}
 
 	current, err := handleFailure(inst, action, err)
 	if current == nil {
-		return err
+		return started, err
 	}
 
 	running := current.IsRunning()
 	if running {
 		// A reboot handled by the stop hook interrupts a live migration, retry it once.
 		if !current.LastUsedDate().After(inst.LastUsedDate()) {
-			return err
+			return started, err
 		}
 
 		l.Warn("Live migration failed on an instance that restarted, retrying", logger.Ctx{"err": err})
@@ -674,14 +687,14 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 		l.Warn("Live migration failed on an instance that stopped, migrating it stopped", logger.Ctx{"err": err})
 	}
 
-	err = opts.migrateInstance(ctx, opts.s, current, sourceMemberInfo, targetMemberInfo, action, running || instanceShouldAutoStart(current), opts.op)
+	err = migrate(current, action, running || instanceShouldAutoStart(current))
 	if err == nil {
-		return nil
+		return started, nil
 	}
 
 	_, err = handleFailure(current, action, err)
 
-	return err
+	return started, err
 }
 
 // evacuateShutdown performs an evacuation of the local cluster member as part of the daemon shutdown sequence.
@@ -1455,26 +1468,26 @@ func healClusterMember(d *Daemon, op *operations.Operation, name string, healing
 	logger.Info("Starting cluster healing", logger.Ctx{"server": name})
 	defer logger.Info("Completed cluster healing", logger.Ctx{"server": name})
 
-	migrateFunc := func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) error {
+	migrateFunc := func(ctx context.Context, s *state.State, inst instance.Instance, sourceMemberInfo *db.NodeInfo, targetMemberInfo *db.NodeInfo, action string, startInstance bool, op *operations.Operation) (bool, error) {
 		// This returns an error if the instance's storage pool is local.
 		// Since we only care about remote backed instances, this can be ignored and return nil instead.
 		poolName, err := inst.StoragePool()
 		if err != nil {
 			if api.StatusErrorCheck(err, http.StatusNotFound) {
-				return nil // We only care about remote backed instances.
+				return false, nil // We only care about remote backed instances.
 			}
 
-			return err
+			return false, err
 		}
 
 		pool, err := storagePools.LoadByName(s, poolName)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		// Ignore anything using a local storage pool.
 		if !pool.Driver().Info().Remote {
-			return nil
+			return false, nil
 		}
 
 		// Migrate the instance.
@@ -1484,7 +1497,7 @@ func healClusterMember(d *Daemon, op *operations.Operation, name string, healing
 
 		dest, err := cluster.Connect(targetMemberInfo.Address, s.Endpoints.NetworkCert(), s.ServerCert(), nil, true)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		dest = dest.UseProject(inst.Project().Name)
@@ -1492,20 +1505,22 @@ func healClusterMember(d *Daemon, op *operations.Operation, name string, healing
 
 		migrateOp, err := dest.MigrateInstance(inst.Name(), req)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		err = migrateOp.Wait()
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		if !startInstance {
-			return nil
+			return false, nil
 		}
 
 		// Start it back up on target, retrying while the dead member's storage locks expire.
-		return healStartInstance(ctx, dest, inst.Name(), 10*time.Second)
+		err = healStartInstance(ctx, dest, inst.Name(), 10*time.Second)
+
+		return err == nil, err
 	}
 
 	// The member may have died in the middle of its own evacuation or restore.
