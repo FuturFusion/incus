@@ -549,6 +549,11 @@ func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Respons
 		return response.SmartError(err)
 	}
 
+	status := inst.State()
+	poolName := request.QueryParam(r, "pool")
+	volumeProjectName := request.QueryParam(r, "volume_project")
+	volumeName := request.QueryParam(r, "volume")
+
 	// Update the local instance.
 	for dev := range strings.SplitSeq(devices, ",") {
 		fields := strings.SplitN(dev, ":", 2)
@@ -556,9 +561,19 @@ func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Respons
 			return response.BadRequest(fmt.Errorf("Invalid device/size tuple: %s", dev))
 		}
 
-		size, err := strconv.ParseInt(fields[1], 16, 64)
+		size, err := strconv.ParseInt(fields[1], 0, 64)
 		if err != nil {
 			return response.BadRequest(err)
+		}
+
+		if status == strings.ToUpper(api.Stopped.String()) && poolName != "" {
+			// A cleanly stopped VM has no QEMU to grow its disk, so its qcow2 image is grown on this member.
+			err = storagePools.GrowCustomVolumeImage(s, poolName, volumeProjectName, volumeName, size, nil)
+			if err != nil {
+				return response.InternalError(err)
+			}
+
+			continue
 		}
 
 		runConf := deviceConfig.RunConfig{}

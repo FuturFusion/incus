@@ -1983,22 +1983,48 @@ func (m *Monitor) BlockJobComplete(deviceNodeName string) error {
 	return nil
 }
 
-// UpdateBlockSize updates the size of a disk.
+// UpdateBlockSize grows a block node to the given size, and never shrinks it.
 func (m *Monitor) UpdateBlockSize(id string, size int64) error {
-	var args struct {
-		NodeName string `json:"node-name"`
-		Size     int64  `json:"size"`
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Driver   string `json:"drv"`
+			Image    struct {
+				VirtualSize int64 `json:"virtual-size"`
+			} `json:"image"`
+		} `json:"return"`
 	}
 
-	args.NodeName = id
-	args.Size = size
-
-	err := m.Run("block_resize", args, nil)
+	err := m.Run("query-named-block-nodes", nil, &resp)
 	if err != nil {
 		return err
 	}
 
-	return nil
+	for _, node := range resp.Return {
+		if node.NodeName != id {
+			continue
+		}
+
+		// Refuse qcow2 shrinks and preserve raw nodes that may include storage rounding.
+		if size < node.Image.VirtualSize {
+			if node.Driver == "qcow2" {
+				return errors.New("Qcow2 volume cannot be shrunk")
+			}
+
+			return nil
+		}
+
+		var args struct {
+			NodeName string `json:"node-name"`
+			Size     int64  `json:"size"`
+		}
+
+		args.NodeName = id
+		args.Size = size
+		return m.Run("block_resize", args, nil)
+	}
+
+	return fmt.Errorf("Block node %q not found", id)
 }
 
 // BlockThrottle represents the I/O limits to apply on a disk.

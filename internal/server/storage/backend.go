@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -6918,10 +6919,10 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				// Send a remote notification.
 				devs := []string{}
 				for _, devName := range entry.devices {
-					devs = append(devs, fmt.Sprintf("%s:%d", devName, size))
+					devs = append(devs, fmt.Sprintf("%s:%#x", devName, size))
 				}
 
-				uri := fmt.Sprintf("/internal/virtual-machines/%d/onresize?devices=%s", entry.args.ID, strings.Join(devs, ","))
+				uri := fmt.Sprintf("/internal/virtual-machines/%d/onresize?devices=%s&pool=%s&volume_project=%s&volume=%s", entry.args.ID, strings.Join(devs, ","), url.QueryEscape(b.name), url.QueryEscape(projectName), url.QueryEscape(volName))
 				_, _, err := c.RawQuery("GET", uri, nil, "")
 				if err != nil {
 					return err
@@ -9990,6 +9991,27 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	return nil
 }
 
+// GrowCustomVolumeImage grows the qcow2 image of a custom volume whose instance the caller found cleanly stopped on this member.
+func GrowCustomVolumeImage(s *state.State, poolName string, projectName string, volName string, size int64, op *operations.Operation) error {
+	pool, err := LoadByName(s, poolName)
+	if err != nil {
+		return err
+	}
+
+	b, ok := pool.(*backend)
+	if !ok {
+		return errors.New("Pool is not a backend")
+	}
+
+	dbVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentTypeBlock, project.StorageVolume(projectName, volName), dbVol.Config)
+	return b.qcow2Resize(nil, vol, strconv.FormatInt(size, 10), op)
+}
+
 // qcow2Resize resizes a QCOW2 volume; a nil instance means the caller found no running instance using it.
 func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size string, op *operations.Operation) error {
 	// Return if this is not a qcow2 image.
@@ -9997,9 +10019,16 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 		return nil
 	}
 
-	// For a running instance, the QMP command is used.
-	if inst != nil && inst.IsRunning() {
-		return nil
+	if inst != nil {
+		// A running instance is resized over QMP, and one in status Error may still have a QEMU holding the image.
+		status := inst.State()
+		if status == strings.ToUpper(api.Error.String()) {
+			return fmt.Errorf("Cannot resize the qcow2 disk of instance %q in status %q", inst.Name(), status)
+		}
+
+		if status != strings.ToUpper(api.Stopped.String()) {
+			return nil
+		}
 	}
 
 	sizeBytes, err := units.ParseByteSizeString(size)

@@ -324,7 +324,7 @@ func TestQcow2Issue53GrowCustomVolume(t *testing.T) {
 			}
 
 			if tc.member == "remote" {
-				assert.Equal(t, []string{"GET /internal/virtual-machines/1/onresize?devices=data:6442450944"}, server.queries)
+				assert.Equal(t, []string{"GET /internal/virtual-machines/1/onresize?devices=data:0x180000000&pool=qcow2pool&volume_project=default&volume=vol"}, server.queries)
 			} else {
 				assert.Empty(t, server.queries)
 			}
