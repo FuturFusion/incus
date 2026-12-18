@@ -1859,6 +1859,7 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 		}
 
 		dest = dest.UseTarget(newMember.Name).UseProject(srcProjectName)
+		defer dest.Disconnect()
 
 		resources := map[string][]api.URL{}
 		resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", srcPool.Name(), "volumes", "custom", srcVolumeName)}
@@ -1869,17 +1870,7 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 		}
 
 		run := func(op *operations.Operation) error {
-			err := srcMigration.DoStorage(s, srcProjectName, srcPool.Name(), srcVolumeName, op)
-			if err != nil {
-				return err
-			}
-
-			err = srcPool.DeleteCustomVolume(srcProjectName, srcVolumeName, op)
-			if err != nil {
-				return err
-			}
-
-			return nil
+			return srcMigration.DoStorage(s, srcProjectName, srcPool.Name(), srcVolumeName, op)
 		}
 
 		cancel := func(op *operations.Operation) error {
@@ -1897,13 +1888,16 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 			return fmt.Errorf("Failed starting migration source operation: %w", err)
 		}
 
+		// A destination can still connect after a failed request, so end the source before this move unwinds.
+		defer cancelAndWaitMigrationSource(srcOp)
+
 		sourceSecrets := make(map[string]string, len(srcMigration.conns))
 		for connName, conn := range srcMigration.conns {
 			sourceSecrets[connName] = conn.Secret()
 		}
 
 		// Request pull mode migration on destination.
-		err = dest.CreateStoragePoolVolume(newPoolName, api.StorageVolumesPost{
+		destOp, err := dest.CreateStoragePoolVolumeFromMigration(newPoolName, api.StorageVolumesPost{
 			Name: newVolumeName,
 			Type: "custom",
 			Source: api.StorageVolumeSource{
@@ -1919,6 +1913,27 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 		})
 		if err != nil {
 			return fmt.Errorf("Failed requesting volume create on destination: %w", err)
+		}
+
+		// The move only completes with the transfer, and the destination's error says best why it failed.
+		srcErr := srcOp.Wait(s.ShutdownCtx)
+		destErr := destOp.WaitContext(s.ShutdownCtx)
+		if destErr != nil && srcErr != nil {
+			return fmt.Errorf("Storage volume move to destination failed: %w (on source: %w)", destErr, srcErr)
+		}
+
+		if destErr != nil {
+			return fmt.Errorf("Storage volume move to destination failed: %w", destErr)
+		}
+
+		if srcErr != nil {
+			return fmt.Errorf("Storage volume move to destination failed on source: %w", srcErr)
+		}
+
+		// Only remove the source once both ends completed the transfer.
+		err = srcPool.DeleteCustomVolume(srcProjectName, srcVolumeName, op)
+		if err != nil {
+			return fmt.Errorf("Storage volume transferred but failed deleting source: %w", err)
 		}
 
 		return nil

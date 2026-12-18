@@ -14,6 +14,7 @@ import (
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
@@ -304,9 +305,7 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 
 	defer l.Info("Migration channels disconnected on target")
 
-	if c.push {
-		defer c.disconnect()
-	}
+	defer c.disconnect()
 
 	offerHeader := &migration.MigrationHeader{}
 	err := c.recv(offerHeader, true)
@@ -391,7 +390,19 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 		return pool.CreateCustomVolumeFromMigration(projectName, conn, volTargetArgs, op)
 	}
 
+	// Only a volume this transfer creates may be removed when the source fails.
+	createsVolume := !c.refresh
+
 	if c.refresh {
+		// A refresh of a missing volume creates it.
+		_, err = storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
+		if err != nil && !response.IsNotFoundError(err) {
+			c.sendControl(err)
+			return err
+		}
+
+		createsVolume = response.IsNotFoundError(err)
+
 		// Get the remote snapshots on the source.
 		sourceSnapshots := offerHeader.GetSnapshots()
 		sourceSnapshotComparable := make([]storagePools.ComparableSnapshot, 0, len(sourceSnapshots))
@@ -452,81 +463,105 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 		return err
 	}
 
-	restore := make(chan error)
+	// Get the connection before the receive starts, so a disconnect can't race its lookup.
+	fsConn, err := c.conns[api.SecretNameFilesystem].WebsocketIO(st.ShutdownCtx)
+	if err != nil {
+		return err
+	}
 
-	go func(c *migrationSink) {
-		// We do the fs receive in parallel so we don't have to reason about when to receive
-		// what. The sending side is smart enough to send the filesystem bits that it can
-		// before it seizes the container to start checkpointing, so the total transfer time
-		// will be minimized even if we're dumb here.
-		fsTransfer := make(chan error)
+	// Get rsync options from sender, these are passed into mySink function
+	// as part of MigrationSinkArgs below.
+	args := migrationSinkArgs{
+		RsyncFeatures:       respHeader.GetRsyncFeaturesSlice(),
+		Snapshots:           respHeader.Snapshots,
+		VolumeOnly:          c.volumeOnly,
+		VolumeSize:          respHeader.GetVolumeSize(),
+		Refresh:             c.refresh,
+		RefreshExcludeOlder: c.refreshExcludeOlder,
+	}
 
-		go func() {
-			// Get rsync options from sender, these are passed into mySink function
-			// as part of MigrationSinkArgs below.
-			rsyncFeatures := respHeader.GetRsyncFeaturesSlice()
-			args := migrationSinkArgs{
-				RsyncFeatures:       rsyncFeatures,
-				Snapshots:           respHeader.Snapshots,
-				VolumeOnly:          c.volumeOnly,
-				VolumeSize:          respHeader.GetVolumeSize(),
-				Refresh:             c.refresh,
-				RefreshExcludeOlder: c.refreshExcludeOlder,
-			}
+	// The result is buffered, so the receive never blocks once a source failure ended the wait for it.
+	restore := make(chan error, 1)
 
-			fsConn, err := c.conns[api.SecretNameFilesystem].WebsocketIO(st.ShutdownCtx)
-			if err != nil {
-				fsTransfer <- err
-				return
-			}
+	go func() {
+		restore <- myTarget(fsConn, op, args)
+	}()
 
-			err = myTarget(fsConn, op, args)
-			if err != nil {
-				fsTransfer <- err
-				return
-			}
+	// A single reader of the source's control messages, so a failure sent around our confirmation isn't lost.
+	control := c.controlChannel()
 
-			fsTransfer <- nil
-		}()
+	var receiveErr, sourceErr error
+	received := false
 
-		err := <-fsTransfer
-		if err != nil {
-			restore <- err
-			return
-		}
-
-		restore <- nil
-	}(c)
-
-	for {
+	for !received && sourceErr == nil {
 		select {
-		case err = <-restore:
-			if err != nil {
-				c.disconnect()
-				return err
-			}
-
-			c.sendControl(nil)
-			logger.Debug("Migration sink finished receiving storage volume")
-
-			return nil
-		case msg := <-c.controlChannel():
+		case receiveErr = <-restore:
+			received = true
+		case msg := <-control:
 			if msg.Err != nil {
-				c.disconnect()
-
-				return fmt.Errorf("Got error reading migration source: %w", msg.Err)
+				sourceErr = fmt.Errorf("Got error reading migration source: %w", msg.Err)
+			} else if !msg.GetSuccess() {
+				sourceErr = errors.New(msg.GetMessage())
+			} else {
+				// The source can only tell us it failed (e.g. if
+				// checkpointing failed). We have to tell the source
+				// whether or not the restore was successful.
+				logger.Warn("Unknown message from migration source", logger.Ctx{"message": msg.GetMessage()})
+				control = c.controlChannel()
 			}
-
-			if !msg.GetSuccess() {
-				c.disconnect()
-
-				return errors.New(msg.GetMessage())
-			}
-
-			// The source can only tell us it failed (e.g. if
-			// checkpointing failed). We have to tell the source
-			// whether or not the restore was successful.
-			logger.Warn("Unknown message from migration source", logger.Ctx{"message": msg.GetMessage()})
 		}
 	}
+
+	if sourceErr != nil {
+		// End the transfer and wait for the receive, which may already have completed.
+		c.disconnect()
+		receiveErr = <-restore
+	} else {
+		if receiveErr != nil {
+			return receiveErr
+		}
+
+		err = c.send(&migration.MigrationControl{Success: new(true)})
+		if err != nil {
+			return fmt.Errorf("Failed confirming storage volume transfer to source: %w", err)
+		}
+
+		// The source only reports a failure, so its next message tells whether it failed after ending the data
+		// stream, while a source that succeeded closes the connection once it got our confirmation.
+		timeout := time.NewTimer(2 * time.Minute)
+		defer timeout.Stop()
+
+		select {
+		case msg := <-control:
+			if msg.Err == nil && !msg.GetSuccess() {
+				sourceErr = errors.New(msg.GetMessage())
+			} else if msg.Err != nil {
+				// A connection closed here, as a cancellation does, isn't the end of the source.
+				select {
+				case <-c.conns[api.SecretNameControl].closed:
+					return errors.New("Storage volume transfer was cancelled after the target confirmed it, the received volume was kept")
+				default:
+				}
+			}
+
+		case <-timeout.C:
+			return errors.New("Timed out waiting for the migration source to finish, the received volume was kept")
+		}
+
+		if sourceErr == nil {
+			logger.Debug("Migration sink finished receiving storage volume")
+			return nil
+		}
+	}
+
+	// The source failed, so a volume this transfer created must not be left looking valid.
+	c.disconnect()
+	if receiveErr == nil && createsVolume {
+		err = pool.DeleteCustomVolume(projectName, req.Name, op)
+		if err != nil {
+			return fmt.Errorf("%w (failed removing incomplete target volume %q: %w)", sourceErr, req.Name, err)
+		}
+	}
+
+	return sourceErr
 }
