@@ -12,9 +12,21 @@ import (
 	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/util"
 )
+
+// init lets the storage backend find the member holding a stored backup's file.
+func init() {
+	storagePools.BackupFileHolder = func(s *state.State, probeURL string) (incus.InstanceServer, []string, error) {
+		connect := func(address string) (incus.InstanceServer, error) {
+			return cluster.Connect(address, s.Endpoints.NetworkCert(), s.ServerCert(), nil, true)
+		}
+
+		return backup.FileHolder(s.ShutdownCtx, s, probeURL, connect)
+	}
+}
 
 // backupHolderResponse hands a stored-backup request whose file is not here to the member holding it, or reports the file missing and the members not checked.
 func backupHolderResponse(s *state.State, r *http.Request, filePath string, probeURL string) (resp response.Response, missing bool, unchecked []string) {

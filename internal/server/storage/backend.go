@@ -56,6 +56,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/storage/s3"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
+	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
 	"github.com/lxc/incus/v7/shared/ioprogress"
@@ -75,6 +76,13 @@ var (
 //
 //nolint:typecheck
 var ConnectIfInstanceIsRemote func(s *state.State, projectName string, instName string, r *http.Request) (incus.InstanceServer, error)
+
+// BackupFileHolder finds the other cluster member holding a stored backup's file, from the URL of the backup.
+// It is set by the daemon.
+var BackupFileHolder func(s *state.State, probeURL string) (incus.InstanceServer, []string, error)
+
+// backupHandOffTimeout bounds each request to the member holding a stored backup's file.
+const backupHandOffTimeout = 30 * time.Second
 
 // instanceDiskVolumeEffectiveFields fields from the instance disks that are applied to the volume's effective
 // config (but not stored in the disk's volume database record).
@@ -143,6 +151,88 @@ func (b *backend) isStatusReady() error {
 	if b.LocalStatus() == api.StoragePoolStatusUnvailable {
 		return api.StatusErrorf(http.StatusServiceUnavailable, "Storage pool is unavailable on this server")
 	}
+
+	return nil
+}
+
+// backupFileHolder finds the other member holding a shared pool's stored backup file that is not here.
+// It returns no holder and missing false when the file is here, the server is standalone or the pool is local.
+func (b *backend) backupFileHolder(path string, probeURL string) (incus.InstanceServer, []string, bool, error) {
+	if !b.state.ServerClustered || !b.driver.Info().Remote || util.PathExists(path) {
+		return nil, nil, false, nil
+	}
+
+	if BackupFileHolder == nil {
+		return nil, nil, false, errors.New("Cannot look for the cluster member holding a backup file")
+	}
+
+	holder, unchecked, err := BackupFileHolder(b.state, probeURL)
+	if err != nil || holder == nil {
+		return nil, unchecked, err == nil, err
+	}
+
+	httpClient, err := holder.GetHTTPClient()
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	httpClient.Timeout = backupHandOffTimeout
+
+	return holder, nil, false, nil
+}
+
+// backupFileHolders finds the members holding the stored backup files of a parent being deleted that are not here.
+// Backups whose files may remain on a member that cannot be checked are logged.
+func (b *backend) backupFileHolders(names []string, path func(name string) string, probeURL func(name string) string) (map[string]incus.InstanceServer, error) {
+	holders := map[string]incus.InstanceServer{}
+	for _, name := range names {
+		holder, unchecked, _, err := b.backupFileHolder(path(name), probeURL(name))
+		if err != nil && !api.StatusErrorCheck(err, http.StatusConflict) {
+			return nil, err
+		}
+
+		if holder != nil {
+			holders[name] = holder
+		} else if err != nil || len(unchecked) > 0 {
+			logger.Warn("Stored backup file may remain on another cluster member", logger.Ctx{"pool": b.name, "backup": name, "members": strings.Join(unchecked, ", "), "err": err})
+		}
+	}
+
+	return holders, nil
+}
+
+// handOffBackup waits for a backup operation handed over to the member holding the backup's file.
+// A delete of a backup already gone there succeeds, and one that cannot reach the member leaves the file with a warning.
+func (b *backend) handOffBackup(name string, holder incus.InstanceServer, op incus.Operation, err error, deleting bool) error {
+	unreachable := false
+	if err == nil {
+		err = op.Wait()
+		status := op.Get().StatusCode
+		if err == nil && status == api.Success {
+			return nil
+		}
+
+		if err == nil {
+			// The wait ended before the operation did, or the operation failed without a message.
+			unreachable = !status.IsFinal()
+			err = fmt.Errorf("Backup operation on the cluster member holding its file is %q", status.String())
+		}
+	} else if deleting && api.StatusErrorCheck(err, http.StatusNotFound) {
+		return nil
+	}
+
+	var errNetwork net.Error
+	if !deleting || (!unreachable && !errors.As(err, &errNetwork)) {
+		return err
+	}
+
+	member := "unknown"
+	info, errInfo := holder.GetConnectionInfo()
+	if errInfo == nil {
+		member = strings.Join(info.Addresses, ", ")
+	}
+
+	logger.Warn("Stored backup file may remain on another cluster member", logger.Ctx{"pool": b.name, "backup": name, "member": member, "err": err})
 
 	return nil
 }
@@ -5533,10 +5623,64 @@ func (b *backend) DeleteBucket(projectName string, bucketName string, op *operat
 	memberSpecific := !b.Driver().Info().Remote // Member specific if storage pool isn't remote.
 
 	var bucket *db.StorageBucket
+	var backups []db.StoragePoolBucketBackup
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		bucket, err = tx.GetStoragePoolBucket(ctx, b.id, projectName, memberSpecific, bucketName)
+		if err != nil {
+			return err
+		}
+
+		backups, err = tx.GetStoragePoolBucketBackups(ctx, bucket.ID)
+
 		return err
 	})
+	if err != nil {
+		return err
+	}
+
+	// Delete the bucket's stored backups before deleting its storage.
+	backupPath := func(name string) string {
+		return internalUtil.VarPath("backups", "buckets", b.name, project.StorageBucket(projectName, name))
+	}
+
+	names := make([]string, 0, len(backups))
+	for _, backupRow := range backups {
+		names = append(names, backupRow.Name)
+	}
+
+	holders, err := b.backupFileHolders(names, backupPath, func(name string) string {
+		_, backupName, _ := api.GetParentAndSnapshotName(name)
+		return api.NewURL().Path(version.APIVersion, "storage-pools", b.name, "buckets", bucket.Name, "backups", backupName).Project(projectName).String()
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, backupRow := range backups {
+		holder := holders[backupRow.Name]
+		if holder != nil {
+			_, backupName, _ := api.GetParentAndSnapshotName(backupRow.Name)
+			op, err := holder.UseProject(projectName).DeleteStoragePoolBucketBackup(b.name, bucket.Name, backupName)
+			err = b.handOffBackup(backupRow.Name, holder, op, err, true)
+			if err != nil {
+				return err
+			}
+
+			continue
+		}
+
+		// A backup whose file is not here is left to the bucket's record delete.
+		if !util.PathExists(backupPath(backupRow.Name)) {
+			continue
+		}
+
+		err = backup.NewBucketBackup(b.state, projectName, b.name, bucket.Name, backupRow.ID, backupRow.Name, backupRow.CreationDate, backupRow.ExpiryDate).Delete()
+		if err != nil {
+			return err
+		}
+	}
+
+	err = os.RemoveAll(backupPath(bucket.Name))
 	if err != nil {
 		return err
 	}
@@ -5559,7 +5703,7 @@ func (b *backend) DeleteBucket(projectName string, bucketName string, op *operat
 		}
 	}
 
-	_ = BucketDBDelete(context.TODO(), b, bucket.ID)
+	err = BucketDBDelete(context.TODO(), b, bucket.ID)
 	if err != nil {
 		return err
 	}
@@ -6648,6 +6792,35 @@ func (b *backend) RenameCustomVolume(projectName string, volName string, newVolN
 		backupRow := br // Local var for revert.
 		_, backupName, _ := api.GetParentAndSnapshotName(backupRow.Name)
 		newVolBackupName := drivers.GetSnapshotVolumeName(newVolName, backupName)
+
+		// A shared volume's backup stored on another member is renamed there, file and record.
+		probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", b.name, "volumes", "custom", volName, "backups", backupName).Project(projectName).String()
+		holder, unchecked, missing, err := b.backupFileHolder(internalUtil.VarPath("backups", "custom", b.name, project.StorageVolume(projectName, backupRow.Name)), probeURL)
+		if missing && len(unchecked) > 0 {
+			err = api.StatusErrorf(http.StatusServiceUnavailable, "Backup file not found on any reachable cluster member (not checked: %s)", strings.Join(unchecked, ", "))
+		} else if missing {
+			err = api.StatusErrorf(http.StatusNotFound, "Backup file not found on any cluster member")
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed renaming backup %q to %q: %w", backupRow.Name, newVolBackupName, err)
+		}
+
+		if holder != nil {
+			op, err := holder.UseProject(projectName).RenameStorageVolumeBackup(b.name, volName, backupName, api.StorageVolumeBackupPost{Name: newVolBackupName})
+			err = b.handOffBackup(backupRow.Name, holder, op, err, false)
+			if err != nil {
+				return fmt.Errorf("Failed renaming backup %q to %q: %w", backupRow.Name, newVolBackupName, err)
+			}
+
+			reverter.Add(func() {
+				op, err := holder.UseProject(projectName).RenameStorageVolumeBackup(b.name, newVolName, backupName, api.StorageVolumeBackupPost{Name: backupRow.Name})
+				_ = b.handOffBackup(newVolBackupName, holder, op, err, false)
+			})
+
+			continue
+		}
+
 		volBackup := backup.NewVolumeBackup(b.state, projectName, b.name, volName, backupRow.ID, backupRow.Name, backupRow.CreationDate, backupRow.ExpiryDate, backupRow.VolumeOnly, backupRow.OptimizedStorage)
 		err = volBackup.Rename(newVolBackupName)
 		if err != nil {
@@ -7053,6 +7226,28 @@ func (b *backend) DeleteCustomVolume(projectName string, volName string, op *ope
 		return err
 	}
 
+	// Find the other members holding a shared volume's stored backups, before deleting anything.
+	var backupNames []string
+	if b.state.ServerClustered && b.driver.Info().Remote {
+		err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupNames, err = tx.GetStoragePoolVolumeBackupsNames(ctx, projectName, volName, b.ID())
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	holders, err := b.backupFileHolders(backupNames, func(name string) string {
+		return internalUtil.VarPath("backups", "custom", b.name, project.StorageVolume(projectName, name))
+	}, func(name string) string {
+		_, backupName, _ := api.GetParentAndSnapshotName(name)
+		return api.NewURL().Path(version.APIVersion, "storage-pools", b.name, "volumes", "custom", volName, "backups", backupName).Project(projectName).String()
+	})
+	if err != nil {
+		return err
+	}
+
 	// Remove each snapshot.
 	for _, snapshot := range snapshots {
 		err = b.DeleteCustomVolumeSnapshot(projectName, snapshot.Name, op)
@@ -7095,6 +7290,16 @@ func (b *backend) DeleteCustomVolume(projectName string, volName string, op *ope
 
 	if volExists {
 		err = b.driver.DeleteVolume(vol, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Have the other members holding stored backups delete them.
+	for name, holder := range holders {
+		_, backupName, _ := api.GetParentAndSnapshotName(name)
+		op, err := holder.UseProject(projectName).DeleteStorageVolumeBackup(b.name, volName, backupName)
+		err = b.handOffBackup(name, holder, op, err, true)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,12 +22,14 @@ import (
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/state"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
@@ -724,6 +727,13 @@ func storagePoolVolumeTypeCustomBackupGet(d *Daemon, r *http.Request) response.R
 		return response.SmartError(err)
 	}
 
+	fullName := volumeName + internalInstance.SnapshotDelimiter + backupName
+
+	// A member looking for the holder of the backup's file asks about this member's own file.
+	if isClusterNotification(r) {
+		return backupFileProbeResponse(internalUtil.VarPath("backups", "custom", poolName, project.StorageVolume(projectName, fullName)))
+	}
+
 	resp := forwardedResponseIfTargetIsRemote(s, r)
 	if resp != nil {
 		return resp
@@ -733,8 +743,6 @@ func storagePoolVolumeTypeCustomBackupGet(d *Daemon, r *http.Request) response.R
 	if resp != nil {
 		return resp
 	}
-
-	fullName := volumeName + internalInstance.SnapshotDelimiter + backupName
 
 	entry, err := storagePoolVolumeBackupLoadByName(r.Context(), s, projectName, poolName, fullName)
 	if err != nil {
@@ -853,21 +861,12 @@ func storagePoolVolumeTypeCustomBackupPost(d *Daemon, r *http.Request) response.
 		return resp
 	}
 
-	resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
-	if resp != nil {
-		return resp
-	}
-
-	req := api.StorageVolumeBackupPost{}
-	err = json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		return response.BadRequest(err)
-	}
-
-	// Quick checks.
-	err = validate.IsAPIName(req.Name, false)
-	if err != nil {
-		return response.BadRequest(fmt.Errorf("Invalid storage volume backup name: %w", err))
+	// A request handed over by another member is served from this member's own file.
+	if !isClusterNotification(r) {
+		resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
+		if resp != nil {
+			return resp
+		}
 	}
 
 	oldName := volumeName + internalInstance.SnapshotDelimiter + backupName
@@ -877,7 +876,44 @@ func storagePoolVolumeTypeCustomBackupPost(d *Daemon, r *http.Request) response.
 		return response.SmartError(err)
 	}
 
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
+	req := api.StorageVolumeBackupPost{}
+	err = json.NewDecoder(bytes.NewReader(body)).Decode(&req)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
+	// Quick checks. A member renaming the volume hands over the backup's full new name.
 	newName := volumeName + internalInstance.SnapshotDelimiter + req.Name
+	newVolumeName, newBackupName, isFullName := api.GetParentAndSnapshotName(req.Name)
+	if isFullName && isClusterNotification(r) {
+		newName = req.Name
+		err = validate.IsAPIName(newVolumeName, false)
+		if err == nil {
+			err = validate.IsAPIName(newBackupName, false)
+		}
+	} else {
+		err = validate.IsAPIName(req.Name, false)
+	}
+
+	if err != nil {
+		return response.BadRequest(fmt.Errorf("Invalid storage volume backup name: %w", err))
+	}
+
+	// Hand a request whose file is on another member over to it, with the body it came with.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	resp, missing, unchecked := volumeBackupHolderResponse(s, r, poolName, projectName, volumeName, backupName)
+	if resp != nil {
+		return resp
+	}
+
+	if missing {
+		return backupFileMissingResponse(unchecked)
+	}
 
 	// Refuse a name that another backup of the volume already has.
 	if newName != oldName {
@@ -1020,9 +1056,12 @@ func storagePoolVolumeTypeCustomBackupDelete(d *Daemon, r *http.Request) respons
 		return resp
 	}
 
-	resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
-	if resp != nil {
-		return resp
+	// A request handed over by another member is served from this member's own file.
+	if !isClusterNotification(r) {
+		resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
+		if resp != nil {
+			return resp
+		}
 	}
 
 	fullName := volumeName + internalInstance.SnapshotDelimiter + backupName
@@ -1032,11 +1071,19 @@ func storagePoolVolumeTypeCustomBackupDelete(d *Daemon, r *http.Request) respons
 		return response.SmartError(err)
 	}
 
+	// A shared volume's backup file is on the member that created it: delete it there.
+	resp, _, unchecked := volumeBackupHolderResponse(s, r, poolName, projectName, volumeName, backupName)
+	if resp != nil {
+		return resp
+	}
+
 	remove := func(op *operations.Operation) error {
 		err := entry.Delete()
 		if err != nil {
 			return err
 		}
+
+		warnBackupFileUnchecked(projectName, fullName, unchecked)
 
 		s.Events.SendLifecycle(projectName, lifecycle.StorageVolumeBackupDeleted.Event(poolName, volumeTypeName, fullName, projectName, op.Requestor(), nil))
 
@@ -1156,9 +1203,12 @@ func storagePoolVolumeTypeCustomBackupExportGet(d *Daemon, r *http.Request) resp
 		return resp
 	}
 
-	resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
-	if resp != nil {
-		return resp
+	// A request handed over by another member is served from this member's own file.
+	if !isClusterNotification(r) {
+		resp = forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, volumeName, db.StoragePoolVolumeTypeCustom)
+		if resp != nil {
+			return resp
+		}
 	}
 
 	fullName := volumeName + internalInstance.SnapshotDelimiter + backupName
@@ -1169,6 +1219,15 @@ func storagePoolVolumeTypeCustomBackupExportGet(d *Daemon, r *http.Request) resp
 		return response.SmartError(err)
 	}
 
+	resp, missing, unchecked := volumeBackupHolderResponse(s, r, poolName, projectName, volumeName, backupName)
+	if resp != nil {
+		return resp
+	}
+
+	if missing {
+		return backupFileMissingResponse(unchecked)
+	}
+
 	ent := response.FileResponseEntry{
 		Path: internalUtil.VarPath("backups", "custom", poolName, project.StorageVolume(projectName, fullName)),
 	}
@@ -1176,4 +1235,26 @@ func storagePoolVolumeTypeCustomBackupExportGet(d *Daemon, r *http.Request) resp
 	s.Events.SendLifecycle(projectName, lifecycle.StorageVolumeBackupRetrieved.Event(poolName, volumeTypeName, fullName, projectName, request.CreateRequestor(r), nil))
 
 	return response.FileResponse(r, []response.FileResponseEntry{ent}, nil)
+}
+
+// volumeBackupHolderResponse hands a request for a shared volume's backup whose file is not here to the member holding it.
+func volumeBackupHolderResponse(s *state.State, r *http.Request, poolName string, projectName string, volumeName string, backupName string) (resp response.Response, missing bool, unchecked []string) {
+	filePath := internalUtil.VarPath("backups", "custom", poolName, project.StorageVolume(projectName, volumeName+internalInstance.SnapshotDelimiter+backupName))
+	if !s.ServerClustered || util.PathExists(filePath) {
+		return nil, false, nil
+	}
+
+	// A member-local volume's requests already reach its member.
+	pool, err := storagePools.LoadByName(s, poolName)
+	if err != nil {
+		return response.SmartError(err), false, nil
+	}
+
+	if !pool.Driver().Info().Remote {
+		return nil, false, nil
+	}
+
+	probeURL := api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "volumes", "custom", volumeName, "backups", backupName).Project(request.ProjectParam(r)).String()
+
+	return backupHolderResponse(s, r, filePath, probeURL)
 }
