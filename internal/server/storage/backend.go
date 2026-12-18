@@ -9415,6 +9415,14 @@ func (b *backend) BackupCustomVolume(projectName string, volName string, writer 
 		return fmt.Errorf("Volume of content type %q cannot be backed up", contentType)
 	}
 
+	// A snapshot without block.type inherits its parent's format.
+	if contentType == drivers.ContentTypeBlock {
+		volume.Config, err = snapshotBlockFormatConfig(b, projectName, volName, drivers.VolumeTypeCustom, volume.Config)
+		if err != nil {
+			return err
+		}
+	}
+
 	var snapNames []string
 	if snapshots {
 		// Get snapshots in age order, oldest first, and pass names to storage driver.
@@ -11473,12 +11481,12 @@ func (b *backend) qcow2UnpackVolume(vol drivers.Volume, snapshots []string, srcD
 			return nil, nil, err
 		}
 
+		reverter.Add(func() { _ = b.driver.DeleteVolumeSnapshot(snapVol, op) })
+
 		_, err = b.qcow2CreateSnapshot(vol, snapVol, "", nil, "", false, nil, op)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		reverter.Add(func() { _ = b.driver.DeleteVolumeSnapshot(snapVol, op) })
 	}
 
 	err = b.driver.MountVolume(vol, op)
@@ -11528,6 +11536,36 @@ func (b *backend) qcow2UnpackVolume(vol drivers.Volume, snapshots []string, srcD
 		return nil, nil, err
 	}
 
+	// Unmount the snapshots, then the volume.
+	release := func(vol drivers.Volume) error {
+		for _, snapName := range snapshots {
+			snapVol, err := vol.NewSnapshot(snapName)
+			if err != nil {
+				return err
+			}
+
+			_, err = b.driver.UnmountVolumeSnapshot(snapVol, op)
+			if err != nil {
+				return err
+			}
+		}
+
+		_, err := b.driver.UnmountVolume(vol, false, op)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	// For custom volumes unmount now, there is no post hook as there is no backup.yaml to generate.
+	if vol.Type() == drivers.VolumeTypeCustom {
+		err = release(vol)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	cleanup := reverter.Clone().Fail // Clone before calling reverter.Success() so we can return the Fail func.
 	reverter.Success()
 
@@ -11536,32 +11574,7 @@ func (b *backend) qcow2UnpackVolume(vol drivers.Volume, snapshots []string, srcD
 		// Leave volume mounted (as is needed during backup.yaml generation during latter parts of the
 		// backup restoration process). Create a post hook function that will be called at the end of the
 		// backup restore process to unmount the volume if needed.
-		postHook = func(vol drivers.Volume) error {
-			for _, snapName := range snapshots {
-				snapVol, err := vol.NewSnapshot(snapName)
-				if err != nil {
-					return err
-				}
-
-				_, err = b.driver.UnmountVolumeSnapshot(snapVol, op)
-				if err != nil {
-					return err
-				}
-			}
-
-			_, err = b.driver.UnmountVolume(vol, false, op)
-			if err != nil {
-				return err
-			}
-
-			return nil
-		}
-	} else {
-		// For custom volumes unmount now, there is no post hook as there is no backup.yaml to generate.
-		_, err = b.driver.UnmountVolume(vol, false, op)
-		if err != nil {
-			return nil, nil, err
-		}
+		postHook = release
 	}
 
 	return postHook, cleanup, nil
