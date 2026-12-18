@@ -175,6 +175,16 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		req.Name = ""
 	}
 
+	// A move into the instance's own project doesn't change its project.
+	if req.Project != "" && req.Project == projectName {
+		if target == "" && req.Pool == "" {
+			return response.BadRequest(fmt.Errorf("Instance %q is already in project %q", name, projectName))
+		}
+
+		req.Project = ""
+		req.Migration = true
+	}
+
 	// Validate the new target project (if provided).
 	if req.Project != "" {
 		// Confirm access to target project.
