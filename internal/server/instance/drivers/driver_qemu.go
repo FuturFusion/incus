@@ -11102,7 +11102,7 @@ func (d *qemu) commitEphemeralSnapshot(monitor *qmp.Monitor, diskName string, ov
 	err = monitor.RemoveBlockDevice(overlayNode)
 	if err != nil {
 		d.logger.Error("Failed removing temporary snapshot disk device", logger.Ctx{"err": err})
-		return err
+		return fmt.Errorf("Temporary storage snapshot %q was merged, but its block device could not be removed: %w", overlayNode, err)
 	}
 
 	return nil
@@ -12337,7 +12337,11 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		// Merges a snapshot back, keeping the guest paused when the snapshots made the migration abort.
 		mergeOverlay := func(cleanup func(bool) error) {
 			if overlayAbort.err() == nil {
-				_ = cleanup(false)
+				err := cleanup(false)
+				if err != nil {
+					retErr = errors.Join(retErr, err)
+				}
+
 				return
 			}
 
@@ -12377,7 +12381,24 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			snapshots, err := d.retainedEphemeralSnapshots(monitor)
 			if err == nil && len(snapshots) == 0 {
 				d.removeMigrationMarker(migrationMarker)
+				return
 			}
+
+			// An abort for the snapshots reports its own recovery.
+			if overlayAbort.err() != nil {
+				return
+			}
+
+			if err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("Could not verify whether guest writes remain in temporary migration snapshots: %w", err))
+				return
+			}
+
+			for _, snapshot := range snapshots {
+				retErr = errors.Join(retErr, fmt.Errorf("Guest writes remain in temporary migration snapshot %q of disk %q", snapshot.overlay, snapshot.disk))
+			}
+
+			retErr = errors.Join(retErr, errors.New("The source instance may still be running: its new writes to these disks go to their temporary snapshots, and a QEMU crash can lose the unmerged writes; fix the source storage first, then a stop, snapshot or live migration of the instance retries the merge"))
 		})
 
 		if !sameSharedStorage {

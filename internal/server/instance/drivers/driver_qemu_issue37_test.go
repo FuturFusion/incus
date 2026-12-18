@@ -120,13 +120,15 @@ type issue37Observation struct {
 
 // TestIssue37Send checks the marker a storage live migration writes before its first temporary snapshot and removes once merged.
 func TestIssue37Send(t *testing.T) {
-	for _, mode := range []string{"handover", "failure-merged", "failure-retained"} {
+	for _, mode := range []string{"handover", "failure-merged", "failure-retained", "switchover-retained", "failure-removal"} {
 		t.Run(mode, func(t *testing.T) {
 			bug107FakeQemuImg(t)
 			d, model := newBug109Fixture(t)
 			d.state.ServerName = "none"
 			d.localConfig["volatile.uuid"] = issue37UUID
-			if mode == "handover" {
+			reachSwitchover := mode == "handover" || mode == "switchover-retained"
+			retained := mode == "failure-retained" || mode == "switchover-retained"
+			if reachSwitchover {
 				d.ephemeral = true
 				called, err := bug109Prime(t, d, `{"Live":true,"Move":true}`)
 				require.True(t, called)
@@ -135,8 +137,12 @@ func TestIssue37Send(t *testing.T) {
 
 			observed := make(chan issue37Observation, 4)
 			model.mu.Lock()
-			if mode == "failure-retained" {
+			if retained {
 				model.fail["block-commit"] = errors.New("Issue 37 commit failure")
+			}
+
+			if mode == "failure-removal" {
+				model.fail["blockdev-del"] = errors.New("Issue 37 removal failure")
 			}
 
 			model.beforeReply = func(command bug107Command) bool {
@@ -169,7 +175,7 @@ func TestIssue37Send(t *testing.T) {
 			go func() { _, _ = target.Write([]byte("NBDMAGIC")) }()
 
 			pool := &bug107Pool{check: func() error {
-				if mode != "handover" {
+				if !reachSwitchover {
 					return errors.New("Issue 37 transfer failure")
 				}
 
@@ -178,15 +184,9 @@ func TestIssue37Send(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			committed := false
-			err := bug109Run(t, d, model, func() error {
+			sendErr := bug109Run(t, d, model, func() error {
 				return d.migrateSendLive(ctx, pool, "", "", 64*1024*1024, source, nil, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
 			})
-			if mode == "handover" {
-				require.NoError(t, err)
-				require.True(t, committed)
-			} else {
-				require.ErrorContains(t, err, "Issue 37 transfer failure")
-			}
 
 			var activation issue37Observation
 			select {
@@ -201,7 +201,7 @@ func TestIssue37Send(t *testing.T) {
 			var record issue37Record
 			require.NoError(t, json.Unmarshal(activation.data, &record))
 			require.Equal(t, 1, record.Version)
-			_, err = uuid.Parse(record.Attempt)
+			_, err := uuid.Parse(record.Attempt)
 			require.NoError(t, err)
 			require.Equal(t, record.Attempt+".json", filepath.Base(activation.paths[0]))
 			require.Equal(t, d.Project().Name, record.Project)
@@ -211,7 +211,7 @@ func TestIssue37Send(t *testing.T) {
 			require.Equal(t, "none", record.Member)
 			require.False(t, record.Started.IsZero())
 			require.Equal(t, []string{"root"}, record.Disks)
-			if mode == "failure-retained" {
+			if retained {
 				require.FileExists(t, activation.paths[0])
 			} else {
 				require.NoDirExists(t, issue37Dir(d.Name()))
@@ -226,9 +226,74 @@ func TestIssue37Send(t *testing.T) {
 				default:
 					t.Fatal("The send did not reach migrate-continue")
 				}
+
+				require.NoError(t, sendErr)
+				require.True(t, committed)
+				return
+			}
+
+			require.False(t, committed)
+			root := d.blockNodeName("root")
+			overlay := ephemeralSnapshotName(root)
+			model.mu.Lock()
+			top := model.devices["root"]
+			model.mu.Unlock()
+
+			if retained {
+				require.Equal(t, overlay, top)
+			} else {
+				require.Equal(t, root, top)
+			}
+
+			if mode == "switchover-retained" {
+				select {
+				case next := <-observed:
+					t.Fatalf("Unexpected %s after failed root transfer", next.command)
+				default:
+				}
+
+				require.ErrorContains(t, sendErr, "Failed transferring root snapshot disk")
+			} else {
+				require.ErrorContains(t, sendErr, "Issue 37 transfer failure")
+			}
+
+			const (
+				runningWarning = "The source instance may still be running"
+				crashWarning   = "a QEMU crash can lose the unmerged writes"
+			)
+
+			if retained {
+				require.ErrorContains(t, sendErr, fmt.Sprintf("Failed merging temporary storage snapshot %q", overlay))
+				require.ErrorContains(t, sendErr, "Issue 37 commit failure")
+				require.ErrorContains(t, sendErr, fmt.Sprintf("Guest writes remain in temporary migration snapshot %q of disk %q", overlay, root))
+				require.ErrorContains(t, sendErr, runningWarning)
+				require.ErrorContains(t, sendErr, crashWarning)
+				return
+			}
+
+			require.NotContains(t, sendErr.Error(), "Guest writes remain")
+			require.NotContains(t, sendErr.Error(), runningWarning)
+			require.NotContains(t, sendErr.Error(), crashWarning)
+			if mode == "failure-removal" {
+				require.ErrorContains(t, sendErr, fmt.Sprintf("Temporary storage snapshot %q was merged, but its block device could not be removed", overlay))
+				require.ErrorContains(t, sendErr, "Issue 37 removal failure")
 			}
 		})
 	}
+}
+
+// TestIssue37AbortKeepsItsReport checks that a send its snapshots aborted keeps the paused guest's report, not the rollback advisory.
+func TestIssue37AbortKeepsItsReport(t *testing.T) {
+	run := issue460Send(t, issue460Options{
+		setup: func(_ *qemu, model *bug107Monitor) {
+			model.fail = map[string]error{"block-commit": errors.New("Issue 37 commit failure")}
+		},
+		events: []map[string]any{issue460Quota},
+	})
+	require.ErrorContains(t, run.err, "stays paused")
+	require.ErrorContains(t, run.err, "Issue 37 commit failure")
+	require.NotContains(t, run.err.Error(), "Guest writes remain in temporary migration snapshot")
+	require.NotContains(t, run.err.Error(), "The source instance may still be running")
 }
 
 // TestIssue37RefusesUnwritableMarker checks that a migration whose marker can't be written is refused before any snapshot.
