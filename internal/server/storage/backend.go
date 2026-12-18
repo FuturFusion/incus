@@ -7522,6 +7522,11 @@ func (b *backend) MountCustomVolume(projectName, volName string, op *operations.
 		return nil, err
 	}
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() { _, _ = b.driver.UnmountVolume(vol, false, op) })
+
 	// Only block volumes have a qcow2 image, filesystem volumes just inherit the key from the pool.
 	backingPaths := []string{}
 	if vol.IsCustomBlock() && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
@@ -7538,6 +7543,8 @@ func (b *backend) MountCustomVolume(projectName, volName string, op *operations.
 			if err != nil {
 				return nil, err
 			}
+
+			reverter.Add(func() { _, _ = b.driver.UnmountVolumeSnapshot(currentSnapVol, op) })
 		}
 
 		// Get the location of the disk block device.
@@ -7556,6 +7563,8 @@ func (b *backend) MountCustomVolume(projectName, volName string, op *operations.
 	l.Debug("Clustom volume backing paths", logger.Ctx{"backingPaths": backingPaths})
 
 	mountInfo.BackingPath = append(mountInfo.BackingPath, backingPaths...)
+
+	reverter.Success() // From here on it is up to caller to call UnmountCustomVolume() when done.
 
 	// Handle delegation.
 	if b.driver.CanDelegateVolume(vol) {
@@ -7589,6 +7598,9 @@ func (b *backend) UnmountCustomVolume(projectName, volName string, op *operation
 	volStorageName := project.StorageVolume(projectName, volName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config)
 
+	// Unmount everything even if one unmount fails, and return the first error.
+	var firstErr error
+
 	if vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Get snapshots.
 		volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
@@ -7599,13 +7611,18 @@ func (b *backend) UnmountCustomVolume(projectName, volName string, op *operation
 		for _, snap := range volSnaps {
 			currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.StorageVolume(projectName, snap.Name), vol.Config())
 			_, err = b.driver.UnmountVolumeSnapshot(currentSnapVol, op)
-			if err != nil && !errors.Is(err, drivers.ErrInUse) {
-				return false, err
+			if err != nil && !errors.Is(err, drivers.ErrInUse) && firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
 
-	return b.driver.UnmountVolume(vol, false, op)
+	ourUnmount, err := b.driver.UnmountVolume(vol, false, op)
+	if firstErr != nil {
+		return false, firstErr
+	}
+
+	return ourUnmount, err
 }
 
 // ImportCustomVolume takes an existing custom volume on the storage backend and ensures that the DB records,
