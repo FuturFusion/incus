@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -1490,6 +1491,9 @@ type BlockNodeFile struct {
 	VirtualSize int64
 	ClusterSize int64
 	ExtendedL2  bool
+
+	// DataFile is the external data file recorded in the image, which may differ from the one it was opened with.
+	DataFile string
 }
 
 // GetBlockNodeFile returns the file details of the given block node.
@@ -1502,7 +1506,8 @@ func (m *Monitor) GetBlockNodeFile(nodeName string) (*BlockNodeFile, error) {
 				ClusterSize    int64 `json:"cluster-size"`
 				FormatSpecific struct {
 					Data struct {
-						ExtendedL2 bool `json:"extended-l2"`
+						ExtendedL2 bool   `json:"extended-l2"`
+						DataFile   string `json:"data-file"`
 					} `json:"data"`
 				} `json:"format-specific"`
 			} `json:"image"`
@@ -1516,11 +1521,103 @@ func (m *Monitor) GetBlockNodeFile(nodeName string) (*BlockNodeFile, error) {
 
 	for _, node := range resp.Return {
 		if node.NodeName == nodeName {
-			return &BlockNodeFile{VirtualSize: node.Image.VirtualSize, ClusterSize: node.Image.ClusterSize, ExtendedL2: node.Image.FormatSpecific.Data.ExtendedL2}, nil
+			return &BlockNodeFile{VirtualSize: node.Image.VirtualSize, ClusterSize: node.Image.ClusterSize, ExtendedL2: node.Image.FormatSpecific.Data.ExtendedL2, DataFile: node.Image.FormatSpecific.Data.DataFile}, nil
 		}
 	}
 
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// BlockNodeInfo describes the state of a block node.
+type BlockNodeInfo struct {
+	Driver       string
+	ReadOnly     bool
+	DirtyBitmaps []BlockDirtyInfo
+}
+
+// GetBlockNodeInfo returns the driver, read-only state and dirty bitmaps of the given block node.
+func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
+	var resp struct {
+		Return []struct {
+			NodeName     string           `json:"node-name"`
+			Driver       string           `json:"drv"`
+			ReadOnly     bool             `json:"ro"`
+			DirtyBitmaps []BlockDirtyInfo `json:"dirty-bitmaps"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName == nodeName {
+			return &BlockNodeInfo{Driver: node.Driver, ReadOnly: node.ReadOnly, DirtyBitmaps: node.DirtyBitmaps}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
+// GetFDSetBlockNode returns the unique protocol node using a matching fd set, or an empty string if none is found.
+func (m *Monitor) GetFDSetBlockNode(name string) (string, error) {
+	var fdSets struct {
+		Return []FdsetInfo `json:"return"`
+	}
+
+	err := m.Run("query-fdsets", nil, &fdSets)
+	if err != nil {
+		return "", fmt.Errorf("Failed to query fd sets: %w", err)
+	}
+
+	filenames := []string{}
+	for _, fdSet := range fdSets.Return {
+		for _, fd := range fdSet.FDs {
+			// The opaque is the name, prefixed by the permissions it was sent with.
+			_, opaque, found := strings.Cut(fd.Opaque, ":")
+			if !found {
+				opaque = fd.Opaque
+			}
+
+			if opaque == name {
+				filenames = append(filenames, fmt.Sprintf("/dev/fdset/%d", fdSet.ID))
+				break
+			}
+		}
+	}
+
+	if len(filenames) == 0 {
+		return "", nil
+	}
+
+	var nodes struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Driver   string `json:"drv"`
+			File     string `json:"file"`
+		} `json:"return"`
+	}
+
+	err = m.Run("query-named-block-nodes", nil, &nodes)
+	if err != nil {
+		return "", err
+	}
+
+	nodeName := ""
+	for _, node := range nodes.Return {
+		if !slices.Contains(filenames, node.File) || (node.Driver != "host_device" && node.Driver != "file") {
+			continue
+		}
+
+		if nodeName != "" {
+			return "", fmt.Errorf("More than one block node uses the file sent as %q", name)
+		}
+
+		nodeName = node.NodeName
+	}
+
+	return nodeName, nil
 }
 
 // BlockNodeDirtyBitmaps returns the dirty bitmaps of the given block node.
@@ -1549,6 +1646,7 @@ func (m *Monitor) BlockNodeDirtyBitmaps(nodeName string) ([]BlockDirtyInfo, erro
 // BlockNodeProtocol represents the protocol node holding the data of a block node.
 type BlockNodeProtocol struct {
 	NodeName string
+	Driver   string
 	Direct   bool
 	NoFlush  bool
 }
@@ -1603,7 +1701,7 @@ func (m *Monitor) GetBlockNodeProtocol(nodeName string) (*BlockNodeProtocol, err
 
 	for _, node := range resp.Return {
 		if node.File == file && (node.Driver == "host_device" || node.Driver == "file") {
-			return &BlockNodeProtocol{NodeName: node.NodeName, Direct: node.Cache.Direct, NoFlush: node.Cache.NoFlush}, nil
+			return &BlockNodeProtocol{NodeName: node.NodeName, Driver: node.Driver, Direct: node.Cache.Direct, NoFlush: node.Cache.NoFlush}, nil
 		}
 	}
 
