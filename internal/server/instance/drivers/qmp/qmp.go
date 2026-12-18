@@ -312,6 +312,7 @@ var commandTimeouts = map[string]commandTimeout{
 	"transaction":               blockCommandTimeout,
 	"blockdev-add":              heavyCommandTimeout,
 	"blockdev-del":              heavyCommandTimeout,
+	"blockdev-set-active":       heavyCommandTimeout,
 	"cont":                      heavyCommandTimeout,
 	"device_add":                heavyCommandTimeout,
 	"device_del":                heavyCommandTimeout,

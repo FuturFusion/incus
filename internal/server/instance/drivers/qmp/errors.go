@@ -14,6 +14,9 @@ var ErrMonitorTimeout = errors.New("Monitor command timed out")
 // ErrMonitorBusy is returned when a command couldn't be sent in time because another one is in flight.
 var ErrMonitorBusy = fmt.Errorf("%w while monitor busy", ErrMonitorTimeout)
 
+// ErrCommandNotFound indicates that QEMU does not support the requested command.
+var ErrCommandNotFound = errors.New("QMP command is not supported")
+
 // ErrMonitorBadConsole is returned when the requested console doesn't exist.
 var ErrMonitorBadConsole = errors.New("Requested console couldn't be found")
 

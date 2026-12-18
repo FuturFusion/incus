@@ -14509,12 +14509,32 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 
 	devName = d.blockNodeName(linux.PathNameEncode(devName))
 
+	// Write the backing path before QEMU opens the new head, a QMP header write to an inactive node crashes QEMU.
+	if stateful {
+		err = storageDrivers.Qcow2Rebase(devPath, backingFilename)
+		if err != nil {
+			return err
+		}
+	}
+
 	currentRootNode, nextOverlayName, cleanup, err := d.attachQcow2Overlay(monitor, devPath, devName)
 	if err != nil {
 		return err
 	}
 
 	reverter.Add(cleanup)
+
+	// QEMU lists no persistent dirty bitmaps on inactive nodes, so activate the disk before moving them to the new head.
+	if stateful {
+		err = monitor.ActivateBlockNode(currentRootNode)
+		if err != nil {
+			if !errors.Is(err, qmp.ErrCommandNotFound) {
+				return fmt.Errorf("Failed activating block node %q: %w", currentRootNode, err)
+			}
+
+			d.logger.Warn("Persistent dirty bitmaps, if present, remain on the snapshot and miss subsequent guest writes, QEMU 10.0 or later is required for bitmap continuity", logger.Ctx{"node": currentRootNode, "err": err})
+		}
+	}
 
 	// Take a snapshot of the root disk and redirect writes to the snapshot disk.
 	err = d.switchQcow2Snapshots(monitor, []instance.Qcow2SnapshotSwitch{{Node: currentRootNode, Overlay: nextOverlayName}})
@@ -14538,15 +14558,8 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 		}
 	})
 
-	// Update metadata of the backing file.
-	// Use the Qcow2Rebase method when performing stateful snapshots.
-	// Using QMP to modify a volume that was added while the VM is paused can cause QEMU to crash.
-	if stateful {
-		err = storageDrivers.Qcow2Rebase(devPath, backingFilename)
-		if err != nil {
-			return err
-		}
-	} else {
+	// Update the backing path of a stateless snapshot.
+	if !stateful {
 		err = monitor.ChangeBackingFile(nextOverlayName, nextOverlayName, backingFilename)
 		if err != nil {
 			return fmt.Errorf("Failed changing backing file: %w", err)

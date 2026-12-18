@@ -41,6 +41,7 @@ type bug107Node struct {
 	backing  string
 	dataFile string
 	readOnly bool
+	inactive bool // A migration to a file inactivated it, as a stateful snapshot's state save does.
 
 	// A fixture sets bitmap to give the node a dirty bitmap "b0", persistent or not.
 	bitmap     bool
@@ -49,6 +50,8 @@ type bug107Node struct {
 	damaged bool                     // Its persistent bitmaps are read-only.
 	bitmaps map[string]*bug107Bitmap // Its dirty bitmaps by name.
 	written map[int]bool             // The blocks written into the node.
+
+	storedBitmaps map[string]*bug107Bitmap // Its persistent dirty bitmaps, kept only in its image while it's inactive.
 }
 
 // bug107Bitmap is a dirty bitmap, recording the blocks written while it is enabled.
@@ -60,6 +63,17 @@ type bug107Bitmap struct {
 	inconsistent bool
 	removed      bool // Removed by the running transaction, its name stays taken until that completes.
 	blocks       map[int]bool
+}
+
+// bug107QMPError is an error reply of a given QMP error class.
+type bug107QMPError struct {
+	class string
+	desc  string
+}
+
+// Error returns the error's description.
+func (e *bug107QMPError) Error() string {
+	return e.desc
 }
 
 type bug107Action struct {
@@ -92,6 +106,8 @@ type bug107Arguments struct {
 	Options  []map[string]any `json:"options"`
 	Actions  []bug107Action   `json:"actions"`
 	Shutdown string           `json:"shutdown"`
+	Active   bool             `json:"active"`
+	Image    string           `json:"image-node-name"`
 }
 
 type bug107Command struct {
@@ -117,6 +133,7 @@ type bug107Monitor struct {
 	commands             []bug107Command
 	failReopen           bool
 	failBackingFile      bool
+	aborted              bool // A header write to an inactive node would have aborted QEMU.
 	readOnlyOnParameters string
 	reverseNodeOrder     bool
 	devices              map[string]string
@@ -263,7 +280,13 @@ func (m *bug107Monitor) serve(conn net.Conn) error {
 
 		response := map[string]any{"id": command.ID}
 		if commandErr != nil {
-			response["error"] = map[string]string{"class": "GenericError", "desc": commandErr.Error()}
+			class := "GenericError"
+			var replyErr *bug107QMPError
+			if errors.As(commandErr, &replyErr) {
+				class = replyErr.class
+			}
+
+			response["error"] = map[string]string{"class": class, "desc": commandErr.Error()}
 		} else {
 			response["return"] = result
 		}
@@ -293,6 +316,58 @@ func (m *bug107Monitor) addDisk(name string, protocolDriver string) *bug107Node 
 	return node
 }
 
+// stateSaved models completed state saving while holding the model lock.
+func (m *bug107Monitor) stateSaved() {
+	m.normalize()
+	m.status = "postmigrate"
+	for name := range m.nodes {
+		m.inactivateNode(name)
+	}
+}
+
+// inactivateNode keeps the persistent dirty bitmaps of a node and its protocol node only in the image, so QEMU no longer lists them.
+func (m *bug107Monitor) inactivateNode(name string) {
+	node := m.nodes[name]
+	node.inactive = true
+	if node.storedBitmaps == nil {
+		node.storedBitmaps = map[string]*bug107Bitmap{}
+	}
+
+	for bitmapName, bitmap := range node.bitmaps {
+		if bitmap.persistent {
+			node.storedBitmaps[bitmapName] = bitmap
+			delete(node.bitmaps, bitmapName)
+		}
+	}
+
+	if node.protocol != "" {
+		m.inactivateNode(node.protocol)
+	}
+}
+
+// activateNode activates a node with its backing chain and protocol node, loading its persistent dirty bitmaps again.
+func (m *bug107Monitor) activateNode(name string) {
+	node := m.nodes[name]
+	if !node.inactive {
+		return
+	}
+
+	if node.backing != "" {
+		m.activateNode(node.backing)
+	}
+
+	if node.protocol != "" {
+		m.activateNode(node.protocol)
+	}
+
+	node.inactive = false
+	for bitmapName, bitmap := range node.storedBitmaps {
+		node.bitmaps[bitmapName] = bitmap
+	}
+
+	clear(node.storedBitmaps)
+}
+
 func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
 	err := m.redirect(nodeName, overlayName)
 	if err != nil {
@@ -320,6 +395,10 @@ func (m *bug107Monitor) redirect(nodeName string, overlayName string) error {
 	}
 
 	overlay.backing = nodeName
+	if m.nodes[nodeName].inactive {
+		m.inactivateNode(overlayName)
+	}
+
 	for device, node := range m.devices {
 		if node == nodeName {
 			m.devices[device] = overlayName
@@ -368,6 +447,13 @@ func (m *bug107Monitor) clone() *bug107Monitor {
 			copiedBitmap := *bitmap
 			copiedBitmap.blocks = maps.Clone(bitmap.blocks)
 			copied.bitmaps[bitmapName] = &copiedBitmap
+		}
+
+		copied.storedBitmaps = map[string]*bug107Bitmap{}
+		for bitmapName, bitmap := range node.storedBitmaps {
+			copiedBitmap := *bitmap
+			copiedBitmap.blocks = maps.Clone(bitmap.blocks)
+			copied.storedBitmaps[bitmapName] = &copiedBitmap
 		}
 
 		trial.nodes[name] = &copied
@@ -540,7 +626,21 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 	switch command.Execute {
 	case "qmp_capabilities", "query-version", "migrate-set-capabilities", "remove-fd", "set-action":
 		return map[string]any{}, nil
-	case "quit", "system_powerdown", "stop", "cont", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
+	case "quit", "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add":
+		return map[string]any{}, nil
+	case "cont":
+		for name := range m.nodes {
+			m.activateNode(name)
+		}
+
+		return map[string]any{}, nil
+	case "blockdev-set-active":
+		_, exists := m.nodes[args.NodeName]
+		if !exists || !args.Active {
+			return nil, errors.New("Expected activation of a named block node")
+		}
+
+		m.activateNode(args.NodeName)
 		return map[string]any{}, nil
 	case "query-block-exports":
 		return []map[string]any{}, nil
@@ -558,6 +658,12 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		return result, nil
 	case "change-backing-file":
+		node := m.nodes[args.Image]
+		if node != nil && node.inactive {
+			m.aborted = true
+			return nil, errors.New("Header write on an inactive node would abort QEMU")
+		}
+
 		if m.failBackingFile {
 			return nil, errors.New("Injected backing file failure")
 		}
@@ -647,6 +753,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 			result = append(result, map[string]any{
 				"node-name":     node.name,
+				"active":        !node.inactive,
 				"drv":           node.driver,
 				"ro":            node.readOnly,
 				"file":          file,
@@ -731,6 +838,10 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		node := m.nodes[base]
+		if node.inactive || m.nodes[top].inactive {
+			return nil, errors.New("Cannot commit inactive block nodes")
+		}
+
 		if node.readOnly {
 			node.readOnly = false
 			node.damaged = false
@@ -1123,6 +1234,14 @@ func bug107FakeQemuImg(t *testing.T) {
 
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
+		"if [ -n \"$INCUS_TEST_QEMU_IMG_LOG\" ]; then\n" +
+		"  printf '%s\\000' \"$@\" >> \"$INCUS_TEST_QEMU_IMG_LOG\"\n" +
+		"  trap 'printf \"exit=%s\\000\" \"$?\" >> \"$INCUS_TEST_QEMU_IMG_LOG\"' 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"rebase\" ] && [ -n \"$INCUS_TEST_QEMU_IMG_FAIL_REBASE\" ]; then\n" +
+		"  for target do :; done\n" +
+		"  if [ \"$target\" = \"$INCUS_TEST_QEMU_IMG_FAIL_REBASE\" ]; then echo 'Injected rebase failure' >&2; exit 1; fi\n" +
+		"fi\n" +
 		"if [ \"$1\" = \"create\" ]; then touch \"$4\"; exit 0; fi\n" +
 		"echo '{\"virtual-size\": 67108864, \"cluster-size\": 65536, \"format\": \"qcow2\", \"format-specific\": {\"type\": \"qcow2\", \"data\": {\"extended-l2\": false}}}'\n"
 

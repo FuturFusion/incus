@@ -1585,6 +1585,25 @@ func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
 }
 
+// ActivateBlockNode activates a block node and its backing chain without resuming the guest.
+func (m *Monitor) ActivateBlockNode(nodeName string) error {
+	var args struct {
+		NodeName string `json:"node-name"`
+		Active   bool   `json:"active"`
+	}
+
+	args.NodeName = nodeName
+	args.Active = true
+
+	err := m.Run("blockdev-set-active", args, nil)
+	var qmpErr *qmpError
+	if errors.As(err, &qmpErr) && qmpErr.Class == "CommandNotFound" {
+		return fmt.Errorf("%w: %v", ErrCommandNotFound, err)
+	}
+
+	return err
+}
+
 // GetFDSetBlockNode returns the unique protocol node using a matching fd set, or an empty string if none is found.
 func (m *Monitor) GetFDSetBlockNode(name string) (string, error) {
 	var fdSets struct {
