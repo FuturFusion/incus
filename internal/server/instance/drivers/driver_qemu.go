@@ -11302,6 +11302,14 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 
 	d.logger.Debug("Connected to migration NBD storage target")
 
+	// Settle the mirror on failure, it may run even when waiting for it to be in sync failed.
+	reverter.Add(func() {
+		err := monitor.BlockJobCancelWait(snapshotDiskName)
+		if err != nil {
+			d.logger.Error("Failed cancelling block job", logger.Ctx{"err": err})
+		}
+	})
+
 	// Begin transferring any writes that occurred during the storage migration by transferring the
 	// contents of the (top) migration snapshot to the target disk to bring them into sync.
 	// Once this has completed the guest OS will be paused.
@@ -11310,13 +11318,6 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 	if err != nil {
 		return nil, fmt.Errorf("Failed transferring migration storage snapshot: %w", err)
 	}
-
-	reverter.Add(func() {
-		err = monitor.BlockJobCancel(snapshotDiskName)
-		if err != nil {
-			d.logger.Error("Failed cancelling block job", logger.Ctx{"err": err})
-		}
-	})
 
 	d.logger.Debug("Migration storage snapshot transfer finished")
 
@@ -12288,6 +12289,25 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		})
 	}
 
+	// With a shared root the target serves the first dependent disk first, so mirror it while the guest still runs.
+	var earlyDependent string
+	var finalizeEarlyDependent func() error
+	if sameSharedStorage && len(volSourceArgs.DependentVolumes) > 0 {
+		earlyDependent = d.blockNodeName(linux.PathNameEncode(volSourceArgs.DependentVolumes[0].DeviceName))
+
+		finalizeEarlyDependent, err = d.sendMigrationSnapshot(ctx, earlyDependent, filesystemConn, false)
+		if err != nil {
+			return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+		}
+
+		// Abort the transfer on failure so the snapshot can be merged back.
+		reverter.Add(func() {
+			if !dependentTransferDone[earlyDependent] && overlayRecoveryReady {
+				d.cancelMigrationSnapshot(monitor, earlyDependent)
+			}
+		})
+	}
+
 	// Send each disk's dirty bitmaps to the node the target opens as that disk's top.
 	var migrated map[string][]qmp.BlockDirtyInfo
 	if dirtyBitmaps {
@@ -12452,8 +12472,20 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			rootTransferDone = true
 		}
 
+		if finalizeEarlyDependent != nil {
+			err = finalizeEarlyDependent()
+			if err != nil {
+				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+			}
+
+			dependentTransferDone[earlyDependent] = true
+		}
+
 		for _, vol := range volSourceArgs.DependentVolumes {
 			diskName := d.blockNodeName(linux.PathNameEncode(vol.DeviceName))
+			if diskName == earlyDependent {
+				continue
+			}
 
 			_, err = d.sendMigrationSnapshot(ctx, diskName, filesystemConn, true)
 			if err != nil {
