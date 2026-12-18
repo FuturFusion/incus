@@ -855,6 +855,10 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 
 	// Anything other than a Stopped status needs the instance to be cleanly stopped first.
 	isRunning := apiInst.StatusCode != api.Stopped
+
+	// Start it after its return if it runs now or was meant to, such as after an evacuation that couldn't start it on its target.
+	startInstance := isRunning || apiInst.Config["volatile.last_state.power"] == instance.PowerStateRunning
+
 	if isRunning && !liveOrNearLive {
 		_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Stopping %q in project %q", inst.Name(), inst.Project().Name)})
 
@@ -890,6 +894,12 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 			}
 		} else {
 			instanceForcedStopResolve(s, inst)
+		}
+
+		// Keep it marked as running so that a retried restore still starts it if the return fails.
+		err = inst.VolatileSet(map[string]string{"volatile.last_state.power": instance.PowerStateRunning})
+		if err != nil {
+			l.Warn("Failed to set instance state to RUNNING", logger.Ctx{"err": err})
 		}
 	}
 
@@ -947,7 +957,8 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 		return fmt.Errorf("Failed to update instance %q: %w", inst.Name(), err)
 	}
 
-	if !isRunning || liveOrNearLive {
+	// A running instance moved live or near-live is already running here.
+	if !startInstance || (isRunning && liveOrNearLive) {
 		return nil
 	}
 
