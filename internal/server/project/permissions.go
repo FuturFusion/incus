@@ -337,6 +337,11 @@ func isSafeVolatileKey(key string) bool {
 		return true
 	}
 
+	// The guest already sets its own RTC correction through RTC_CHANGE.
+	if instance.IsVMRTCKey(key) {
+		return true
+	}
+
 	if strings.HasPrefix(key, instance.ConfigVolatilePrefix) {
 		if strings.HasSuffix(key, ".apply_quota") {
 			return true

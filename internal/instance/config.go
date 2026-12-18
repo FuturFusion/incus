@@ -2039,6 +2039,11 @@ func IsVMBootStateKey(configKey string) bool {
 	return slices.Contains([]string{"volatile.vm.boot_state", "volatile.vm.definition", "volatile.vm.hotplug.memory"}, configKey)
 }
 
+// IsVMRTCKey returns whether the key records the RTC correction of a VM guest.
+func IsVMRTCKey(configKey string) bool {
+	return slices.Contains([]string{"volatile.vm.rtc_adjustment", "volatile.vm.rtc_offset"}, configKey)
+}
+
 // InstanceIncludeWhenCopying is used to decide whether to include a config item or not when copying an instance.
 // The remoteCopy argument indicates if the copy is remote (i.e between servers) as this affects the keys kept.
 func InstanceIncludeWhenCopying(configKey string, remoteCopy bool, stateful bool) bool {
@@ -2048,6 +2053,10 @@ func InstanceIncludeWhenCopying(configKey string, remoteCopy bool, stateful bool
 
 	if configKey == "volatile.base_image" {
 		return true // Include volatile.base_image always as it can help optimize copies.
+	}
+
+	if IsVMRTCKey(configKey) {
+		return true // Include the RTC correction (adjustment and pending offset), the copied guest expects the same clock.
 	}
 
 	if configKey == "volatile.last_state.idmap" && !remoteCopy {
