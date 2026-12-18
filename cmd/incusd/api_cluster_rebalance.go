@@ -233,7 +233,8 @@ func clusterRebalanceServers(ctx context.Context, s *state.State, srcServer *Ser
 			}
 
 			for _, c := range lessLoadedCandidates {
-				_, _, err := project.CheckTarget(ctx, s.Authorizer, nil, tx, apiProject, c.NodeInfo.Name, []db.NodeInfo{c.NodeInfo})
+				// A move the server makes on its own isn't user targeting, so only the project's cluster groups apply.
+				err := project.AllowClusterMember(apiProject, &c.NodeInfo)
 				if err != nil {
 					continue
 				}

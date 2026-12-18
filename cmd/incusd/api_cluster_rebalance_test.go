@@ -371,3 +371,219 @@ func TestClusterRebalanceServersMigrationRefusal(t *testing.T) {
 		})
 	}
 }
+
+// TestClusterRebalanceServersProjectRestrictions checks that automatic moves respect project group restrictions.
+func TestClusterRebalanceServersProjectRestrictions(t *testing.T) {
+	type moveRecord struct {
+		name      string
+		project   string
+		target    string
+		migration bool
+		live      bool
+	}
+
+	tests := []struct {
+		name         string
+		config       map[string]string
+		groups       []string
+		wantMigrated int64
+	}{
+		{
+			name:         "default_block_no_groups",
+			config:       map[string]string{"restricted": "true"},
+			wantMigrated: 1,
+		},
+		{
+			name: "explicit_block_allowed_group",
+			config: map[string]string{
+				"restricted":                "true",
+				"restricted.cluster.target": "block",
+				"restricted.cluster.groups": "allowed",
+			},
+			groups:       []string{"other", "allowed"},
+			wantMigrated: 1,
+		},
+		{
+			name: "default_block_no_allowed_member",
+			config: map[string]string{
+				"restricted":                "true",
+				"restricted.cluster.groups": "allowed",
+			},
+			groups:       []string{"other"},
+			wantMigrated: 0,
+		},
+		{
+			name: "target_allow_groups_enforced",
+			config: map[string]string{
+				"restricted":                "true",
+				"restricted.cluster.target": "allow",
+				"restricted.cluster.groups": "allowed",
+			},
+			groups:       []string{"other"},
+			wantMigrated: 0,
+		},
+		{
+			name: "unrestricted_stored_groups",
+			config: map[string]string{
+				"restricted":                "false",
+				"restricted.cluster.target": "block",
+				"restricted.cluster.groups": "allowed",
+			},
+			groups:       []string{"other"},
+			wantMigrated: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, cleanup := state.NewTestState(t)
+			t.Cleanup(cleanup)
+
+			inst := &rebalanceRefusalTestInstance{
+				name:    "a",
+				project: api.Project{Name: "p"},
+				config:  map[string]string{"limits.cpu": "2", "limits.memory": "2GiB"},
+			}
+
+			ctx := context.Background()
+			err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				pid, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "p"})
+				if err != nil {
+					return err
+				}
+
+				err = dbCluster.CreateProjectConfig(ctx, tx.Tx(), pid, tt.config)
+				if err != nil {
+					return err
+				}
+
+				_, err = dbCluster.CreateInstance(ctx, tx.Tx(), dbCluster.Instance{Project: "p", Name: "a", Node: "none", Type: instancetype.VM, Architecture: 1, CreationDate: time.Now()})
+				if err != nil {
+					return err
+				}
+
+				s.GlobalConfig, err = clusterConfig.Load(ctx, tx)
+				return err
+			})
+			require.NoError(t, err)
+
+			load := instance.Load
+			instance.Load = func(_ *state.State, args db.InstanceArgs, _ api.Project) (instance.Instance, error) {
+				if args.Name != inst.name {
+					return nil, fmt.Errorf("unexpected instance %q", args.Name)
+				}
+
+				return inst, nil
+			}
+
+			t.Cleanup(func() {
+				instance.Load = load
+			})
+
+			cert := tlstest.TestingKeyPair(t)
+			s.Endpoints = &endpoints.Endpoints{}
+			s.Endpoints.NetworkUpdateCert(cert)
+			s.ServerCert = func() *localtls.CertInfo { return cert }
+
+			var recordMu sync.Mutex
+			var posted []moveRecord
+			reply := func(w http.ResponseWriter, status int, resp api.ResponseRaw) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				err := json.NewEncoder(w).Encode(resp)
+				assert.NoError(t, err)
+			}
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /1.0/instances/{name}", func(w http.ResponseWriter, r *http.Request) {
+				var request api.InstancePost
+				err := json.NewDecoder(r.Body).Decode(&request)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				name := r.PathValue("name")
+				recordMu.Lock()
+				posted = append(posted, moveRecord{
+					name:      name,
+					project:   r.URL.Query().Get("project"),
+					target:    r.URL.Query().Get("target"),
+					migration: request.Migration,
+					live:      request.Live,
+				})
+				recordMu.Unlock()
+
+				op := api.Operation{ID: name, Status: api.Running.String(), StatusCode: api.Running}
+				reply(w, http.StatusAccepted, api.ResponseRaw{Type: api.AsyncResponse, Status: api.OperationCreated.String(), StatusCode: int(api.OperationCreated), Operation: "/1.0/operations/" + name, Metadata: op})
+			})
+
+			getOperation := func(w http.ResponseWriter, r *http.Request) {
+				id := r.PathValue("id")
+				op := api.Operation{ID: id, Status: api.Running.String(), StatusCode: api.Running}
+				if r.URL.Path == "/1.0/operations/"+id+"/wait" {
+					op.Status = api.Success.String()
+					op.StatusCode = api.Success
+				}
+
+				reply(w, http.StatusOK, api.ResponseRaw{Type: api.SyncResponse, Status: api.Success.String(), StatusCode: int(api.Success), Metadata: op})
+			}
+
+			mux.HandleFunc("GET /1.0/operations/{id}", getOperation)
+			mux.HandleFunc("GET /1.0/operations/{id}/wait", getOperation)
+			server := httptest.NewUnstartedServer(mux)
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{cert.KeyPair()}}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			src := &ServerScore{NodeInfo: db.NodeInfo{Name: "none", Address: server.Listener.Addr().String()}, Score: 60}
+			dst := &ServerScore{NodeInfo: db.NodeInfo{Name: "B", Groups: tt.groups}, Score: 20, Resources: &api.Resources{}}
+			dst.Resources.Memory.Total = 10 << 30
+			dst.Resources.Memory.Used = 2 << 30
+			dst.Resources.CPU.Total = 20
+			dst.Resources.Load.Average1Min = 4
+
+			startedAt := time.Now().Unix()
+			n, err := func() (n int64, err error) {
+				defer func() {
+					panicValue := recover()
+					if panicValue != nil {
+						err = fmt.Errorf("clusterRebalanceServers panicked: %v", panicValue)
+					}
+				}()
+
+				return clusterRebalanceServers(ctx, s, src, []*ServerScore{dst}, "", 1)
+			}()
+			require.NoError(t, err)
+			finishedAt := time.Now().Unix()
+			require.Equal(t, tt.wantMigrated, n)
+
+			recordMu.Lock()
+			gotPosts := slices.Clone(posted)
+			recordMu.Unlock()
+			if tt.wantMigrated == 0 {
+				require.Empty(t, gotPosts)
+				require.Empty(t, inst.volatileWrites)
+				return
+			}
+
+			require.Equal(t, []moveRecord{
+				{
+					name:      "a",
+					project:   "p",
+					target:    "B",
+					migration: true,
+					live:      true,
+				},
+			}, gotPosts)
+			require.Len(t, inst.volatileWrites, 1)
+			values := inst.volatileWrites[0]
+			require.Len(t, values, 1)
+			require.NotEmpty(t, values["volatile.rebalance.last_move"])
+			lastMove, err := strconv.ParseInt(values["volatile.rebalance.last_move"], 10, 64)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, lastMove, startedAt)
+			require.LessOrEqual(t, lastMove, finishedAt)
+		})
+	}
+}
