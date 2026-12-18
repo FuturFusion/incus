@@ -1219,6 +1219,8 @@ func autoHealClusterTask(d *Daemon) (task.Func, task.Schedule) {
 		}
 
 		opRun := func(op *operations.Operation) error {
+			var firstErr error
+
 			for _, member := range offlineMembers {
 				err := healClusterMember(d, op, member.Name)
 				if err != nil {
@@ -1227,12 +1229,15 @@ func autoHealClusterTask(d *Daemon) (task.Func, task.Schedule) {
 						continue
 					}
 
+					// Go on with the other members, so one failing member can't keep them unhealed.
 					logger.Error("Failed healing cluster instances", logger.Ctx{"server": member.Name, "err": err})
-					return err
+					if firstErr == nil {
+						firstErr = err
+					}
 				}
 			}
 
-			return nil
+			return firstErr
 		}
 
 		op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.ClusterHeal, nil, nil, opRun, nil, nil, nil)
