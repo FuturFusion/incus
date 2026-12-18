@@ -228,6 +228,11 @@ SELECT fingerprint
 
 // CreateImageSource inserts a new image source.
 func (c *ClusterTx) CreateImageSource(ctx context.Context, id int, server string, protocol string, certificate string, alias string) error {
+	// Normalize the legacy protocol name before looking up its code.
+	if protocol == "lxd" {
+		protocol = "incus"
+	}
+
 	protocolInt := -1
 	for protoInt, protoString := range ImageSourceProtocol {
 		if protoString == protocol {
@@ -267,6 +272,11 @@ func (c *ClusterTx) GetCachedImageSourceFingerprint(ctx context.Context, project
 		if err != nil {
 			return "", err
 		}
+	}
+
+	// Normalize the legacy protocol name before looking up its code.
+	if protocol == "lxd" {
+		protocol = "incus"
 	}
 
 	protocolInt := -1
