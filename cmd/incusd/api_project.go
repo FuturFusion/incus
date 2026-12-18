@@ -960,6 +960,16 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 		return response.Forbidden(errors.New("The 'default' project cannot be renamed"))
 	}
 
+	err = validate.IsAPIName(req.Name, false)
+	if err != nil {
+		return response.BadRequest(fmt.Errorf("Invalid project name: %w", err))
+	}
+
+	err = projectValidateName(req.Name)
+	if err != nil {
+		return response.BadRequest(err)
+	}
+
 	// Perform the rename.
 	run := func(op *operations.Operation) error {
 		var id int64
@@ -996,16 +1006,6 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 			projectConfig, err = cluster.GetProjectConfig(ctx, tx.Tx(), int(id))
 			if err != nil {
 				return fmt.Errorf("Failed getting project config for project %q: %w", name, err)
-			}
-
-			err = validate.IsAPIName(name, false)
-			if err != nil {
-				return fmt.Errorf("Invalid project name: %w", err)
-			}
-
-			err = projectValidateName(req.Name)
-			if err != nil {
-				return fmt.Errorf("Invalid project name: %w", err)
 			}
 
 			return cluster.RenameProject(ctx, tx.Tx(), name, req.Name)
