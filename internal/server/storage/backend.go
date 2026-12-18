@@ -860,6 +860,21 @@ func (b *backend) checkBlockFormat(projectName string, volName string, vol drive
 	return b.setBlockFormatCheck(projectName, volName, vol.Type(), false)
 }
 
+// checkBlockFormatBeforeUse runs the pending block format check of a volume before an operation copies or snapshots it.
+func (b *backend) checkBlockFormatBeforeUse(projectName string, volName string, vol drivers.Volume, inst instance.Instance, op *operations.Operation) error {
+	if vol.IsSnapshot() || vol.ContentType() != drivers.ContentTypeBlock || !util.IsTrue(vol.Config()[drivers.BlockFormatCheckKey]) {
+		return nil
+	}
+
+	// The check rewrites only a volume nothing uses, so a running instance counts as a user meanwhile.
+	if inst != nil && inst.IsRunning() {
+		vol.MountRefCountIncrement()
+		defer vol.MountRefCountDecrement()
+	}
+
+	return b.checkBlockFormat(projectName, volName, vol, op)
+}
+
 // CreateInstance creates an empty instance.
 func (b *backend) CreateInstance(inst instance.Instance, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
@@ -1478,6 +1493,11 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		// The volume is copied byte for byte, so it keeps the format of a source without block.type.
 		b.pinKeylessBlockFormat(srcConfig.Volume.Config, vol)
 
+		// A snapshot layer of an earlier release can hold raw data, so a head copied from it is checked once.
+		if src.IsSnapshot() && drivers.IsQcow2Block(vol) {
+			vol.Config()[drivers.BlockFormatCheckKey] = "true"
+		}
+
 		// Validate config and create database entry for new storage volume.
 		err = VolumeDBCreate(b, inst.Project().Name, inst.Name(), "", vol.Type(), false, vol.Config(), inst.CreationDate(), time.Time{}, contentType, false, true)
 		if err != nil {
@@ -1919,7 +1939,14 @@ func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string,
 			srcSnapVols = append(srcSnapVols, srcSnapVol)
 		}
 
-		err = b.inheritBlockFormatCheck(srcConfig.Volume.Config, projectName, volName, vol)
+		// A snapshot layer of an earlier release can hold raw data, so a head refreshed from it is checked once.
+		srcFormatConfig := srcConfig.Volume.Config
+		if internalInstance.IsSnapshot(srcVolName) && drivers.IsQcow2Block(vol) {
+			srcFormatConfig = util.CloneMap(srcFormatConfig)
+			srcFormatConfig[drivers.BlockFormatCheckKey] = "true"
+		}
+
+		err = b.inheritBlockFormatCheck(srcFormatConfig, projectName, volName, vol)
 		if err != nil {
 			return err
 		}
@@ -2169,7 +2196,14 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			return err
 		}
 
-		err = b.inheritBlockFormatCheck(srcConfig.Volume.Config, inst.Project().Name, inst.Name(), vol)
+		// A snapshot layer of an earlier release can hold raw data, so a head refreshed from it is checked once.
+		srcFormatConfig := srcConfig.Volume.Config
+		if src.IsSnapshot() && drivers.IsQcow2Block(vol) {
+			srcFormatConfig = util.CloneMap(srcFormatConfig)
+			srcFormatConfig[drivers.BlockFormatCheckKey] = "true"
+		}
+
+		err = b.inheritBlockFormatCheck(srcFormatConfig, inst.Project().Name, inst.Name(), vol)
 		if err != nil {
 			return err
 		}
@@ -3373,7 +3407,18 @@ func (b *backend) MigrateInstance(inst instance.Instance, conn io.ReadWriteClose
 		return err
 	}
 
-	qcow2Transfer := dbVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove)
+	// The data leaves the pool unless a cluster member move uses the volume in place.
+	dataSent := !b.driver.Info().Remote || !args.ClusterMove || args.StorageMove
+
+	// A pending block format check runs before the volume's data leaves the pool.
+	if dataSent {
+		err = b.checkBlockFormatBeforeUse(inst.Project().Name, inst.Name(), vol, inst, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	qcow2Transfer := dbVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && dataSent
 
 	// QEMU selects the block devices of a running instance by position, so check the chain before the target starts receiving.
 	if qcow2Transfer {
@@ -3571,6 +3616,12 @@ func (b *backend) BackupInstance(inst instance.Instance, tarWriter *instancewrit
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
 	vol := b.GetVolume(volType, contentType, volStorageName, dbVol.Config)
 	err = b.applyInstanceRootDiskOverrides(inst, &vol)
+	if err != nil {
+		return err
+	}
+
+	// A pending block format check runs before the volume's data is exported.
+	err = b.checkBlockFormatBeforeUse(inst.Project().Name, inst.Name(), vol, inst, op)
 	if err != nil {
 		return err
 	}
@@ -4146,6 +4197,23 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 	}
 
 	defer unlock()
+
+	// A pending block format check runs before the snapshot turns the volume's content into a layer.
+	if srcDBVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && util.IsTrue(srcDBVol.Config[drivers.BlockFormatCheckKey]) {
+		srcVol := b.GetVolume(volType, contentType, project.Instance(src.Project().Name, src.Name()), srcDBVol.Config)
+		err = b.applyInstanceRootDiskOverrides(src, &srcVol)
+		if err != nil {
+			return err
+		}
+
+		err = b.checkBlockFormatBeforeUse(src.Project().Name, src.Name(), srcVol, src, op)
+		if err != nil {
+			return err
+		}
+
+		// The snapshot holds the checked content.
+		delete(srcDBVol.Config, drivers.BlockFormatCheckKey)
+	}
 
 	reverter := revert.New()
 	defer reverter.Fail()
@@ -6525,6 +6593,11 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 
 		b.pinKeylessBlockFormat(srcConfig.Volume.Config, vol)
 
+		// A snapshot layer of an earlier release can hold raw data, so a head copied from it is checked once.
+		if internalInstance.IsSnapshot(srcVolName) && drivers.IsQcow2Block(vol) {
+			vol.Config()[drivers.BlockFormatCheckKey] = "true"
+		}
+
 		// Validate config and create database entry for new storage volume.
 		err = VolumeDBCreate(b, projectName, volName, desc, vol.Type(), false, vol.Config(), time.Now().UTC(), time.Time{}, vol.ContentType(), false, true)
 		if err != nil {
@@ -6815,7 +6888,19 @@ func (b *backend) MigrateCustomVolume(projectName string, conn io.ReadWriteClose
 
 	volConfig := args.Info.Config.Volume.Config
 	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, volConfig)
-	qcow2Transfer := volConfig["block.type"] == drivers.BlockVolumeTypeQcow2 && (!b.driver.Info().Remote || !args.ClusterMove || args.StorageMove)
+
+	// The data leaves the pool unless a cluster member move uses the volume in place.
+	dataSent := !b.driver.Info().Remote || !args.ClusterMove || args.StorageMove
+
+	// A pending block format check runs before the volume's data leaves the pool.
+	if dataSent {
+		err = b.checkBlockFormatBeforeUse(projectName, args.Name, vol, nil, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	qcow2Transfer := volConfig["block.type"] == drivers.BlockVolumeTypeQcow2 && dataSent
 
 	// QEMU selects the block devices of a running instance by position, so check the chain before the target starts receiving.
 	if qcow2Transfer {
@@ -8070,6 +8155,18 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 	err = b.checkQcow2SnapshotMember(projectName, parentVol)
 	if err != nil {
 		return err
+	}
+
+	// A pending block format check runs before the snapshot turns the volume's content into a layer.
+	if parentVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && util.IsTrue(parentVol.Config[drivers.BlockFormatCheckKey]) {
+		checkVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, volName), parentVol.Config)
+		err = b.checkBlockFormatBeforeUse(projectName, volName, checkVol, nil, op)
+		if err != nil {
+			return err
+		}
+
+		// The snapshot holds the checked content.
+		delete(parentVol.Config, drivers.BlockFormatCheckKey)
 	}
 
 	reverter := revert.New()
@@ -9447,6 +9544,12 @@ func (b *backend) BackupCustomVolume(projectName string, volName string, writer 
 	}
 
 	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config)
+
+	// A pending block format check runs before the volume's data is exported.
+	err = b.checkBlockFormatBeforeUse(projectName, volName, vol, nil, op)
+	if err != nil {
+		return err
+	}
 
 	if volume.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		err = b.qcow2BackupVolume(vol, volume, projectName, writer, basePrefix, snapNames, op)
