@@ -1038,9 +1038,12 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		// A volume attached to an instance on another member may be locked by it, so copy it through that member, also when the client named a member.
+		// A volume or snapshot attached to an instance on another member may be locked by it, so copy it through that member, also when the client named a member.
 		_, _, srcIsSnapshot := api.GetParentAndSnapshotName(req.Source.Name)
-		if s.ServerClustered && (sharedCopy || ((req.Source.Location == "" || req.Source.Location == serverName) && !srcIsSnapshot)) {
+
+		// A snapshot copy naming no other member is only routed as a whole copy, as a pull doesn't take a snapshot's block.type from its parent.
+		forwardableCopy := srcPoolName == poolName && request.QueryParam(r, "target") == ""
+		if s.ServerClustered && (sharedCopy || ((req.Source.Location == "" || req.Source.Location == serverName) && (!srcIsSnapshot || forwardableCopy))) {
 			srcPool, err := storagePools.LoadByName(s, srcPoolName)
 			if err != nil {
 				return response.SmartError(err)
@@ -1049,11 +1052,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			if srcPool.Driver().Info().Remote {
 				client, err := cluster.ConnectIfVolumeIsRemote(s, srcPoolName, srcProjectName, req.Source.Name, db.StoragePoolVolumeTypeCustom, s.Endpoints.NetworkCert(), s.ServerCert(), r)
 				if err != nil {
-					if req.Source.Location == "" {
+					if req.Source.Location == "" && !srcIsSnapshot {
 						return response.SmartError(err)
 					}
 
-					// The client named a member, so preserve local copying if attachment routing fails.
+					// Preserve local copying for snapshots and requests naming a member if attachment routing fails.
 					logger.Warn("Failed routing custom volume copy through its attached member, copying locally", logger.Ctx{"project": srcProjectName, "pool": srcPoolName, "volume": req.Source.Name, "err": err})
 				}
 

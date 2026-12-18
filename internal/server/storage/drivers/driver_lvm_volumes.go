@@ -279,7 +279,7 @@ func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, op *operations.Oper
 		return err
 	}
 
-	// Deactivate on return whatever was activated here.
+	// Deactivate temporary activations and copied clustered snapshots on return.
 	activated := []Volume{}
 	defer func() {
 		for _, v := range activated {
@@ -311,7 +311,8 @@ func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, op *operations.Oper
 			return err
 		}
 
-		if ok {
+		// A clustered snapshot is left active by its creation, so release it here too.
+		if ok || (d.clustered && layer.IsSnapshot()) {
 			activated = append(activated, layer)
 		}
 

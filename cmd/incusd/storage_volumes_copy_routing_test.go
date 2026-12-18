@@ -152,9 +152,11 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			}
 		}
 
-		_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, "attached/snap0", "", db.StoragePoolVolumeTypeCustom, poolIDs["shared"], nil, time.Now(), time.Time{})
-		if err != nil {
-			return err
+		for _, name := range []string{"attached/snap0", "free/snap0", "local-attached/snap0"} {
+			_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, name, "", db.StoragePoolVolumeTypeCustom, poolIDs["shared"], nil, time.Now(), time.Time{})
+			if err != nil {
+				return err
+			}
 		}
 
 		for _, attachment := range []struct {
@@ -249,7 +251,17 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		{name: "api-pull-local-target", target: true, want: "pull"},
 		{name: "not-attached-elsewhere", source: "free", location: localName, want: "local"},
 		{name: "receiver-local-attachment", source: "local-attached", want: "local"},
-		{name: "snapshot", source: "attached/snap0", location: localName, want: "local"},
+		{name: "snapshot", source: "attached/snap0", location: localName, want: "forward"},
+		{name: "snapshot-api", source: "attached/snap0", want: "forward"},
+		{name: "snapshot-target", source: "attached/snap0", location: localName, target: true, want: "local"},
+		{name: "snapshot-other-pool", pool: "shared2", source: "attached/snap0", location: localName, want: "local"},
+		{name: "snapshot-api-target", source: "attached/snap0", target: true, want: "local"},
+		{name: "snapshot-api-other-pool", pool: "shared2", source: "attached/snap0", want: "local"},
+		{name: "snapshot-refresh", source: "attached/snap0", location: localName, refresh: true, want: "forward"},
+		{name: "snapshot-api-unavailable", source: "attached/snap0", unavailable: memberName, want: "local"},
+		{name: "snapshot-cli-unavailable", source: "attached/snap0", location: localName, unavailable: memberName, want: "local"},
+		{name: "snapshot-free", source: "free/snap0", want: "local"},
+		{name: "snapshot-receiver-local", source: "local-attached/snap0", want: "local"},
 		{name: "cli-member-unavailable", location: localName, unavailable: memberName, want: "local"},
 		{name: "api-member-unavailable", unavailable: memberName, want: "error"},
 
