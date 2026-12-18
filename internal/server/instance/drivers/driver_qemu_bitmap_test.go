@@ -34,27 +34,53 @@ import (
 )
 
 type bug107Node struct {
-	name       string
-	driver     string
-	file       string
-	protocol   string
-	backing    string
-	dataFile   string
-	readOnly   bool
+	name     string
+	driver   string
+	file     string
+	protocol string
+	backing  string
+	dataFile string
+	readOnly bool
+
+	// A fixture sets bitmap to give the node a dirty bitmap "b0", persistent or not.
 	bitmap     bool
 	persistent bool
-	damaged    bool
+
+	damaged bool                     // Its persistent bitmaps are read-only.
+	bitmaps map[string]*bug107Bitmap // Its dirty bitmaps by name.
+	written map[int]bool             // The blocks written into the node.
+}
+
+// bug107Bitmap is a dirty bitmap, recording the blocks written while it is enabled.
+type bug107Bitmap struct {
+	granularity  int
+	persistent   bool
+	recording    bool
+	busy         bool
+	inconsistent bool
+	removed      bool // Removed by the running transaction, its name stays taken until that completes.
+	blocks       map[int]bool
 }
 
 type bug107Action struct {
 	Type string `json:"type"`
 	Data struct {
-		Node    string `json:"node"`
-		Overlay string `json:"overlay"`
+		Node        string `json:"node"`
+		Overlay     string `json:"overlay"`
+		Name        string `json:"name"`
+		Granularity int    `json:"granularity"`
+		Persistent  bool   `json:"persistent"`
+		Disabled    bool   `json:"disabled"`
+		Target      string `json:"target"`
+		Bitmaps     []struct {
+			Node string `json:"node"`
+			Name string `json:"name"`
+		} `json:"bitmaps"`
 	} `json:"data"`
 }
 
 type bug107Arguments struct {
+	Name     string           `json:"name"`
 	Node     string           `json:"node"`
 	Overlay  string           `json:"overlay"`
 	NodeName string           `json:"node-name"`
@@ -268,7 +294,18 @@ func (m *bug107Monitor) addDisk(name string, protocolDriver string) *bug107Node 
 }
 
 func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
-	node, exists := m.nodes[nodeName]
+	err := m.redirect(nodeName, overlayName)
+	if err != nil {
+		return err
+	}
+
+	m.damage(nodeName)
+	return nil
+}
+
+// redirect puts an overlay on top of a node, moving the node's devices to it.
+func (m *bug107Monitor) redirect(nodeName string, overlayName string) error {
+	_, exists := m.nodes[nodeName]
 	if !exists {
 		return fmt.Errorf("Unknown snapshot node %q", nodeName)
 	}
@@ -278,6 +315,10 @@ func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
 		return fmt.Errorf("Unknown snapshot overlay %q", overlayName)
 	}
 
+	if overlay.backing != "" || slices.Contains(slices.Collect(maps.Values(m.devices)), overlayName) {
+		return errors.New("The overlay is already in use")
+	}
+
 	overlay.backing = nodeName
 	for device, node := range m.devices {
 		if node == nodeName {
@@ -285,11 +326,193 @@ func (m *bug107Monitor) snapshot(nodeName string, overlayName string) error {
 		}
 	}
 
-	if node.bitmap && node.persistent {
-		node.damaged = true
+	return nil
+}
+
+// damage models the failed read-only reopen ending a snapshot, it leaves the node's persistent bitmaps read-only.
+func (m *bug107Monitor) damage(nodeName string) {
+	node := m.nodes[nodeName]
+	for _, bitmap := range node.bitmaps {
+		if bitmap.persistent {
+			node.damaged = true
+		}
+	}
+}
+
+// normalize turns the bitmap flag a fixture set on a node into its dirty bitmap "b0".
+func (m *bug107Monitor) normalize() {
+	for _, node := range m.nodes {
+		if node.bitmaps == nil {
+			node.bitmaps = map[string]*bug107Bitmap{}
+		}
+
+		if node.written == nil {
+			node.written = map[int]bool{}
+		}
+
+		if node.bitmap {
+			node.bitmaps["b0"] = &bug107Bitmap{granularity: 65536, persistent: node.persistent, recording: true, blocks: map[int]bool{}}
+			node.bitmap = false
+		}
+	}
+}
+
+// clone returns a copy of the nodes and devices to try a transaction on.
+func (m *bug107Monitor) clone() *bug107Monitor {
+	trial := &bug107Monitor{nodes: map[string]*bug107Node{}, devices: maps.Clone(m.devices)}
+	for name, node := range m.nodes {
+		copied := *node
+		copied.written = maps.Clone(node.written)
+		copied.bitmaps = map[string]*bug107Bitmap{}
+		for bitmapName, bitmap := range node.bitmaps {
+			copiedBitmap := *bitmap
+			copiedBitmap.blocks = maps.Clone(bitmap.blocks)
+			copied.bitmaps[bitmapName] = &copiedBitmap
+		}
+
+		trial.nodes[name] = &copied
+	}
+
+	return trial
+}
+
+// usableBitmap returns a dirty bitmap of a node that an action may read or change, as QEMU checks it.
+func (m *bug107Monitor) usableBitmap(nodeName string, bitmapName string, write bool) (*bug107Bitmap, error) {
+	node, exists := m.nodes[nodeName]
+	if !exists {
+		return nil, fmt.Errorf("Cannot find device='%s' nor node-name='%s'", nodeName, nodeName)
+	}
+
+	bitmap, exists := node.bitmaps[bitmapName]
+	if !exists {
+		return nil, fmt.Errorf("Dirty bitmap '%s' not found", bitmapName)
+	}
+
+	if bitmap.busy || bitmap.removed {
+		return nil, fmt.Errorf("Bitmap '%s' is currently in use by another operation and cannot be used", bitmapName)
+	}
+
+	if bitmap.inconsistent {
+		return nil, fmt.Errorf("Bitmap '%s' is inconsistent and cannot be used", bitmapName)
+	}
+
+	if write && bitmap.persistent && node.damaged {
+		return nil, fmt.Errorf("Bitmap '%s' is readonly and cannot be modified", bitmapName)
+	}
+
+	return bitmap, nil
+}
+
+// bitmapAction applies one dirty bitmap action of a transaction or a command.
+func (m *bug107Monitor) bitmapAction(action bug107Action) error {
+	data := action.Data
+	switch action.Type {
+	case "block-dirty-bitmap-add":
+		node, exists := m.nodes[data.Node]
+		if !exists {
+			return fmt.Errorf("Cannot find device='%s' nor node-name='%s'", data.Node, data.Node)
+		}
+
+		_, exists = node.bitmaps[data.Name]
+		if exists {
+			return fmt.Errorf("Bitmap already exists: %s", data.Name)
+		}
+
+		node.bitmaps[data.Name] = &bug107Bitmap{granularity: data.Granularity, persistent: data.Persistent, recording: !data.Disabled, blocks: map[int]bool{}}
+	case "block-dirty-bitmap-merge":
+		target, err := m.usableBitmap(data.Node, data.Target, true)
+		if err != nil {
+			return err
+		}
+
+		for _, source := range data.Bitmaps {
+			bitmap, err := m.usableBitmap(source.Node, source.Name, false)
+			if err != nil {
+				return err
+			}
+
+			maps.Copy(target.blocks, bitmap.blocks)
+		}
+
+	case "block-dirty-bitmap-remove":
+		node, exists := m.nodes[data.Node]
+		if !exists {
+			return fmt.Errorf("Cannot find device='%s' nor node-name='%s'", data.Node, data.Node)
+		}
+
+		bitmap, exists := node.bitmaps[data.Name]
+		if !exists {
+			return fmt.Errorf("Dirty bitmap '%s' not found", data.Name)
+		}
+
+		if bitmap.busy || bitmap.removed {
+			return fmt.Errorf("Bitmap '%s' is currently in use by another operation and cannot be used", data.Name)
+		}
+
+		bitmap.removed = true
+	default:
+		return fmt.Errorf("Unexpected transaction action %q", action.Type)
 	}
 
 	return nil
+}
+
+// apply runs the actions of a transaction, the snapshots' failing read-only reopens come last as in QEMU.
+func (m *bug107Monitor) apply(actions []bug107Action) error {
+	snapshotted := []string{}
+	for _, action := range actions {
+		switch action.Type {
+		case "blockdev-backup":
+			continue
+		case "blockdev-snapshot":
+			err := m.redirect(action.Data.Node, action.Data.Overlay)
+			if err != nil {
+				return err
+			}
+
+			snapshotted = append(snapshotted, action.Data.Node)
+		default:
+			err := m.bitmapAction(action)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	// Removed bitmaps free their names once the transaction completes.
+	for _, node := range m.nodes {
+		maps.DeleteFunc(node.bitmaps, func(_ string, bitmap *bug107Bitmap) bool { return bitmap.removed })
+	}
+
+	for _, nodeName := range snapshotted {
+		m.damage(nodeName)
+	}
+
+	return nil
+}
+
+// commitWrites writes the blocks of the top into the base, whose enabled bitmaps record them.
+func (m *bug107Monitor) commitWrites(top string, base string) {
+	node := m.nodes[base]
+	for block := range m.nodes[top].written {
+		node.written[block] = true
+		for _, bitmap := range node.bitmaps {
+			if bitmap.recording && !bitmap.inconsistent {
+				bitmap.blocks[block] = true
+			}
+		}
+	}
+}
+
+// write records a guest write of a block through a device, on its current node and that node's enabled bitmaps.
+func (m *bug107Monitor) write(device string, block int) {
+	node := m.nodes[m.devices[device]]
+	node.written[block] = true
+	for _, bitmap := range node.bitmaps {
+		if bitmap.recording && !bitmap.inconsistent {
+			bitmap.blocks[block] = true
+		}
+	}
 }
 
 func (m *bug107Monitor) finish(job *bug107Job) {
@@ -307,6 +530,7 @@ func (m *bug107Monitor) finish(job *bug107Job) {
 }
 
 func (m *bug107Monitor) handle(command bug107Command) (any, error) {
+	m.normalize()
 	err := m.fail[command.Execute]
 	if err != nil {
 		return nil, err
@@ -403,8 +627,17 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			}
 
 			bitmaps := []qmp.BlockDirtyInfo{}
-			if node.bitmap {
-				bitmaps = append(bitmaps, qmp.BlockDirtyInfo{Name: "b0", Persistent: node.persistent, Recording: true})
+			for _, bitmapName := range slices.Sorted(maps.Keys(node.bitmaps)) {
+				bitmap := node.bitmaps[bitmapName]
+				bitmaps = append(bitmaps, qmp.BlockDirtyInfo{
+					Name:         bitmapName,
+					Count:        len(bitmap.blocks),
+					Granularity:  bitmap.granularity,
+					Recording:    bitmap.recording && !bitmap.inconsistent,
+					Busy:         bitmap.busy,
+					Persistent:   bitmap.persistent,
+					Inconsistent: bitmap.inconsistent,
+				})
 			}
 
 			file := node.file
@@ -428,22 +661,23 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		return result, nil
 	case "transaction":
-		for _, action := range args.Actions {
-			if action.Type == "blockdev-backup" {
-				continue
-			}
-
-			if action.Type != "blockdev-snapshot" {
-				return nil, fmt.Errorf("Unexpected transaction action %q", action.Type)
-			}
-
-			err := m.snapshot(action.Data.Node, action.Data.Overlay)
-			if err != nil {
-				return nil, err
-			}
+		// QEMU applies all actions or none, so try them on a copy first.
+		err := m.clone().apply(args.Actions)
+		if err != nil {
+			return nil, err
 		}
 
-		return map[string]any{}, nil
+		return map[string]any{}, m.apply(args.Actions)
+	case "block-dirty-bitmap-remove":
+		action := bug107Action{Type: command.Execute}
+		action.Data.Node = args.Node
+		action.Data.Name = args.Name
+		err := m.clone().apply([]bug107Action{action})
+		if err != nil {
+			return nil, err
+		}
+
+		return map[string]any{}, m.apply([]bug107Action{action})
 	case "blockdev-snapshot":
 		err := m.snapshot(args.Node, args.Overlay)
 		return map[string]any{}, err
@@ -506,9 +740,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		if node.damaged {
 			job.err = "Operation not permitted"
 		} else if top == args.Device {
+			m.commitWrites(top, base)
 			job.status = "ready"
 			job.ready = true
 		} else {
+			m.commitWrites(top, base)
 			m.finish(job)
 		}
 
@@ -615,13 +851,19 @@ func TestBug107DeleteSnapshotReopensPersistentBitmaps(t *testing.T) {
 
 			model.mu.Unlock()
 
-			err := d.SwitchQcow2Snapshots([]instance.Qcow2SnapshotSwitch{{Node: root, Overlay: first}})
+			// Snapshot as before bitmaps moved with the top, leaving them on the layers below.
+			monitor, err := d.qmpConnect()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = monitor.BlockDevSnapshot(root, first)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			if test.intermediate {
-				err = d.SwitchQcow2Snapshots([]instance.Qcow2SnapshotSwitch{{Node: first, Overlay: second}})
+				err = monitor.BlockDevSnapshot(first, second)
 				if err != nil {
 					t.Fatal(err)
 				}

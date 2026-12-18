@@ -33,7 +33,7 @@ var (
 	errQcow2LockedElsewhere = errors.New("LV locked by other host")
 )
 
-// qcow2FakeQemuImg answers "info" from JSON fixtures and records each "commit" in the trace.
+// qcow2FakeQemuImg answers "info" from JSON fixtures and records each "commit" and "bitmap" in the trace.
 const qcow2FakeQemuImg = `#!/bin/sh
 for last; do :; done
 case "$1" in
@@ -47,6 +47,9 @@ commit)
 		echo "missing image" >&2
 		exit 1
 	fi
+	;;
+bitmap)
+	echo "bitmap $2 $last" >> "$QCOW2_TEST_DIR/trace"
 	;;
 *)
 	echo "unexpected qemu-img $1" >&2
@@ -434,6 +437,7 @@ func TestQcow2DeleteSnapshotLocksBeforeCommit(t *testing.T) {
 		snapshots     []string
 		volConfig     map[string]string
 		backing       map[string]string
+		headBitmap    bool
 		refuseLock    string
 		wantErr       string
 		wantTrace     []string
@@ -466,6 +470,14 @@ func TestQcow2DeleteSnapshotLocksBeforeCommit(t *testing.T) {
 			wantDependent: "true",
 		},
 		{
+			name:        "head_child_bitmap",
+			snapshots:   []string{"snap0"},
+			backing:     map[string]string{"default_vol": "default_vol@snap0"},
+			headBitmap:  true,
+			wantTrace:   []string{"lock default_vol/snap0", "lock default_vol", "bitmap --add b", "commit default_vol", "release default_vol", "release default_vol/snap0", "cleanup default_vol/snap0 default_vol"},
+			wantDeleted: true,
+		},
+		{
 			name:        "snapshot_child",
 			snapshots:   []string{"snap0", "snap1"},
 			backing:     map[string]string{"default_vol": "default_vol@snap1", "default_vol@snap1": "default_vol@snap0"},
@@ -484,6 +496,17 @@ func TestQcow2DeleteSnapshotLocksBeforeCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newQcow2Fixture(t, tc.snapshots, tc.volConfig)
 			f.setBacking(t, tc.backing)
+
+			// The head holds a dirty bitmap, which must move to the snapshot that takes its place.
+			if tc.headBitmap {
+				data, err := json.Marshal(map[string]any{
+					"backing-filename": filepath.Join(f.d.dir, tc.backing["default_vol"]),
+					"format-specific":  map[string]any{"data": map[string]any{"bitmaps": []map[string]any{{"name": "b", "granularity": 65536, "flags": []string{"auto"}}}}},
+				})
+				require.NoError(t, err)
+				err = os.WriteFile(filepath.Join(f.d.dir, "default_vol.info"), append(data, '\n'), 0o600)
+				require.NoError(t, err)
+			}
 
 			// The cleanup refuses as lvmlockd does when the chain is held elsewhere.
 			if tc.refuseLock != "" {

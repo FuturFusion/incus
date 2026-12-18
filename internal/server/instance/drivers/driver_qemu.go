@@ -14517,7 +14517,7 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 	reverter.Add(cleanup)
 
 	// Take a snapshot of the root disk and redirect writes to the snapshot disk.
-	err = monitor.BlockDevSnapshot(currentRootNode, nextOverlayName)
+	err = d.switchQcow2Snapshots(monitor, []instance.Qcow2SnapshotSwitch{{Node: currentRootNode, Overlay: nextOverlayName}})
 	if err != nil {
 		return fmt.Errorf("Failed taking storage snapshot: %w", err)
 	}
@@ -14525,6 +14525,10 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 	reverter.Add(func() {
 		// Snapshotting the disk may have left the commit base refusing writes.
 		err := d.repairChainNodeBitmaps(monitor, devName, currentRootNode)
+		if err == nil {
+			_, err = d.carryBitmapsBack(monitor, devName, nextOverlayName, currentRootNode)
+		}
+
 		if err == nil {
 			err = monitor.BlockCommit(nextOverlayName, "", currentRootNode)
 		}
@@ -14577,7 +14581,40 @@ func (d *qemu) SwitchQcow2Snapshots(switches []instance.Qcow2SnapshotSwitch) err
 		return err
 	}
 
-	actions := make([]qmp.TransactionAction, 0, len(switches))
+	err = d.switchQcow2Snapshots(monitor, switches)
+	if err != nil {
+		return fmt.Errorf("Failed taking storage snapshots: %w", err)
+	}
+
+	return nil
+}
+
+// switchQcow2Snapshots puts overlays on top of their disks in a single transaction, moving the dirty bitmaps with the top.
+func (d *qemu) switchQcow2Snapshots(monitor *qmp.Monitor, switches []instance.Qcow2SnapshotSwitch) error {
+	actions := []qmp.TransactionAction{}
+	dropped := []logger.Ctx{}
+	for _, sw := range switches {
+		info, err := monitor.GetBlockNodeInfo(sw.Node)
+		if err != nil {
+			return err
+		}
+
+		for _, bitmap := range sortedBitmaps(info.DirtyBitmaps) {
+			if bitmap.Busy {
+				return fmt.Errorf("Dirty bitmap %q of %q is in use", bitmap.Name, sw.Node)
+			}
+
+			// An inconsistent bitmap can't be copied, so it doesn't follow the top.
+			if bitmap.Inconsistent {
+				dropped = append(dropped, logger.Ctx{"node": sw.Node, "bitmap": bitmap.Name})
+			} else {
+				actions = append(actions, bitmapCopyActions(bitmap, sw.Node, sw.Overlay)...)
+			}
+
+			actions = append(actions, bitmapAction("remove", sw.Node, bitmap.Name))
+		}
+	}
+
 	for _, sw := range switches {
 		actions = append(actions, qmp.TransactionAction{
 			Type: "blockdev-snapshot",
@@ -14585,9 +14622,13 @@ func (d *qemu) SwitchQcow2Snapshots(switches []instance.Qcow2SnapshotSwitch) err
 		})
 	}
 
-	err = monitor.RunTransaction(actions)
+	err := monitor.RunTransaction(actions)
 	if err != nil {
-		return fmt.Errorf("Failed taking storage snapshots: %w", err)
+		return err
+	}
+
+	for _, ctx := range dropped {
+		d.logger.Warn("Dropped inconsistent dirty bitmap", ctx)
 	}
 
 	return nil
@@ -14742,6 +14783,107 @@ func (d *qemu) repairChainNodeBitmaps(monitor *qmp.Monitor, diskName string, nod
 	return d.repairBitmaps(monitor, nodeName, backing)
 }
 
+// sortedBitmaps returns the dirty bitmaps ordered by name.
+func sortedBitmaps(bitmaps []qmp.BlockDirtyInfo) []qmp.BlockDirtyInfo {
+	return slices.SortedFunc(slices.Values(bitmaps), func(a qmp.BlockDirtyInfo, b qmp.BlockDirtyInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+}
+
+// bitmapAction returns a transaction action on a dirty bitmap of a block node.
+func bitmapAction(action string, nodeName string, bitmapName string) qmp.TransactionAction {
+	return qmp.TransactionAction{Type: "block-dirty-bitmap-" + action, Data: map[string]any{"node": nodeName, "name": bitmapName}}
+}
+
+// bitmapCopyActions returns the transaction actions copying a dirty bitmap of one block node to another.
+func bitmapCopyActions(bitmap qmp.BlockDirtyInfo, from string, to string) []qmp.TransactionAction {
+	return []qmp.TransactionAction{
+		{Type: "block-dirty-bitmap-add", Data: map[string]any{"node": to, "name": bitmap.Name, "granularity": bitmap.Granularity, "persistent": bitmap.Persistent, "disabled": !bitmap.Recording}},
+		{Type: "block-dirty-bitmap-merge", Data: map[string]any{"node": to, "target": bitmap.Name, "bitmaps": []map[string]string{{"node": from, "name": bitmap.Name}}}},
+	}
+}
+
+// carryBitmapsBack replaces the dirty bitmaps of the base a top is merged into by the top's, once the caller made them writable.
+func (d *qemu) carryBitmapsBack(monitor *qmp.Monitor, diskName string, top string, base string) ([]string, error) {
+	// Legacy layer names can collide with configured disks, so leave ambiguous chains unchanged.
+	for _, diskNode := range d.diskBlockNodes() {
+		if diskNode != diskName && (diskNode == top || diskNode == base) {
+			d.logger.Warn("Skipping dirty bitmap carry for ambiguous block node names", logger.Ctx{"disk": diskName, "top": top, "base": base, "conflict": diskNode})
+			return nil, nil
+		}
+	}
+
+	topInfo, err := monitor.GetBlockNodeInfo(top)
+	if err != nil {
+		return nil, err
+	}
+
+	baseInfo, err := monitor.GetBlockNodeInfo(base)
+	if err != nil {
+		return nil, err
+	}
+
+	for nodeName, bitmaps := range map[string][]qmp.BlockDirtyInfo{top: topInfo.DirtyBitmaps, base: baseInfo.DirtyBitmaps} {
+		for _, bitmap := range bitmaps {
+			if bitmap.Busy {
+				return nil, fmt.Errorf("Dirty bitmap %q of %q is in use", bitmap.Name, nodeName)
+			}
+		}
+	}
+
+	// Bitmaps the base kept from before it was snapshotted are stale, the top's are the disk's.
+	removals := []qmp.TransactionAction{}
+	for _, bitmap := range sortedBitmaps(baseInfo.DirtyBitmaps) {
+		removals = append(removals, bitmapAction("remove", base, bitmap.Name))
+	}
+
+	if len(removals) > 0 {
+		err = monitor.RunTransaction(removals)
+		if err != nil {
+			return nil, fmt.Errorf("Failed removing dirty bitmaps of %q: %w", base, err)
+		}
+	}
+
+	carried := []string{}
+	actions := []qmp.TransactionAction{}
+	for _, bitmap := range sortedBitmaps(topInfo.DirtyBitmaps) {
+		// An inconsistent bitmap can't be copied, so it goes away with the top.
+		if bitmap.Inconsistent {
+			d.logger.Warn("Dropping inconsistent dirty bitmap", logger.Ctx{"node": top, "bitmap": bitmap.Name})
+			continue
+		}
+
+		actions = append(actions, bitmapCopyActions(bitmap, top, base)...)
+		carried = append(carried, bitmap.Name)
+	}
+
+	if len(actions) > 0 {
+		err = monitor.RunTransaction(actions)
+		if err != nil {
+			return nil, fmt.Errorf("Failed copying dirty bitmaps of %q to %q: %w", top, base, err)
+		}
+	}
+
+	return carried, nil
+}
+
+// removeBitmaps drops the named dirty bitmaps of a block node, logging a failure.
+func (d *qemu) removeBitmaps(monitor *qmp.Monitor, nodeName string, names []string) {
+	if len(names) == 0 {
+		return
+	}
+
+	actions := []qmp.TransactionAction{}
+	for _, name := range names {
+		actions = append(actions, bitmapAction("remove", nodeName, name))
+	}
+
+	err := monitor.RunTransaction(actions)
+	if err != nil {
+		d.logger.Warn("Failed removing copied dirty bitmaps", logger.Ctx{"node": nodeName, "bitmaps": names, "err": err})
+	}
+}
+
 // diskBlockNodes returns the block node names of the instance's disks.
 func (d *qemu) diskBlockNodes() []string {
 	nodes := []string{}
@@ -14797,8 +14939,18 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		return err
 	}
 
+	// The commit base replaces the top, so it takes over the top's dirty bitmaps.
+	var carried []string
+	if snapChildDevName == rootDevName {
+		carried, err = d.carryBitmapsBack(monitor, devName, rootDevName, snapDevName)
+		if err != nil {
+			return err
+		}
+	}
+
 	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName)
 	if err != nil {
+		d.removeBitmaps(monitor, snapDevName, carried)
 		return err
 	}
 

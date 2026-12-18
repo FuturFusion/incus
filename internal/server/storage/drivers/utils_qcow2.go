@@ -1,17 +1,22 @@
 package drivers
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/lxc/incus/v7/internal/linux"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/subprocess"
 )
 
@@ -26,7 +31,9 @@ const Qcow2ConfigVolumeBase = "instance"
 
 // Bitmap represents a dirty bitmap.
 type Bitmap struct {
-	Name string `json:"name"`
+	Name        string   `json:"name"`
+	Granularity int      `json:"granularity"`
+	Flags       []string `json:"flags"`
 }
 
 // FormatData contains format specific data.
@@ -44,11 +51,12 @@ type FormatSpecific struct {
 
 // ImageInfo contains information about a qcow2 image.
 type ImageInfo struct {
-	BackingFilename string         `json:"backing-filename"`
-	Format          string         `json:"format"`
-	VirtualSize     int            `json:"virtual-size"`
-	ClusterSize     int            `json:"cluster-size"`
-	FormatSpecific  FormatSpecific `json:"format-specific"`
+	BackingFilename     string         `json:"backing-filename"`
+	FullBackingFilename string         `json:"full-backing-filename"`
+	Format              string         `json:"format"`
+	VirtualSize         int            `json:"virtual-size"`
+	ClusterSize         int            `json:"cluster-size"`
+	FormatSpecific      FormatSpecific `json:"format-specific"`
 }
 
 // Qcow2Create creates a qcow2-formatted image.
@@ -157,11 +165,71 @@ func Qcow2Flatten(path string) error {
 	return nil
 }
 
-// Qcow2Commit commits changes from a qcow2 image to its immediate backing file.
+// Qcow2Commit commits changes from a qcow2 image to its immediate backing file, which takes over the image's dirty bitmaps.
 func Qcow2Commit(path string) error {
-	_, err := subprocess.RunCommand("qemu-img", "commit", "-f", "qcow2", path)
+	imgInfo, err := Qcow2Info(path)
 	if err != nil {
 		return err
+	}
+
+	backingPath := cmp.Or(imgInfo.FullBackingFilename, imgInfo.BackingFilename)
+	attempted := []string{}
+
+	// The copies must go again when the backing file doesn't take over the image after all.
+	cleanup := func(err error) error {
+		for _, name := range attempted {
+			_, removeErr := subprocess.RunCommand("qemu-img", "bitmap", "--remove", "-f", "qcow2", backingPath, name)
+			if removeErr != nil {
+				logger.Warn("Failed removing copied dirty bitmap", logger.Ctx{"path": backingPath, "bitmap": name, "err": removeErr})
+			}
+		}
+
+		return err
+	}
+
+	bitmaps := slices.SortedFunc(slices.Values(imgInfo.FormatSpecific.Data.Bitmaps), func(a Bitmap, b Bitmap) int { return strings.Compare(a.Name, b.Name) })
+	if len(bitmaps) > 0 {
+		backingInfo, err := Qcow2Info(backingPath)
+		if err != nil {
+			return err
+		}
+
+		for _, bitmap := range bitmaps {
+			// The image's bitmap replaces a stale one of the same name.
+			if slices.ContainsFunc(backingInfo.FormatSpecific.Data.Bitmaps, func(b Bitmap) bool { return b.Name == bitmap.Name }) {
+				_, err = subprocess.RunCommand("qemu-img", "bitmap", "--remove", "-f", "qcow2", backingPath, bitmap.Name)
+				if err != nil {
+					return cleanup(fmt.Errorf("Failed removing dirty bitmap %q of %q: %w", bitmap.Name, backingPath, err))
+				}
+			}
+
+			// An inconsistent bitmap can't be copied.
+			if slices.Contains(bitmap.Flags, "in-use") {
+				continue
+			}
+
+			args := []string{"bitmap", "--add"}
+			if bitmap.Granularity > 0 {
+				args = append(args, "-g", strconv.Itoa(bitmap.Granularity))
+			}
+
+			if !slices.Contains(bitmap.Flags, "auto") {
+				args = append(args, "--disable")
+			}
+
+			args = append(args, "--merge", bitmap.Name, "-b", path, "-F", "qcow2", "-f", "qcow2", backingPath, bitmap.Name)
+
+			attempted = append(attempted, bitmap.Name)
+			_, err = subprocess.RunCommand("qemu-img", args...)
+			if err != nil {
+				return cleanup(fmt.Errorf("Failed copying dirty bitmap %q to %q: %w", bitmap.Name, backingPath, err))
+			}
+		}
+	}
+
+	_, err = subprocess.RunCommand("qemu-img", "commit", "-f", "qcow2", path)
+	if err != nil {
+		return cleanup(err)
 	}
 
 	return nil

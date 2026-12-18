@@ -44,7 +44,7 @@ func newIssue60CommitFixture(t *testing.T) (*qemu, *bug107Monitor, []*bug107Node
 	return d, model, chain
 }
 
-// assertIssue60Commit checks the single repair, commit, completion and removal of an overlay merged into base.
+// assertIssue60Commit checks the single repair (none for nil options), commit, completion and removal of an overlay merged into base.
 func assertIssue60Commit(t *testing.T, model *bug107Monitor, overlay string, base string, options []map[string]any, before string) {
 	t.Helper()
 
@@ -62,7 +62,11 @@ func assertIssue60Commit(t *testing.T, model *bug107Monitor, overlay string, bas
 	}
 
 	reopens := bug107Commands(model.commands, "blockdev-reopen")
-	if len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, options) {
+	if options == nil && len(reopens) != 0 {
+		t.Fatalf("Reopens = %#v, want none", reopens)
+	}
+
+	if options != nil && (len(reopens) != 1 || !reflect.DeepEqual(reopens[0].Arguments.Options, options)) {
 		t.Fatalf("Reopens = %#v, want one reopen with %#v", reopens, options)
 	}
 
@@ -93,6 +97,10 @@ func assertIssue60Commit(t *testing.T, model *bug107Monitor, overlay string, bas
 
 	if beforeIndex < 0 || reopenIndex >= beforeIndex {
 		t.Errorf("Reopen at %d must precede %s at %d", reopenIndex, before, beforeIndex)
+	}
+
+	if options == nil && reopenIndex >= 0 {
+		t.Errorf("Unexpected reopen at %d", reopenIndex)
 	}
 
 	if completeIndex <= commitIndex || deleteIndex <= completeIndex {
@@ -327,7 +335,6 @@ func TestIssue60SnapshotRollbackCommitBase(t *testing.T) {
 		t.Fatalf("Snapshot error = %v, want injected backing file failure", err)
 	}
 
-	options := bug107Options(base.name, base.protocol, "")
-	options["backing"] = root
-	assertIssue60Commit(t, model, overlay, base.name, []map[string]any{options}, "block-commit")
+	// The snapshot moved the old top's bitmap to the overlay, so there is nothing to repair before merging it back.
+	assertIssue60Commit(t, model, overlay, base.name, nil, "block-commit")
 }
