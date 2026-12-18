@@ -2629,7 +2629,8 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		}
 	}
 
-	if !isRemoteClusterMove {
+	// Only clean up the root volume when this migration created it.
+	if !args.Refresh && !isRemoteClusterMove {
 		reverter.Add(func() { _ = b.DeleteInstance(inst, op) })
 	}
 
@@ -11089,6 +11090,7 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 	defer reverter.Fail()
 
 	createdVolumes := []localMigration.DependentVolumeArgs{}
+	createdSnapshots := []localMigration.DependentVolumeArgs{}
 	cleanup := func() {
 		for _, vol := range createdVolumes {
 			diskPool, err := LoadByName(b.state, vol.Pool)
@@ -11097,6 +11099,15 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			}
 
 			_ = diskPool.DeleteCustomVolume(storageProjectName, vol.Name, nil)
+		}
+
+		for _, snap := range createdSnapshots {
+			diskPool, err := LoadByName(b.state, snap.Pool)
+			if err != nil {
+				continue
+			}
+
+			_ = diskPool.DeleteCustomVolumeSnapshot(storageProjectName, snap.Name, nil)
 		}
 	}
 
@@ -11158,12 +11169,30 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			VolumeSize:         dependentVol.VolumeSize,
 		}
 
+		// Only clean up dependent volumes that didn't exist before the receive.
+		_, err = VolumeDBGet(diskPool, storageProjectName, dependentVol.Name, drivers.VolumeTypeCustom)
+		if err != nil && !response.IsNotFoundError(err) {
+			return nil, err
+		}
+
+		volumeExists := err == nil
+
 		err = diskPool.CreateCustomVolumeFromMigration(storageProjectName, conn, volumeArgs, op)
 		if err != nil {
 			return nil, err
 		}
 
-		createdVolumes = append(createdVolumes, dependentVol)
+		if !volumeExists {
+			createdVolumes = append(createdVolumes, dependentVol)
+		} else {
+			// A successful receive created every snapshot in the filtered list.
+			for _, snap := range snapshots {
+				createdSnapshots = append(createdSnapshots, localMigration.DependentVolumeArgs{
+					Name: drivers.GetSnapshotVolumeName(dependentVol.Name, snap.GetName()),
+					Pool: dependentVol.Pool,
+				})
+			}
+		}
 	}
 
 	reverter.Success()
