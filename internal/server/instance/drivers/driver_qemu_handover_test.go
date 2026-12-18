@@ -204,9 +204,32 @@ func TestBug109CrossServerHandOver(t *testing.T) {
 				}
 			}
 
-			mirrored := ""
-			if mode == "move-ephemeral" {
-				mirrored = bug109PausedMirror(t, d)
+			// Every source has a paused state mirror, only one that stays alive here may resume it.
+			mirrored := bug109PausedMirror(t, d)
+
+			// A copied source must resume its state mirror before its guest, keep what it wrote by the guest resume.
+			atResume := ""
+			if mode == "copy" {
+				model.mu.Lock()
+				model.beforeReply = func(command bug107Command) bool {
+					if command.Execute != "cont" {
+						return true
+					}
+
+					data, err := os.ReadFile(mirrored)
+					state := string(data)
+					if err != nil {
+						state = err.Error()
+					}
+
+					model.mu.Lock()
+					atResume = state
+					model.mu.Unlock()
+
+					return true
+				}
+
+				model.mu.Unlock()
 			}
 
 			source, target := net.Pipe()
@@ -239,6 +262,12 @@ func TestBug109CrossServerHandOver(t *testing.T) {
 					t.Errorf("Moved source: %d resumes, %d stops, committed %t; want it stopped and never resumed", conts, quits, committed)
 				}
 
+				// The fixture doesn't run the stop hook, so any write here came from a resume at the hand-over.
+				_, err := os.ReadFile(mirrored)
+				if !os.IsNotExist(err) {
+					t.Errorf("Moved source resumed its state mirror at the hand-over: %v", err)
+				}
+
 			case "move-ephemeral":
 				if conts != 0 || quits != 0 || !committed {
 					t.Errorf("Moved ephemeral source: %d resumes, %d stops, committed %t; want it kept paused", conts, quits, committed)
@@ -258,6 +287,153 @@ func TestBug109CrossServerHandOver(t *testing.T) {
 				if conts != 1 || quits != 0 || committed {
 					t.Errorf("Copied source: %d resumes, %d stops, committed %t; want it resumed", conts, quits, committed)
 				}
+
+				// The guest keeps running here, so its state must keep reaching its own volume.
+				data, err := os.ReadFile(mirrored)
+				if err != nil || string(data) != "after pause" {
+					t.Errorf("Copied source didn't resume its own state mirror: %q, %v", data, err)
+				}
+
+				model.mu.Lock()
+				state := atResume
+				model.mu.Unlock()
+
+				if state != "after pause" {
+					t.Errorf("Copied source resumed its guest before its state mirror, which held %q then", state)
+				}
+
+				// Changes made after the hand-over must keep reaching the instance volume.
+				err = os.WriteFile(filepath.Join(d.RunPath(), "bug109", "state"), []byte("after copy"), 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				deadline := time.Now().Add(10 * time.Second)
+				for {
+					data, err = os.ReadFile(mirrored)
+					if err == nil && string(data) == "after copy" {
+						break
+					}
+
+					if time.Now().After(deadline) {
+						t.Fatalf("Copied source didn't mirror its later state: %q, %v", data, err)
+					}
+
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+		})
+	}
+}
+
+// TestIssue508StateSaveCapabilities checks that a state save never inherits the switchover pause of a live migration.
+func TestIssue508StateSaveCapabilities(t *testing.T) {
+	bug107FakeQemuImg(t)
+
+	for _, mode := range []string{"fresh", "after-copy", "capability-rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			d, model := newBug109Fixture(t)
+
+			if mode == "after-copy" {
+				called, err := bug109Prime(t, d, `{"Live":true,"Move":false}`)
+				if !called || !errors.Is(err, errBug109Primed) {
+					t.Fatalf("Priming the migration send returned %v (connection requested: %t)", err, called)
+				}
+
+				source, target := net.Pipe()
+				t.Cleanup(func() {
+					_ = source.Close()
+					_ = target.Close()
+				})
+
+				err = target.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				go func() { _, _ = target.Write([]byte("NBDMAGIC")) }()
+
+				pool := &bug107Pool{check: func() error { return nil }}
+				committed := false
+				err = bug109Run(t, d, model, func() error {
+					return d.migrateSendLive(context.Background(), pool, "", "", 64*1024*1024, source, bug109Discard{}, nil, &localMigration.VolumeSourceArgs{}, false, &committed)
+				})
+				if err != nil {
+					t.Fatalf("Live copy failed: %v", err)
+				}
+			}
+
+			// The fake completes the save whatever its capabilities, so an inherited pause fails a check rather than hanging.
+			rejected := errors.New("Injected issue 508 capability rejection")
+			model.mu.Lock()
+			before := len(model.migrations)
+			livePause := before > 0 && model.migrations[0].capabilities["pause-before-switchover"]
+			model.migration = ""
+			model.status = "running"
+			if mode == "capability-rejected" {
+				model.fail["migrate-set-capabilities"] = rejected
+			}
+
+			model.beforeReply = func(command bug107Command) bool {
+				model.mu.Lock()
+				defer model.mu.Unlock()
+
+				switch command.Execute {
+				case "migrate-set-capabilities":
+					// Only the first capability change of the save is refused.
+					delete(model.fail, "migrate-set-capabilities")
+				case "migrate":
+					model.migration = "completed"
+					model.status = "postmigrate"
+				}
+
+				return true
+			}
+
+			model.mu.Unlock()
+
+			// The live copy itself still needs the pause for its hand-over.
+			if mode == "after-copy" && (before != 1 || !livePause) {
+				t.Fatalf("Live copy ran %d migrations, the first with switchover pause %t; want one with the pause", before, livePause)
+			}
+
+			monitor, err := d.qmpConnect()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			saved := make(chan error, 1)
+			go func() { saved <- d.saveState(monitor) }()
+
+			select {
+			case err = <-saved:
+			case <-time.After(10 * time.Second):
+				t.Error("The state save didn't return")
+
+				// The monitor disconnect ends the wait.
+				monitor.Disconnect()
+				select {
+				case err = <-saved:
+				case <-time.After(10 * time.Second):
+					t.Fatal("The state save didn't return after the monitor disconnect")
+				}
+			}
+
+			model.mu.Lock()
+			saves := len(model.migrations) - before
+			savePause := saves > 0 && model.migrations[len(model.migrations)-1].capabilities["pause-before-switchover"]
+			model.mu.Unlock()
+
+			if mode == "capability-rejected" {
+				if err == nil || !strings.Contains(err.Error(), rejected.Error()) || saves != 0 {
+					t.Errorf("Save after a refused capability change returned %v with %d migrations; want the refusal and none", err, saves)
+				}
+
+				return
+			}
+
+			if err != nil || saves != 1 || savePause {
+				t.Errorf("State save returned %v with %d migrations, switchover pause %t; want one completed save without the pause", err, saves, savePause)
 			}
 		})
 	}

@@ -1867,8 +1867,14 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 	d.logger.Debug("Stateful checkpoint starting", logger.Ctx{"target": statePath})
 	defer d.logger.Debug("Stateful checkpoint finished", logger.Ctx{"target": statePath})
 
+	// A live migration may leave its switchover pause on, but nothing continues a local state save past it.
+	err := monitor.MigrateSetCapabilities(map[string]bool{"pause-before-switchover": false})
+	if err != nil {
+		return fmt.Errorf("Failed setting migration capabilities: %w", err)
+	}
+
 	// The restore needs the exact vCPUs the state is taken with.
-	err := d.saveCPUCount(monitor)
+	err = d.saveCPUCount(monitor)
 	if err != nil {
 		return err
 	}
@@ -12504,6 +12510,12 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return err
 		}
 	} else {
+		// Resume the source's state mirrors before resuming the guest.
+		err = mirror.Resume(d.RunPath())
+		if err != nil {
+			d.logger.Warn("Failed resuming the local instance state mirror", logger.Ctx{"err": err})
+		}
+
 		// Resume guest.
 		err = monitor.Start()
 		if err != nil {
