@@ -900,6 +900,9 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 			createArgs.RootfsName = image.Filename
 		}
 
+		// Servers with the "image_import_alias" extension create the aliases from the upload headers.
+		serverCreatesAliases := r.HasExtension("image_import_alias")
+
 		rop := remoteOperation{
 			chDone: make(chan bool),
 		}
@@ -909,21 +912,26 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 
 			op, err := r.CreateImage(imagePost, createArgs)
 			if err != nil {
-				rop.err = remoteOperationError("Failed to copy image", nil)
+				rop.err = fmt.Errorf("Failed to copy image: %w", err)
 				return
 			}
 
 			rop.handlerLock.Lock()
 			rop.targetOp = op
-			rop.handlerLock.Unlock()
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
 
+			rop.handlerLock.Unlock()
+
 			err = rop.targetOp.Wait()
 			if err != nil {
-				rop.err = remoteOperationError("Failed to copy image", nil)
+				rop.err = fmt.Errorf("Failed to copy image: %w", err)
+				return
+			}
+
+			if serverCreatesAliases {
 				return
 			}
 
@@ -935,7 +943,7 @@ func (r *ProtocolIncus) CopyImage(source ImageServer, image api.Image, args *Ima
 
 				err := r.CreateImageAlias(alias)
 				if err != nil {
-					rop.err = remoteOperationError("Failed to add alias", nil)
+					rop.err = fmt.Errorf("Failed to add alias: %w", err)
 					return
 				}
 			}

@@ -1,10 +1,15 @@
 package incus
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"sync"
 	"testing"
@@ -46,6 +51,19 @@ type fakeDaemon struct {
 
 	cancelled chan string
 	stop      chan struct{}
+
+	// Image copies: the served image, the upload behaviour, the requests received and the test gates.
+	image         []byte
+	legacy        bool
+	uploadAliases []string
+	aliasPosts    []api.ImageAliasesPost
+	aliases       map[string]bool
+	events        []*websocket.Conn
+
+	uploadGate  chan struct{}
+	refreshGate chan struct{}
+	refreshing  chan struct{}
+	refreshOnce sync.Once
 }
 
 // newFakeDaemon starts a fake daemon (refusing to start operations if failPost is set) and connects a client to it.
@@ -60,6 +78,7 @@ func newFakeDaemon(t *testing.T, name string, failPost bool) *fakeDaemon {
 		replied:   make(chan struct{}),
 		cancelled: make(chan string, 10),
 		stop:      make(chan struct{}),
+		aliases:   make(map[string]bool),
 	}
 
 	mux := http.NewServeMux()
@@ -68,19 +87,30 @@ func newFakeDaemon(t *testing.T, name string, failPost bool) *fakeDaemon {
 	mux.HandleFunc("GET /1.0/operations/{id}/wait", d.waitOperation)
 	mux.HandleFunc("GET /1.0/operations/{id}/websocket", d.connectOperation)
 	mux.HandleFunc("DELETE /1.0/operations/{id}", d.cancelOperation)
+	mux.HandleFunc("GET /1.0/images/{fingerprint}/export", d.exportImage)
+	mux.HandleFunc("POST /1.0/images", d.uploadImage)
+	mux.HandleFunc("POST /1.0/images/aliases", d.createImageAlias)
+	mux.HandleFunc("GET /1.0/events", d.connectEvents)
+	mux.HandleFunc("GET /1.0/operations/{id}", d.getOperation)
 
 	srv := httptest.NewTLSServer(mux)
 
 	t.Cleanup(func() {
 		close(d.stop)
 
+		if d.client != nil {
+			d.client.Disconnect()
+		}
+
 		d.mu.Lock()
-		for _, conn := range d.conns {
+		conns := append(slices.Clone(d.conns), d.events...)
+		d.mu.Unlock()
+
+		for _, conn := range conns {
 			_ = conn.Close()
 		}
 
-		d.mu.Unlock()
-
+		srv.CloseClientConnections()
 		srv.Close()
 	})
 
@@ -102,9 +132,14 @@ func (d *fakeDaemon) finish(result string) {
 	d.finishOnce.Do(func() {
 		d.mu.Lock()
 		d.result = result
+		close(d.released)
+		events := slices.Clone(d.events)
+		op := d.imageOperationLocked()
 		d.mu.Unlock()
 
-		close(d.released)
+		for _, conn := range events {
+			d.sendImageEvent(conn, op)
+		}
 	})
 }
 
@@ -219,6 +254,245 @@ func (d *fakeDaemon) cancelOperation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d.writeMetadata(w, map[string]any{})
+}
+
+// imageOperationLocked snapshots the image operation while d.mu is held.
+func (d *fakeDaemon) imageOperationLocked() api.Operation {
+	op := api.Operation{
+		ID:         d.opID,
+		Class:      api.OperationClassTask,
+		Status:     api.Running.String(),
+		StatusCode: api.Running,
+	}
+
+	select {
+	case <-d.released:
+		op.Status = api.Success.String()
+		op.StatusCode = api.Success
+		if d.result != "" {
+			op.Status = api.Failure.String()
+			op.StatusCode = api.Failure
+			op.Err = d.result
+		}
+
+	default:
+	}
+
+	return op
+}
+
+// sendImageEvent sends a terminal snapshot without holding d.mu.
+func (d *fakeDaemon) sendImageEvent(conn *websocket.Conn, op api.Operation) {
+	data, err := json.Marshal(op)
+	if err != nil {
+		return
+	}
+
+	err = conn.SetWriteDeadline(time.Now().Add(copyTimeout))
+	if err != nil {
+		return
+	}
+
+	_ = conn.WriteJSON(api.Event{Type: "operation", Metadata: data})
+}
+
+// exportImage serves the image of the daemon as a unified image.
+func (d *fakeDaemon) exportImage(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	data := slices.Clone(d.image)
+	d.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=image.tar.xz")
+	_, _ = w.Write(data)
+}
+
+// uploadImage starts the import of an uploaded image, creating its aliases from the upload unless the daemon is legacy.
+func (d *fakeDaemon) uploadImage(w http.ResponseWriter, r *http.Request) {
+	_, err := io.Copy(io.Discard, r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if d.failPost {
+		d.writeResponse(w, http.StatusInternalServerError, api.Response{Type: api.ErrorResponse, Code: http.StatusInternalServerError, Error: "Transfer refused"})
+		return
+	}
+
+	values, err := url.ParseQuery(r.Header.Get("X-Incus-aliases"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	d.mu.Lock()
+	d.uploadAliases = values["alias"]
+	if !d.legacy {
+		for _, name := range d.uploadAliases {
+			d.aliases[name] = true
+		}
+	}
+
+	d.opID = d.name + "-op"
+	id := d.opID
+	gate := d.uploadGate
+	d.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-d.stop:
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	op := api.Operation{
+		ID:         id,
+		Class:      api.OperationClassTask,
+		Status:     api.Running.String(),
+		StatusCode: api.Running,
+	}
+
+	data, _ := json.Marshal(op)
+	d.writeResponse(w, http.StatusAccepted, api.Response{Type: api.AsyncResponse, Status: api.OperationCreated.String(), StatusCode: int(api.OperationCreated), Operation: "/1.0/operations/" + id, Metadata: data})
+}
+
+// createImageAlias creates an image alias, refusing a name that already exists.
+func (d *fakeDaemon) createImageAlias(w http.ResponseWriter, r *http.Request) {
+	alias := api.ImageAliasesPost{}
+	err := json.NewDecoder(r.Body).Decode(&alias)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	d.mu.Lock()
+	d.aliasPosts = append(d.aliasPosts, alias)
+	exists := d.aliases[alias.Name]
+	if !exists {
+		d.aliases[alias.Name] = true
+	}
+
+	d.mu.Unlock()
+
+	if exists {
+		d.writeResponse(w, http.StatusConflict, api.Response{Type: api.ErrorResponse, Code: http.StatusConflict, Error: fmt.Sprintf("Alias %q already exists", alias.Name)})
+		return
+	}
+
+	d.writeMetadata(w, map[string]any{})
+}
+
+// connectEvents accepts an events connection, sending the result at once if the operation already finished.
+func (d *fakeDaemon) connectEvents(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	d.mu.Lock()
+	select {
+	case <-d.stop:
+		d.mu.Unlock()
+		_ = conn.Close()
+		return
+	default:
+	}
+
+	d.events = append(d.events, conn)
+	op := d.imageOperationLocked()
+	d.mu.Unlock()
+
+	if op.StatusCode.IsFinal() {
+		d.sendImageEvent(conn, op)
+	}
+}
+
+// getOperation answers the state of the operation, holding the first request while the refresh gate is set.
+func (d *fakeDaemon) getOperation(w http.ResponseWriter, r *http.Request) {
+	d.waitingOnce.Do(func() { close(d.waiting) })
+
+	first := false
+	d.refreshOnce.Do(func() { first = true })
+
+	d.mu.Lock()
+	gate := d.refreshGate
+	refreshing := d.refreshing
+	d.mu.Unlock()
+
+	if first && gate != nil {
+		close(refreshing)
+
+		select {
+		case <-gate:
+		case <-d.stop:
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	d.mu.Lock()
+	op := d.imageOperationLocked()
+	d.mu.Unlock()
+
+	d.writeMetadata(w, op)
+}
+
+// setServer configures the cached server identity and capabilities before a copy starts.
+func (d *fakeDaemon) setServer(name string, extensions ...string) {
+	server := &api.Server{}
+	server.APIExtensions = extensions
+	server.Environment.ServerName = name
+	d.client.server = server
+}
+
+// startImageRelay starts a copy with a fingerprint matching the exported bytes.
+func startImageRelay(t *testing.T, source *fakeDaemon, target *fakeDaemon, aliases []api.ImageAlias, args ImageCopyArgs) (RemoteOperation, string) {
+	t.Helper()
+
+	data := []byte("issue-76 image")
+	source.mu.Lock()
+	source.image = data
+	source.mu.Unlock()
+
+	digest := sha256.Sum256(data)
+	fingerprint := fmt.Sprintf("%x", digest)
+	img := api.Image{
+		Aliases:     aliases,
+		Filename:    "image.tar.xz",
+		Fingerprint: fingerprint,
+		Type:        "container",
+	}
+
+	args.Mode = "relay"
+
+	type result struct {
+		rop RemoteOperation
+		err error
+	}
+
+	results := make(chan result, 1)
+	go func() {
+		rop, err := target.client.CopyImage(source.client, img, &args)
+		results <- result{rop: rop, err: err}
+	}()
+
+	select {
+	case res := <-results:
+		require.NoError(t, res.err)
+		require.NotNil(t, res.rop)
+		return res.rop, fingerprint
+	case <-time.After(copyTimeout):
+		t.Fatal("CopyImage did not return")
+	}
+
+	return nil, ""
 }
 
 // copyTest is a copy between two servers through one of the client functions.
@@ -606,4 +880,238 @@ func TestTryCreateInstanceWithoutPeer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCopyImageRelayErrors checks that each asynchronous failure reaches the caller.
+func TestCopyImageRelayErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		failPost  bool
+		legacy    bool
+		aliases   []api.ImageAlias
+		result    string
+		wantError string
+		status    int
+	}{
+		{
+			name:      "upload-rejected",
+			failPost:  true,
+			wantError: "Failed to copy image: Transfer refused",
+			status:    http.StatusInternalServerError,
+		},
+		{
+			name:      "operation-fails",
+			aliases:   []api.ImageAlias{{Name: "occupied-upload"}},
+			result:    "Alias already exists: occupied-upload",
+			wantError: "Failed to copy image: Alias already exists: occupied-upload",
+		},
+		{
+			name:      "legacy-alias-conflict",
+			legacy:    true,
+			aliases:   []api.ImageAlias{{Name: "occupied-legacy"}, {Name: "second"}},
+			wantError: "Failed to add alias: Alias \"occupied-legacy\" already exists",
+			status:    http.StatusConflict,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			source := newFakeDaemon(t, "source", false)
+			target := newFakeDaemon(t, "target", test.failPost)
+
+			target.mu.Lock()
+			target.legacy = test.legacy
+			if test.legacy {
+				target.aliases["occupied-legacy"] = true
+			}
+
+			target.mu.Unlock()
+
+			extensions := []string{"image_create_aliases"}
+			if !test.legacy {
+				extensions = append(extensions, "image_import_alias")
+			}
+
+			target.setServer("target", extensions...)
+
+			rop, fingerprint := startImageRelay(t, source, target, nil, ImageCopyArgs{Aliases: test.aliases})
+			done := waitRemote(rop)
+			if !test.failPost {
+				requireClosed(t, target.waiting)
+				target.finish(test.result)
+			}
+
+			err := requireDone(t, done)
+			require.EqualError(t, err, test.wantError)
+			if test.status != 0 {
+				require.True(t, api.StatusErrorCheck(err, test.status))
+			} else {
+				cause := errors.Unwrap(err)
+				require.NotNil(t, cause)
+				require.EqualError(t, cause, test.result)
+			}
+
+			target.mu.Lock()
+			posts := slices.Clone(target.aliasPosts)
+			target.mu.Unlock()
+
+			if test.legacy {
+				require.Len(t, posts, 1)
+				require.Equal(t, "occupied-legacy", posts[0].Name)
+				require.Equal(t, fingerprint, posts[0].Target)
+			} else {
+				require.Empty(t, posts)
+			}
+		})
+	}
+}
+
+// TestCopyImageRelayAliases checks alias handling on current and legacy servers.
+func TestCopyImageRelayAliases(t *testing.T) {
+	tests := []struct {
+		name    string
+		legacy  bool
+		aliases bool
+	}{
+		{name: "no-aliases"},
+		{name: "import-alias", aliases: true},
+		{name: "legacy-aliases", legacy: true, aliases: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			source := newFakeDaemon(t, "source", false)
+			target := newFakeDaemon(t, "target", false)
+
+			target.mu.Lock()
+			target.legacy = test.legacy
+			target.mu.Unlock()
+
+			extensions := []string{"image_create_aliases"}
+			if !test.legacy {
+				extensions = append(extensions, "image_import_alias")
+			}
+
+			target.setServer("target", extensions...)
+
+			var sourceAliases []api.ImageAlias
+			var wantAliases []string
+			args := ImageCopyArgs{}
+			if test.aliases {
+				sourceAliases = []api.ImageAlias{{Name: "src-alias"}}
+				wantAliases = []string{"src-alias", "extra-alias"}
+				args.CopyAliases = true
+				args.Aliases = []api.ImageAlias{{Name: "extra-alias"}}
+			}
+
+			rop, fingerprint := startImageRelay(t, source, target, sourceAliases, args)
+			done := waitRemote(rop)
+			requireClosed(t, target.waiting)
+			requirePending(t, done)
+			target.finish("")
+			require.NoError(t, requireDone(t, done))
+
+			target.mu.Lock()
+			uploadAliases := slices.Clone(target.uploadAliases)
+			posts := slices.Clone(target.aliasPosts)
+			target.mu.Unlock()
+
+			require.Equal(t, wantAliases, uploadAliases)
+			if !test.legacy {
+				require.Empty(t, posts)
+				return
+			}
+
+			require.Len(t, posts, len(wantAliases))
+			for i, alias := range posts {
+				require.Equal(t, wantAliases[i], alias.Name)
+				require.Equal(t, fingerprint, alias.Target)
+			}
+		})
+	}
+}
+
+// TestCopyImageRelayHandlers checks forwarding before, during and after target publication.
+func TestCopyImageRelayHandlers(t *testing.T) {
+	source := newFakeDaemon(t, "source", false)
+	target := newFakeDaemon(t, "target", false)
+	target.setServer("target", "image_create_aliases", "image_import_alias")
+
+	uploadGate := make(chan struct{})
+	refreshGate := make(chan struct{})
+	refreshing := make(chan struct{})
+	target.mu.Lock()
+	target.uploadGate = uploadGate
+	target.refreshGate = refreshGate
+	target.refreshing = refreshing
+	target.mu.Unlock()
+
+	rop, _ := startImageRelay(t, source, target, nil, ImageCopyArgs{})
+
+	const marker = "relay-handler-marker"
+
+	counts := [3]int{}
+	handler := func(index int) func(api.Operation) {
+		return func(event api.Operation) {
+			if event.Description == marker {
+				counts[index]++
+			}
+		}
+	}
+
+	_, err := rop.AddHandler(handler(0))
+	require.NoError(t, err)
+
+	close(uploadGate)
+	requireClosed(t, refreshing)
+
+	remote, ok := rop.(*remoteOperation)
+	require.True(t, ok)
+
+	locked := remote.handlerLock.TryLock()
+	if locked {
+		remote.handlerLock.Unlock()
+		t.Error("Target publication and handler replay must hold the wrapper lock")
+	}
+
+	overlapStarted := make(chan struct{})
+	overlapDone := make(chan error, 1)
+	go func() {
+		close(overlapStarted)
+		_, err := rop.AddHandler(handler(1))
+		overlapDone <- err
+	}()
+
+	requireClosed(t, overlapStarted)
+	requirePending(t, overlapDone)
+
+	close(refreshGate)
+	require.NoError(t, requireDone(t, overlapDone))
+
+	_, err = rop.AddHandler(handler(2))
+	require.NoError(t, err)
+
+	target.finish("")
+	require.NoError(t, requireDone(t, waitRemote(rop)))
+
+	remote.handlerLock.Lock()
+	targetOp := remote.targetOp
+	remote.handlerLock.Unlock()
+
+	op, ok := targetOp.(*operation)
+	require.True(t, ok)
+
+	op.handlerLock.Lock()
+	handlers := slices.Clone(op.handlers)
+	id := op.ID
+	op.handlerLock.Unlock()
+
+	data, err := json.Marshal(api.Operation{ID: id, Description: marker})
+	require.NoError(t, err)
+
+	for _, entry := range handlers {
+		entry.function(api.Event{Type: "operation", Metadata: data})
+	}
+
+	require.Equal(t, [3]int{1, 1, 1}, counts)
 }
