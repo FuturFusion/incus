@@ -117,6 +117,9 @@ type Operation struct {
 	// Objects the operation's permission is checked on, as resolved by its creator.
 	permissionObjects []auth.Object
 
+	// An entitlement the periodic access recheck accepts when the operation's own is denied.
+	recheckFallback auth.Entitlement
+
 	// Those functions are called at various points in the Operation lifecycle
 	onRun     func(*Operation) error
 	onCancel  func(*Operation) error
@@ -853,6 +856,22 @@ func (op *Operation) Permission() (auth.ObjectType, auth.Entitlement) {
 // PermissionObjects returns the objects the operation's permission is checked on, as given by its creator.
 func (op *Operation) PermissionObjects() []auth.Object {
 	return op.permissionObjects
+}
+
+// SetRecheckFallback sets an entitlement the periodic access recheck accepts when the operation's own is denied.
+func (op *Operation) SetRecheckFallback(entitlement auth.Entitlement) {
+	op.lock.Lock()
+	defer op.lock.Unlock()
+
+	op.recheckFallback = entitlement
+}
+
+// RecheckFallback returns the entitlement the periodic access recheck accepts when the operation's own is denied.
+func (op *Operation) RecheckFallback() auth.Entitlement {
+	op.lock.Lock()
+	defer op.lock.Unlock()
+
+	return op.recheckFallback
 }
 
 // Project returns the operation project.

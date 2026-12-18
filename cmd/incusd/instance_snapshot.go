@@ -13,6 +13,7 @@ import (
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
 	"github.com/lxc/incus/v7/internal/jmap"
+	"github.com/lxc/incus/v7/internal/server/auth"
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
@@ -795,6 +796,11 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 		op, err := operations.OperationCreate(s, snapInst.Project().Name, operations.OperationClassWebsocket, operationtype.SnapshotTransfer, resources, ws.Metadata(), run, ws.Cancel, ws.Connect, r)
 		if err != nil {
 			return response.InternalError(err)
+		}
+
+		// A member's stateless pull for a copy keeps running while its requestor may still view the parent.
+		if isInstanceCopySourceExportRequest(r, req, true) {
+			op.SetRecheckFallback(auth.EntitlementCanView)
 		}
 
 		return operations.OperationResponse(op)

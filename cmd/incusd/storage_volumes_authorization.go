@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 
 	"github.com/lxc/incus/v7/internal/server/auth"
@@ -14,9 +13,6 @@ import (
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
 )
-
-// storageVolumeExportBodyLimit bounds how much of a request body the access check reads, as the handlers do.
-const storageVolumeExportBodyLimit = 1024 * 1024
 
 // allowStorageVolumePost returns the access handler of a custom volume or volume snapshot POST.
 // A rename or move needs the mutation entitlement, while the export that a cluster member pulls as the source of a
@@ -46,17 +42,7 @@ func isStorageVolumeCopySourceExport(r *http.Request, snapshot bool) bool {
 		return false
 	}
 
-	original := r.Body
-	if original == nil {
-		return false
-	}
-
-	prefix, err := io.ReadAll(io.LimitReader(original, storageVolumeExportBodyLimit))
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(prefix), original), original}
-
+	prefix, err := readRequestBodyForAuthorization(r)
 	if err != nil {
 		return false
 	}
