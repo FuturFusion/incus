@@ -134,6 +134,8 @@ func TestIssue40NBDPeerHelper(t *testing.T) {
 		t.Skip("NBD peer subprocess only")
 	}
 
+	var wg sync.WaitGroup
+
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		conn, err := net.DialTimeout("unix", scanner.Text(), issue40Timeout)
@@ -150,11 +152,17 @@ func TestIssue40NBDPeerHelper(t *testing.T) {
 		_, err = fmt.Fprintln(os.Stdout, "connected")
 		require.NoError(t, err)
 
-		_, err = io.Copy(io.Discard, conn)
-		_ = conn.Close()
-		require.NoError(t, err)
+		// Serve it while the next one connects, disks with a migration connection each are mirrored at the same time.
+		wg.Go(func() {
+			_, err := io.Copy(io.Discard, conn)
+			_ = conn.Close()
+			if err != nil {
+				t.Errorf("NBD peer connection failed: %v", err)
+			}
+		})
 	}
 
+	wg.Wait()
 	require.NoError(t, scanner.Err())
 }
 

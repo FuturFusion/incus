@@ -15,6 +15,7 @@ import (
 
 	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -78,6 +79,9 @@ func TestMigrationReceiveExportsRootDiskFirst(t *testing.T) {
 
 			d.migrationRootDisk = true
 			d.migrationReceiveCtx = ctx
+
+			// A dependent volume makes the disk receive look up its device once the root disk is done.
+			d.disksToMigrate = []localMigration.DependentVolumeArgs{{Name: "data", Pool: "test"}}
 
 			stopped := make(chan struct{})
 			var stoppedOnce sync.Once
