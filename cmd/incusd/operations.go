@@ -149,8 +149,7 @@ func operationCheckTokenAccess(s *state.State, r *http.Request, op *operations.O
 	return nil
 }
 
-// operationCheckPermission checks the caller against the permission the
-// operation requires on each of its resources.
+// operationCheckPermission checks the caller against the permission the operation requires on each of its resources; nil with no resource URL means nothing was denied, not an allow.
 func operationCheckPermission(s *state.State, r *http.Request, op *operations.Operation) error {
 	objectType, entitlement := op.Permission()
 	if objectType == "" {
@@ -227,6 +226,36 @@ func operationResourceArgs(objectType auth.ObjectType, u api.URL) ([]string, err
 	}
 
 	return pathArgs[:count], nil
+}
+
+// operationHasResourceURLs reports whether the operation lists at least one resource URL.
+func operationHasResourceURLs(op *operations.Operation) bool {
+	for _, urls := range op.Resources() {
+		if len(urls) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// operationRequestorMayView reports whether the requestor may view the operation when no resource check covers it, or when it imports the resource its permission names.
+func operationRequestorMayView(op *operations.Operation) bool {
+	if op.Class() == operations.OperationClassToken {
+		return false
+	}
+
+	objectType, _ := op.Permission()
+	if objectType == "" || !operationHasResourceURLs(op) {
+		return true
+	}
+
+	switch op.Type() {
+	case operationtype.BackupRestore, operationtype.CustomVolumeBackupRestore, operationtype.BucketBackupRestore:
+		return true
+	default:
+		return false
+	}
 }
 
 // operationRequestorTrusted returns false if the operation's TLS requestor is gone from the trust store.
@@ -306,11 +335,11 @@ func operationCheckCancelAccess(s *state.State, r *http.Request, op *operations.
 	}
 
 	objectType, _ := op.Permission()
-	if objectType != "" {
+	if objectType != "" && operationHasResourceURLs(op) {
 		return operationCheckPermission(s, r, op)
 	}
 
-	// Operations without a specific permission can be cancelled by their requestor.
+	// Operations without a specific permission or resource URL can be cancelled by their requestor.
 	if op.IsSameRequestor(r) {
 		return nil
 	}
@@ -323,14 +352,15 @@ func operationCheckCancelAccess(s *state.State, r *http.Request, op *operations.
 	return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanEdit)
 }
 
-// operationCheckViewAccess allows viewing an operation to callers with
-// can_view_operations on its project or with the permission the operation
-// itself requires, so that users scoped to a single resource can follow
-// their own operations.
+// operationCheckViewAccess checks project and resource permissions, with a non-token requestor allowance for imports and operations lacking a resource permission or URL.
 func operationCheckViewAccess(s *state.State, r *http.Request, op *operations.Operation) error {
 	err := operationCheckTokenAccess(s, r, op)
 	if err != nil {
 		return err
+	}
+
+	if operationRequestorMayView(op) && op.IsSameRequestor(r) {
+		return nil
 	}
 
 	projectName := op.Project()
@@ -344,6 +374,12 @@ func operationCheckViewAccess(s *state.State, r *http.Request, op *operations.Op
 	}
 
 	if !api.StatusErrorCheck(err, http.StatusForbidden) {
+		return err
+	}
+
+	// An operation without a permission or resource URL has no resource to grant access through.
+	objectType, _ := op.Permission()
+	if objectType == "" || !operationHasResourceURLs(op) {
 		return err
 	}
 

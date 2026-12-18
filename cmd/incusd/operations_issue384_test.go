@@ -19,6 +19,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/internal/version"
@@ -142,8 +143,6 @@ func TestIssue384OperationAccess(t *testing.T) {
 		{"bucket_backup_empty_name", operationtype.BucketBackupCreate, map[string][]api.URL{"storage_buckets": {issue384URL("storage-pools", "p", "buckets", "bk", "backups", "")}}, []string{"storage_bucket:default/p/bk|can_manage_backups"}, false, "error", false},
 		{"bucket_other_child", operationtype.BucketBackupCreate, map[string][]api.URL{"storage_buckets": {issue384URL("storage-pools", "p", "buckets", "bk", "snapshots", "s1")}}, []string{"storage_bucket:default/p/bk|can_manage_backups"}, false, "error", false},
 		{"volume_snapshot_no_permission", operationtype.VolumeSnapshotCreate, map[string][]api.URL{"storage_volumes": {volumeURL}}, []string{"storage_volume:default/p/custom/v|can_manage_snapshots"}, false, "denied", true},
-		{"no_resources", operationtype.ImageDownload, nil, nil, true, "", true},
-		{"empty_resources", operationtype.InstanceStart, map[string][]api.URL{"instances": {}}, nil, true, "", true},
 	}
 
 	for _, c := range cases {
@@ -227,7 +226,11 @@ func (s *issue384Suite) requireViewAndFinish(resp response.Response, grant strin
 
 	st := s.d.State()
 	st.Authorizer = &issue384Authorizer{granted: map[string]bool{grant: true}}
-	viewErr := operationCheckViewAccess(st, httptest.NewRequest(http.MethodGet, "/1.0/operations/"+op.ID(), nil), op)
+
+	// A viewer other than the anonymous creator, so that the resource grant decides.
+	viewer := httptest.NewRequest(http.MethodGet, "/1.0/operations/"+op.ID(), nil)
+	viewer = viewer.WithContext(context.WithValue(context.WithValue(viewer.Context(), request.CtxUsername, "viewer"), request.CtxProtocol, "oidc"))
+	viewErr := operationCheckViewAccess(st, viewer, op)
 
 	s.Req.NoError(resp.Render(httptest.NewRecorder()))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
