@@ -4294,6 +4294,11 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 			return fmt.Errorf("Failed loading storage pool: %w", err)
 		}
 
+		// Leave shared dependent snapshots to the instance's member when deleting a local root copy.
+		if b.state.ServerClustered && src.Location() != b.state.ServerName && !b.driver.Info().Remote && diskPool.Driver().Info().Remote {
+			return nil
+		}
+
 		storageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
 		if err != nil {
 			return err
