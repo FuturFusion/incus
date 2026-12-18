@@ -172,6 +172,7 @@ type migrationSourceWs struct {
 	clusterMoveSourceName string
 	devices               api.DevicesMap
 	skipDependentVolumes  []string
+	move                  bool // A live move stops the source once its state was handed over.
 
 	pushCertificate  string
 	pushOperationURL string

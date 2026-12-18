@@ -424,6 +424,9 @@ type qemu struct {
 	// Indicates whether this is an inner-cluster or cross-cluster move.
 	migrationClusterMove bool
 
+	// Indicates whether the live migration being sent is a move, the source then never runs again once its state went out.
+	migrationMove bool
+
 	// Keep a reference to the console socket when switching backends, so we can properly cleanup when switching back to a ring buffer.
 	consoleSocket     *net.UnixListener
 	consoleSocketFile *os.File
@@ -1161,6 +1164,12 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 	if err != nil {
 		op.Done(err)
 		return err
+	}
+
+	// A guest whose state went out in a migration must not run again, not even to handle the powerdown.
+	if d.isPostMigrate() {
+		d.logger.Warn("Stopping the instance without resuming it, its state went out in a migration")
+		return d.Stop(false)
 	}
 
 	// The guest's poweroff would discard the guest writes a temporary migration snapshot still holds.
@@ -9766,6 +9775,16 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 		return err
 	}
 
+	// Only a live move hands the guest over for good, a live copy keeps it running here.
+	d.migrationMove = args.Live && args.Move
+
+	// A guest whose state already went out in full must not be handed over a second time.
+	if args.Live && d.isPostMigrate() {
+		err := errors.New("The instance is in QEMU's post-migration state; recover or stop it before another live migration")
+		op.Done(err)
+		return err
+	}
+
 	// A cluster move would hand over storage missing the guest writes a VM process whose stop was refused still holds.
 	if !args.Live && args.ClusterMoveSourceName != "" {
 		err = d.refuseRetainedEphemeralSnapshots()
@@ -10089,8 +10108,11 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 	g, ctx := errgroup.WithContext(migrateCtx)
 
-	// Tracks whether a live cluster move completed the state hand-over to the target.
+	// Tracks whether a live move completed the state hand-over to the target.
 	committed := false
+
+	// Holds the error of a live state transfer whose outcome couldn't be established.
+	var unknownErr error
 
 	// Start control connection monitor.
 	g.Go(func() error {
@@ -10156,6 +10178,10 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 			err = d.migrateSendLive(ctx, pool, args.ClusterMoveSourceName, args.StoragePool, blockSize, filesystemConn, stateConn, stateConnExtra, volSourceArgs, respHeader.GetDirtyBitmaps(), &committed)
 			if err != nil {
+				if errors.Is(err, errMigrationOutcomeUnknown) {
+					unknownErr = err
+				}
+
 				return err
 			}
 		} else {
@@ -10184,33 +10210,45 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 		return nil
 	})
 
-	// Wait for routines to finish and collect first error.
-	{
-		err := g.Wait()
-		if err != nil {
-			if !committed {
-				if migrateCtx.Err() != nil {
-					err = errors.New("Instance stopped during the live migration")
-				}
+	// Wait for routines to finish before reading their result flags.
+	err = g.Wait()
+	return d.finishMigrationSend(op, reverter, err, committed, unknownErr, migrateCtx.Err() != nil)
+}
 
-				// The instance stays here, so its volatile config must be persisted again.
-				d.volatileSetPersistDisable = false
+// finishMigrationSend handles the joined migration result and completes the operation.
+func (d *qemu) finishMigrationSend(op *operationlock.InstanceOperation, reverter *revert.Reverter, err error, committed bool, unknownErr error, cancelled bool) error {
+	if err != nil {
+		if !committed {
+			// The instance stays here, so its volatile config must be persisted again.
+			d.volatileSetPersistDisable = false
 
+			// The target may already run the guest, so neither the guest nor its storage is given back here.
+			if unknownErr != nil {
+				reverter.Success()
+
+				err = fmt.Errorf("The live migration's outcome could not be established. The source instance was left as it is, and this migration will not automatically resume it. After making sure the target does not run the instance, recover the source cold with a forced stop and a start; a forced stop deletes an ephemeral instance: %w", unknownErr)
 				op.Done(err)
 				return err
 			}
 
-			// Post hand-over errors can't undo the migration, rely on the target's own result instead.
-			d.logger.Warn("Ignoring migration error received after hand-over", logger.Ctx{"err": err})
+			if cancelled {
+				err = errors.New("Instance stopped during the live migration")
+			}
+
+			op.Done(err)
+			return err
 		}
 
-		reverter.Success()
-		op.Done(nil)
-
-		d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceMigrated.Event(d, nil))
-
-		return nil
+		// Post hand-over errors can't undo the migration, rely on the target's own result instead.
+		d.logger.Warn("Ignoring migration error received after hand-over", logger.Ctx{"err": err})
 	}
+
+	reverter.Success()
+	op.Done(nil)
+
+	d.state.Events.SendLifecycle(d.project.Name, lifecycle.InstanceMigrated.Event(d, nil))
+
+	return nil
 }
 
 // prepareEphemeralSnapshot sets up an overlay block device suitable for short lived operations.
@@ -10322,6 +10360,23 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 	return snapshotDiskName, blockDevName, removeOverlay, nil
 }
 
+// qemuPostMigrate is QEMU's run state once an outgoing migration completed, its state then went out in full.
+const qemuPostMigrate = "postmigrate"
+
+// errMigrationOutcomeUnknown marks a live state transfer for which QEMU couldn't tell whether it was handed over.
+var errMigrationOutcomeUnknown = errors.New("Live migration outcome unknown")
+
+// isPostMigrate returns whether QEMU reports that the guest's state went out in full in a migration.
+func (d *qemu) isPostMigrate() bool {
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return false
+	}
+
+	status, err := monitor.Status()
+	return err == nil && status == qemuPostMigrate
+}
+
 // resumeGuest resumes a paused guest, leaving a guest that shut down to its stop hook.
 func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 	status, err := monitor.Status()
@@ -10333,6 +10388,12 @@ func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 		return nil
 	}
 
+	// The guest's state went out in full to a migration target, which may run it by now.
+	if status == qemuPostMigrate {
+		d.logger.Warn("Keeping the instance paused, its state was handed over to a migration target")
+		return nil
+	}
+
 	err = monitor.Start()
 	if err != nil {
 		return err
@@ -10341,6 +10402,40 @@ func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
 	d.resyncAgentClock()
 
 	return nil
+}
+
+// settleOutgoingMigration cancels an outgoing migration and returns QEMU's terminal status for it, or "" if it can't be established.
+func (d *qemu) settleOutgoingMigration(monitor *qmp.Monitor, endStateStream func()) string {
+	err := monitor.MigrateCancel()
+	if err != nil {
+		d.logger.Warn("Failed cancelling the state transfer", logger.Ctx{"err": err})
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		status, err := monitor.QueryMigrate()
+		if err == nil && slices.Contains([]string{"completed", "cancelled", "failed"}, status.Status) {
+			return status.Status
+		}
+
+		// Unblock a cancelling single-stream writer without truncating a completed transfer.
+		if err == nil && status.Status == "cancelling" && endStateStream != nil {
+			endStateStream()
+			endStateStream = nil
+		}
+
+		// Monitor timeouts are expected while QEMU switches over, anything else leaves the outcome unknown.
+		if err != nil && !errors.Is(err, qmp.ErrMonitorTimeout) {
+			d.logger.Warn("Failed querying the state transfer", logger.Ctx{"err": err})
+			return ""
+		}
+
+		if time.Now().After(deadline) {
+			return ""
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // mergeEphemeralSnapshot merges an ephemeral snapshot of a disk back into the node it was taken of and removes it.
@@ -11196,6 +11291,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	d.logger.Debug("Stateful migration checkpoint send starting")
 
+	var endStateStream func()
+
 	// Send checkpoint to QEMU process on target. This will pause the guest OS (if not already paused).
 	if len(stateConnExtra) > 0 {
 		cleanup, err := d.saveStateMultifd(monitor, append([]io.ReadWriteCloser{stateConn}, stateConnExtra...))
@@ -11210,8 +11307,13 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			return err
 		}
 
+		var closeRead sync.Once
+		endStateStream = func() {
+			closeRead.Do(func() { _ = pipeRead.Close() })
+		}
+
 		defer func() {
-			_ = pipeRead.Close()
+			endStateStream()
 			_ = pipeWrite.Close()
 		}()
 
@@ -11233,8 +11335,9 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		}
 	})
 
-	// Start monitoring the migration progress.
+	// Start monitoring the migration progress, until the send ends whichever way.
 	chMonitor := make(chan bool, 1)
+	defer close(chMonitor)
 
 	if d.op != nil {
 		go func() {
@@ -11319,26 +11422,43 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 	// Finalize the migration state transfer (the guest OS will remain paused).
 	err = monitor.MigrateContinue("pre-switchover")
 	if err != nil {
-		return fmt.Errorf("Failed continuing state transfer: %w", err)
+		err = fmt.Errorf("Failed continuing state transfer: %w", err)
+	} else {
+		d.logger.Debug("Stateful migration checkpoint send continuing")
+
+		// Wait until the migration state transfer has completed (the guest OS will remain paused).
+		err = monitor.MigrateWait(ctx, "completed")
+		if err != nil {
+			err = fmt.Errorf("Failed waiting for state transfer to reach completed stage: %w", err)
+		}
 	}
 
-	d.logger.Debug("Stateful migration checkpoint send continuing")
-
-	// Wait until the migration state transfer has completed (the guest OS will remain paused).
-	err = monitor.MigrateWait(ctx, "completed")
+	// Past the continue the target may hold the full state, so only QEMU's own outcome tells whether it was handed over.
 	if err != nil {
-		return fmt.Errorf("Failed waiting for state transfer to reach completed stage: %w", err)
+		switch d.settleOutgoingMigration(monitor, endStateStream) {
+		case "completed":
+			d.logger.Warn("State transfer completed despite an error, handing over", logger.Ctx{"err": err})
+		case "cancelled", "failed":
+			return err
+		default:
+			// Neither resume nor merge back: the target may already run the guest.
+			reverter.Success()
+			return fmt.Errorf("%w: %w", errMigrationOutcomeUnknown, err)
+		}
 	}
-
-	close(chMonitor)
 
 	d.logger.Debug("Stateful migration checkpoint send finished")
 
 	// The state hand-over is complete, past this point the migration can no longer be reverted.
 	d.liveMigrationHandedOver()
-	if clusterMoveSourceName != "" {
-		*committed = true
 
+	// A move only runs on the target from now on, later errors are left to the target's own result.
+	move := clusterMoveSourceName != "" || d.migrationMove
+	if move {
+		*committed = true
+	}
+
+	if clusterMoveSourceName != "" {
 		// The target owns the instance state now, none of the local copies may be written back.
 		mirror.Discard(d.RunPath())
 		_ = os.RemoveAll(d.localImageMetadataDir())
@@ -11346,9 +11466,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	reverter.Success()
 
-	if clusterMoveSourceName != "" {
-		// If doing an intra-cluster member move then we will be deleting the instance on the source,
-		// so lets just stop it after migration is completed.
+	if clusterMoveSourceName != "" || (move && !d.IsEphemeral()) {
+		// A moved instance gets deleted on the source, so stop it rather than ever running it here again.
 		err = d.Stop(false)
 		if err != nil {
 			d.logger.Warn("Failed stopping instance after hand-over, forcing stop", logger.Ctx{"err": err})
@@ -11357,6 +11476,20 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 			if err != nil {
 				return fmt.Errorf("Failed stopping instance: %w", err)
 			}
+		}
+	} else if move {
+		// Stopping would delete an ephemeral instance before the target's result is known, it stays paused for the caller's delete.
+		d.logger.Info("Keeping the ephemeral instance paused after its live hand-over")
+
+		// Its volumes are its own, so keep mirroring into them in case it gets resumed.
+		err = mirror.Resume(d.RunPath())
+		if err != nil {
+			d.logger.Warn("Failed resuming the local instance state mirror", logger.Ctx{"err": err})
+		}
+
+		err = monitor.SetAction(map[string]string{"shutdown": "poweroff"})
+		if err != nil {
+			return err
 		}
 	} else {
 		// Resume guest.

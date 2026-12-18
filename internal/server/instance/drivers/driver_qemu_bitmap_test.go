@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,12 @@ type bug107Monitor struct {
 	fail                 map[string]error
 	quit                 chan struct{}
 	beforeReply          func(bug107Command) bool
+
+	// Outgoing migration job, kept apart from the run status (BUG-109).
+	migration         string // Job status reported by query-migrate.
+	migrationContinue string // Job status after migrate-continue, "completed" when empty.
+	migrationCancel   string // Job status after cancelling an unfinished job, "cancelled" when empty.
+	statusCancel      string // Run status after cancelling an unfinished job, "running" when empty.
 }
 
 func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
@@ -352,6 +359,26 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		return map[string]string{"status": "shutdown"}, nil
+	case "migrate":
+		m.migration = "pre-switchover"
+		m.status = "finish-migrate"
+		return map[string]any{}, nil
+	case "migrate-continue":
+		m.migration = cmp.Or(m.migrationContinue, "completed")
+		if m.migration == "completed" {
+			m.status = "postmigrate"
+		}
+
+		return map[string]any{}, nil
+	case "migrate_cancel":
+		if m.migration != "completed" {
+			m.migration = cmp.Or(m.migrationCancel, "cancelled")
+			m.status = cmp.Or(m.statusCancel, "running")
+		}
+
+		return map[string]any{}, nil
+	case "query-migrate":
+		return map[string]string{"status": cmp.Or(m.migration, "none")}, nil
 	case "migrate-set-parameters":
 		if m.readOnlyOnParameters != "" {
 			m.nodes[m.readOnlyOnParameters].readOnly = true
