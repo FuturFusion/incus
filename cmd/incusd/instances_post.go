@@ -2176,6 +2176,9 @@ func instanceFindStoragePool(ctx context.Context, s *state.State, projectName st
 }
 
 func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.Request, source instance.Instance, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
+	// Match local copies by never transferring the source's running state.
+	req.Source.Live = false
+
 	// A copy uses its source's architecture.
 	architecture, err := osarch.ArchitectureName(source.Architecture())
 	if err != nil {
