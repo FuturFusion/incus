@@ -52,8 +52,11 @@ func (c *cmdRebuild) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// A forced rebuild stops an active instance first and starts it again afterwards.
+	restart := c.flagForce && current.IsActive()
+
 	// If the instance is running, stop it first.
-	if c.flagForce && current.StatusCode == api.Running {
+	if restart {
 		req := api.InstanceStatePut{
 			Action: "stop",
 			Force:  true,
@@ -138,7 +141,7 @@ func (c *cmdRebuild) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// If the instance was stopped, start it back up.
-	if c.flagForce && current.StatusCode == api.Running {
+	if restart {
 		req := api.InstanceStatePut{
 			Action: "start",
 		}
