@@ -647,7 +647,6 @@ func (r *ProtocolIncus) tryCreateInstance(req api.InstancesPost, urls []string, 
 
 	// Forward targetOp to remote op
 	chConnect := make(chan error, 1)
-	chWait := make(chan error, 1)
 
 	go func() {
 		success := false
@@ -667,11 +666,12 @@ func (r *ProtocolIncus) tryCreateInstance(req api.InstancesPost, urls []string, 
 
 			rop.handlerLock.Lock()
 			rop.targetOp = op
-			rop.handlerLock.Unlock()
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
+
+			rop.handlerLock.Unlock()
 
 			err = rop.targetOp.Wait()
 			if err != nil {
@@ -701,24 +701,8 @@ func (r *ProtocolIncus) tryCreateInstance(req api.InstancesPost, urls []string, 
 		}
 	}()
 
-	if op != nil {
-		go func() {
-			chWait <- op.Wait()
-			close(chWait)
-		}()
-	}
-
-	go func() {
-		var err error
-
-		select {
-		case err = <-chConnect:
-		case err = <-chWait:
-		}
-
-		rop.err = err
-		close(rop.chDone)
-	}()
+	// The instance is only created once the source operation (if any) has succeeded too.
+	rop.finishTransfer(chConnect, op)
 
 	return &rop, nil
 }
@@ -983,10 +967,13 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 		}
 
 		// Forward targetOp to remote op
+		chTarget := make(chan error, 1)
 		go func() {
-			rop.err = rop.targetOp.Wait()
-			close(rop.chDone)
+			chTarget <- targetOp.Wait()
 		}()
+
+		// The copy is only complete once the source operation has succeeded too.
+		rop.finishTransfer(chTarget, op)
 
 		return &rop, nil
 	}
@@ -1060,7 +1047,6 @@ func (r *ProtocolIncus) tryMigrateInstance(source InstanceServer, name string, r
 
 	// Forward targetOp to remote op
 	chConnect := make(chan error, 1)
-	chWait := make(chan error, 1)
 
 	go func() {
 		success := false
@@ -1074,11 +1060,14 @@ func (r *ProtocolIncus) tryMigrateInstance(source InstanceServer, name string, r
 				continue
 			}
 
+			rop.handlerLock.Lock()
 			rop.targetOp = op
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
+
+			rop.handlerLock.Unlock()
 
 			err = rop.targetOp.Wait()
 			if err != nil {
@@ -1108,24 +1097,8 @@ func (r *ProtocolIncus) tryMigrateInstance(source InstanceServer, name string, r
 		}
 	}()
 
-	if op != nil {
-		go func() {
-			chWait <- op.Wait()
-			close(chWait)
-		}()
-	}
-
-	go func() {
-		var err error
-
-		select {
-		case err = <-chConnect:
-		case err = <-chWait:
-		}
-
-		rop.err = err
-		close(rop.chDone)
-	}()
+	// The migration is only complete once the target operation has succeeded too.
+	rop.finishTransfer(chConnect, op)
 
 	return &rop, nil
 }
@@ -2102,7 +2075,7 @@ func (r *ProtocolIncus) CopyInstanceSnapshot(source InstanceServer, instanceName
 		target.Certificate = info.Certificate
 		sourceReq.Target = &target
 
-		return r.tryMigrateInstanceSnapshot(source, cName, sName, sourceReq, info.Addresses)
+		return r.tryMigrateInstanceSnapshot(source, cName, sName, sourceReq, info.Addresses, op)
 	}
 
 	// Get source server connection information
@@ -2162,10 +2135,13 @@ func (r *ProtocolIncus) CopyInstanceSnapshot(source InstanceServer, instanceName
 		}
 
 		// Forward targetOp to remote op
+		chTarget := make(chan error, 1)
 		go func() {
-			rop.err = rop.targetOp.Wait()
-			close(rop.chDone)
+			chTarget <- targetOp.Wait()
 		}()
+
+		// The copy is only complete once the source operation has succeeded too.
+		rop.finishTransfer(chTarget, op)
 
 		return &rop, nil
 	}
@@ -2201,7 +2177,7 @@ func (r *ProtocolIncus) RenameInstanceSnapshot(instanceName string, name string,
 	return op, nil
 }
 
-func (r *ProtocolIncus) tryMigrateInstanceSnapshot(source InstanceServer, instanceName string, name string, req api.InstanceSnapshotPost, urls []string) (RemoteOperation, error) {
+func (r *ProtocolIncus) tryMigrateInstanceSnapshot(source InstanceServer, instanceName string, name string, req api.InstanceSnapshotPost, urls []string, op Operation) (RemoteOperation, error) {
 	if len(urls) == 0 {
 		return nil, errors.New("The target server isn't listening on the network")
 	}
@@ -2213,6 +2189,8 @@ func (r *ProtocolIncus) tryMigrateInstanceSnapshot(source InstanceServer, instan
 	operation := req.Target.Operation
 
 	// Forward targetOp to remote op
+	chConnect := make(chan error, 1)
+
 	go func() {
 		success := false
 		var errors []remoteOperationResult
@@ -2225,11 +2203,14 @@ func (r *ProtocolIncus) tryMigrateInstanceSnapshot(source InstanceServer, instan
 				continue
 			}
 
+			rop.handlerLock.Lock()
 			rop.targetOp = op
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
+
+			rop.handlerLock.Unlock()
 
 			err = rop.targetOp.Wait()
 			if err != nil {
@@ -2246,12 +2227,21 @@ func (r *ProtocolIncus) tryMigrateInstanceSnapshot(source InstanceServer, instan
 			break
 		}
 
-		if !success {
-			rop.err = remoteOperationError("Failed instance migration", errors)
-		}
+		if success {
+			chConnect <- nil
+			close(chConnect)
+		} else {
+			chConnect <- remoteOperationError("Failed instance migration", errors)
+			close(chConnect)
 
-		close(rop.chDone)
+			if op != nil {
+				_ = op.Cancel()
+			}
+		}
 	}()
+
+	// The migration is only complete once the target operation has succeeded too.
+	rop.finishTransfer(chConnect, op)
 
 	return &rop, nil
 }

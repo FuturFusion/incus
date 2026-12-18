@@ -503,7 +503,7 @@ func (r *ProtocolIncus) MigrateStoragePoolVolume(pool string, volume api.Storage
 	return op, nil
 }
 
-func (r *ProtocolIncus) tryMigrateStoragePoolVolume(source InstanceServer, pool string, req api.StorageVolumePost, urls []string) (RemoteOperation, error) {
+func (r *ProtocolIncus) tryMigrateStoragePoolVolume(source InstanceServer, pool string, req api.StorageVolumePost, urls []string, op Operation) (RemoteOperation, error) {
 	if len(urls) == 0 {
 		return nil, errors.New("The source server isn't listening on the network")
 	}
@@ -515,6 +515,8 @@ func (r *ProtocolIncus) tryMigrateStoragePoolVolume(source InstanceServer, pool 
 	operation := req.Target.Operation
 
 	// Forward targetOp to remote op
+	chConnect := make(chan error, 1)
+
 	go func() {
 		success := false
 		var errors []remoteOperationResult
@@ -528,14 +530,14 @@ func (r *ProtocolIncus) tryMigrateStoragePoolVolume(source InstanceServer, pool 
 				continue
 			}
 
-			rop := remoteOperation{
-				targetOp: top,
-				chDone:   make(chan bool),
-			}
+			rop.handlerLock.Lock()
+			rop.targetOp = top
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
+
+			rop.handlerLock.Unlock()
 
 			err = rop.targetOp.Wait()
 			if err != nil {
@@ -552,19 +554,28 @@ func (r *ProtocolIncus) tryMigrateStoragePoolVolume(source InstanceServer, pool 
 			break
 		}
 
-		if !success {
-			rop.err = remoteOperationError("Failed storage volume creation", errors)
-		}
+		if success {
+			chConnect <- nil
+			close(chConnect)
+		} else {
+			chConnect <- remoteOperationError("Failed storage volume creation", errors)
+			close(chConnect)
 
-		close(rop.chDone)
+			if op != nil {
+				_ = op.Cancel()
+			}
+		}
 	}()
+
+	// The migration is only complete once the target operation has succeeded too.
+	rop.finishTransfer(chConnect, op)
 
 	return &rop, nil
 }
 
 // tryCreateStoragePoolVolume attempts to create a storage volume in the specified storage pool.
 // It will try to do this on every server in the provided list of urls, and waits for the creation to be complete.
-func (r *ProtocolIncus) tryCreateStoragePoolVolume(pool string, req api.StorageVolumesPost, urls []string) (RemoteOperation, error) {
+func (r *ProtocolIncus) tryCreateStoragePoolVolume(pool string, req api.StorageVolumesPost, urls []string, op Operation) (RemoteOperation, error) {
 	if len(urls) == 0 {
 		return nil, errors.New("The source server isn't listening on the network")
 	}
@@ -576,6 +587,8 @@ func (r *ProtocolIncus) tryCreateStoragePoolVolume(pool string, req api.StorageV
 	operation := req.Source.Operation
 
 	// Forward targetOp to remote op
+	chConnect := make(chan error, 1)
+
 	go func() {
 		success := false
 		var errors []remoteOperationResult
@@ -590,14 +603,14 @@ func (r *ProtocolIncus) tryCreateStoragePoolVolume(pool string, req api.StorageV
 				continue
 			}
 
-			rop := remoteOperation{
-				targetOp: top,
-				chDone:   make(chan bool),
-			}
+			rop.handlerLock.Lock()
+			rop.targetOp = top
 
 			for _, handler := range rop.handlers {
 				_, _ = rop.targetOp.AddHandler(handler)
 			}
+
+			rop.handlerLock.Unlock()
 
 			err = rop.targetOp.Wait()
 			if err != nil {
@@ -614,12 +627,21 @@ func (r *ProtocolIncus) tryCreateStoragePoolVolume(pool string, req api.StorageV
 			break
 		}
 
-		if !success {
-			rop.err = remoteOperationError("Failed storage volume creation", errors)
-		}
+		if success {
+			chConnect <- nil
+			close(chConnect)
+		} else {
+			chConnect <- remoteOperationError("Failed storage volume creation", errors)
+			close(chConnect)
 
-		close(rop.chDone)
+			if op != nil {
+				_ = op.Cancel()
+			}
+		}
 	}()
+
+	// The volume is only created once the source operation has succeeded too.
+	rop.finishTransfer(chConnect, op)
 
 	return &rop, nil
 }
@@ -758,7 +780,7 @@ func (r *ProtocolIncus) CopyStoragePoolVolume(pool string, source InstanceServer
 		target.Certificate = info.Certificate
 		sourceReq.Target = &target
 
-		return r.tryMigrateStoragePoolVolume(source, sourcePool, sourceReq, info.Addresses)
+		return r.tryMigrateStoragePoolVolume(source, sourcePool, sourceReq, info.Addresses, op)
 	}
 
 	// Get source server connection information
@@ -823,10 +845,13 @@ func (r *ProtocolIncus) CopyStoragePoolVolume(pool string, source InstanceServer
 		}
 
 		// Forward targetOp to remote op
+		chTarget := make(chan error, 1)
 		go func() {
-			rop.err = rop.targetOp.Wait()
-			close(rop.chDone)
+			chTarget <- targetOp.Wait()
 		}()
+
+		// The copy is only complete once the source operation has succeeded too.
+		rop.finishTransfer(chTarget, op)
 
 		return &rop, nil
 	}
@@ -838,7 +863,7 @@ func (r *ProtocolIncus) CopyStoragePoolVolume(pool string, source InstanceServer
 	req.Source.Websockets = sourceSecrets
 	req.Source.Certificate = info.Certificate
 
-	return r.tryCreateStoragePoolVolume(pool, req, info.Addresses)
+	return r.tryCreateStoragePoolVolume(pool, req, info.Addresses, op)
 }
 
 // MoveStoragePoolVolume renames or moves an existing storage volume.

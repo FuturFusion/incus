@@ -91,11 +91,19 @@ func (op *operation) AddHandler(function func(api.Operation)) (*EventTarget, err
 
 // Cancel will request that Incus cancels the operation (if supported).
 func (op *operation) Cancel() error {
-	return op.r.DeleteOperation(op.ID)
+	// The operation may be updated by a concurrent Wait.
+	op.handlerLock.Lock()
+	id := op.ID
+	op.handlerLock.Unlock()
+
+	return op.r.DeleteOperation(id)
 }
 
 // Get returns the API operation struct.
 func (op *operation) Get() api.Operation {
+	op.handlerLock.Lock()
+	defer op.handlerLock.Unlock()
+
 	return op.Operation
 }
 
@@ -193,7 +201,9 @@ func (op *operation) WaitContext(ctx context.Context) error {
 			return err
 		}
 
+		op.handlerLock.Lock()
 		op.applyUpdate(*opAPI)
+		op.handlerLock.Unlock()
 
 		if opAPI.Err != "" {
 			return errors.New(opAPI.Err)
@@ -498,20 +508,28 @@ func (op *remoteOperation) AddHandler(function func(api.Operation)) (*EventTarge
 
 // CancelTarget attempts to cancel the target operation.
 func (op *remoteOperation) CancelTarget() error {
-	if op.targetOp == nil {
+	op.handlerLock.Lock()
+	targetOp := op.targetOp
+	op.handlerLock.Unlock()
+
+	if targetOp == nil {
 		return errors.New("No associated target operation")
 	}
 
-	return op.targetOp.Cancel()
+	return targetOp.Cancel()
 }
 
 // GetTarget returns the target operation.
 func (op *remoteOperation) GetTarget() (*api.Operation, error) {
-	if op.targetOp == nil {
+	op.handlerLock.Lock()
+	targetOp := op.targetOp
+	op.handlerLock.Unlock()
+
+	if targetOp == nil {
 		return nil, errors.New("No associated target operation")
 	}
 
-	opAPI := op.targetOp.Get()
+	opAPI := targetOp.Get()
 	return &opAPI, nil
 }
 
@@ -524,4 +542,44 @@ func (op *remoteOperation) Wait() error {
 	}
 
 	return op.err
+}
+
+// finishTransfer completes the transfer once both sides have succeeded, or at the first failure of either side.
+// chMain carries the result of the side driven by the client, peer is the operation on the other server (if any).
+func (op *remoteOperation) finishTransfer(chMain <-chan error, peer Operation) {
+	var chPeer chan error
+	if peer != nil {
+		chPeer = make(chan error, 1)
+
+		go func() {
+			chPeer <- peer.Wait()
+		}()
+	}
+
+	go func() {
+		op.err = waitTransfer(chMain, chPeer)
+		close(op.chDone)
+	}()
+}
+
+// waitTransfer returns the first error received, or nil once both have succeeded (a nil channel counts as succeeded).
+func waitTransfer(chA <-chan error, chB <-chan error) error {
+	for chA != nil || chB != nil {
+		select {
+		case err := <-chA:
+			if err != nil {
+				return err
+			}
+
+			chA = nil
+		case err := <-chB:
+			if err != nil {
+				return err
+			}
+
+			chB = nil
+		}
+	}
+
+	return nil
 }
