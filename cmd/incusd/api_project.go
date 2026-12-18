@@ -238,8 +238,7 @@ func projectsGet(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponse(true, urls)
 }
 
-// projectUsedBy returns a list of URLs for all instances, images, profiles,
-// storage volumes, networks, and acls that use this project.
+// projectUsedBy returns URLs for the project's instances, images, profiles, storage volumes, storage buckets, networks, network ACLs, network address sets and network zones.
 func projectUsedBy(ctx context.Context, tx *db.ClusterTx, project *cluster.Project) ([]string, error) {
 	usedBy := []string{}
 	instances, err := cluster.GetInstances(ctx, tx.Tx(), cluster.InstanceFilter{Project: &project.Name})
@@ -292,6 +291,15 @@ func projectUsedBy(ctx context.Context, tx *db.ClusterTx, project *cluster.Proje
 	}
 
 	usedBy = append(usedBy, networkZones...)
+
+	addressSets, err := cluster.GetNetworkAddressSets(ctx, tx.Tx(), cluster.NetworkAddressSetFilter{Project: &project.Name})
+	if err != nil {
+		return nil, fmt.Errorf("Unable to get URIs for network address sets: %w", err)
+	}
+
+	for _, addressSet := range addressSets {
+		usedBy = append(usedBy, api.NewURL().Path(version.APIVersion, "network-address-sets", addressSet.Name).Project(project.Name).String())
+	}
 
 	profiles, err := cluster.GetProfiles(ctx, tx.Tx(), cluster.ProfileFilter{Project: &project.Name})
 	if err != nil {
@@ -1348,14 +1356,16 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 			count--
 		}
 
-		// Delete network address sets.
+		// Delete reachable address sets; legacy sets without features.networks are removed by the project cascade.
 		for _, networkAddressSetName := range entries["network-address-sets"] {
-			err := target.DeleteNetworkAddressSet(networkAddressSetName)
-			if err != nil {
-				return response.InternalError(err)
+			if util.IsTrue(projectConfig["features.networks"]) {
+				err := target.DeleteNetworkAddressSet(networkAddressSetName)
+				if err != nil {
+					return response.InternalError(err)
+				}
 			}
 
-			// Done deleting the network address set.
+			// Account for API deletion or the project cascade.
 			count--
 		}
 
