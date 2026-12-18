@@ -2021,18 +2021,22 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 					return err
 				}
 
-				// Notify to reload disk size.
-				runConf := deviceConfig.RunConfig{}
-				runConf.Mounts = []deviceConfig.MountEntryItem{
-					{
-						DevName: d.name,
-						Size:    size,
-					},
-				}
+				oldSize, oldSizeErr := units.ParseByteSizeString(oldRootDiskDeviceSize)
 
-				err = d.inst.DeviceEventHandler(&runConf)
-				if err != nil {
-					return err
+				// Notify unless the configured root sizes are known to be equal.
+				if oldSizeErr != nil || size != oldSize {
+					runConf := deviceConfig.RunConfig{}
+					runConf.Mounts = []deviceConfig.MountEntryItem{
+						{
+							DevName: d.name,
+							Size:    size,
+						},
+					}
+
+					err = d.inst.DeviceEventHandler(&runConf)
+					if err != nil {
+						return err
+					}
 				}
 			}
 		}
