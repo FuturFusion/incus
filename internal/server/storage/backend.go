@@ -3595,14 +3595,9 @@ func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation
 			if err != nil {
 				return nil, err
 			}
-		}
 
-		reverter.Add(func() {
-			for _, snap := range volSnaps {
-				currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(inst.Project().Name, snap.Name), vol.Config())
-				_, _ = b.driver.UnmountVolumeSnapshot(currentSnapVol, op)
-			}
-		})
+			reverter.Add(func() { _, _ = b.driver.UnmountVolumeSnapshot(currentSnapVol, op) })
+		}
 
 		// Fetch backing chain for a qcow2 formatted volume.
 		backingPaths, err = b.qcow2BackingPaths(vol, diskPath, inst.Project().Name)
@@ -3670,6 +3665,9 @@ func (b *backend) UnmountInstance(inst instance.Instance, op *operations.Operati
 		vol = b.GetVolume(volType, contentType, volStorageName, nil)
 	}
 
+	// Unmount everything even if one unmount fails, and return the first error.
+	var firstErr error
+
 	if vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Get snapshots.
 		volSnaps, err := VolumeDBSnapshotsGet(b, inst.Project().Name, inst.Name(), vol.Type())
@@ -3680,18 +3678,18 @@ func (b *backend) UnmountInstance(inst instance.Instance, op *operations.Operati
 		for _, snap := range volSnaps {
 			currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(inst.Project().Name, snap.Name), vol.Config())
 			_, err = b.driver.UnmountVolumeSnapshot(currentSnapVol, op)
-			if err != nil && !errors.Is(err, drivers.ErrInUse) {
-				return err
+			if err != nil && !errors.Is(err, drivers.ErrInUse) && firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
 
 	_, err = b.driver.UnmountVolume(vol, false, op)
-	if err != nil && !errors.Is(err, drivers.ErrInUse) {
-		return err
+	if err != nil && !errors.Is(err, drivers.ErrInUse) && firstErr == nil {
+		firstErr = err
 	}
 
-	return nil
+	return firstErr
 }
 
 // instanceRootVolume returns the effective root volume of an instance.
@@ -3955,6 +3953,9 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 		return err
 	}
 
+	// Remove an unused snapshot symlink after storage cleanup.
+	reverter.Add(func() { _ = b.removeInstanceSnapshotSymlinkIfUnused(inst.Type(), inst.Project().Name, inst.Name()) })
+
 	err = b.driver.CreateVolumeSnapshot(vol, op)
 	if err != nil {
 		return err
@@ -3988,6 +3989,8 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 				_ = b.qcow2DeleteSnapshot(parentVol, vol, src.Project().Name, src, rootDiskName, nil)
 			})
 		}
+	} else {
+		reverter.Add(func() { _ = b.driver.DeleteVolumeSnapshot(vol, op) })
 	}
 
 	err = b.ensureInstanceSnapshotSymlink(inst.Type(), inst.Project().Name, inst.Name())
@@ -9629,12 +9632,14 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	if vol.IsVMBlock() {
 		fsParentVol := vol.NewVMBlockFilesystemVolume()
 		fsVol := snapVol.NewVMBlockFilesystemVolume()
+
+		// The helper can fail after creating the config snapshot.
+		reverter.Add(func() { _ = drivers.Qcow2DeleteConfigSnapshot(fsParentVol, fsVol, nil) })
+
 		err := drivers.Qcow2CreateConfigSnapshot(fsParentVol, fsVol, op)
 		if err != nil {
 			return nil, err
 		}
-
-		reverter.Add(func() { _ = drivers.Qcow2DeleteConfigSnapshot(fsParentVol, fsVol, nil) })
 	}
 
 	running := inst != nil && inst.IsRunning()

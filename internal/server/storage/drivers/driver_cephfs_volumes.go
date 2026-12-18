@@ -627,6 +627,11 @@ func (d *cephfs) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 		return fmt.Errorf("Failed to create directory '%s': %w", cephSnapPath, err)
 	}
 
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() { _ = os.Remove(cephSnapPath) })
+
 	// Create the parent directory.
 	err = CreateParentSnapshotDirIfMissing(d.name, snapVol.volType, parentName)
 	if err != nil {
@@ -639,6 +644,8 @@ func (d *cephfs) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) 
 	if err != nil {
 		return fmt.Errorf("Failed to symlink '%s' to '%s': %w", cephSnapPath, targetPath, err)
 	}
+
+	reverter.Success()
 
 	return nil
 }
