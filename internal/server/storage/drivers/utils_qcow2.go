@@ -517,8 +517,18 @@ func Qcow2DeleteConfigSnapshot(vol Volume, snapVol Volume, op *operations.Operat
 		_, snapName, _ := api.GetParentAndSnapshotName(snapVol.Name())
 		path := filepath.Join(mountPath, fmt.Sprintf("%s-%s", Qcow2ConfigVolumeBase, snapName))
 
+		// An earlier, interrupted deletion may have removed the subvolume already.
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
 		// Delete the subvolume itself.
-		_, err := subprocess.RunCommand("btrfs", "subvolume", "delete", path)
+		_, err = subprocess.RunCommand("btrfs", "subvolume", "delete", path)
 		if err != nil {
 			return err
 		}

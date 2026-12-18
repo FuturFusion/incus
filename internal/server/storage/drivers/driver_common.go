@@ -618,6 +618,11 @@ func (d *common) Qcow2DeletionCleanup(vol Volume, childName string) error {
 	return ErrNotSupported
 }
 
+// Qcow2CommitHead runs a live commit of a volume's head into its newest snapshot, which then takes the head's name.
+func (d *common) Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error {
+	return ErrNotSupported
+}
+
 // AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
 func (d *common) AcquireVolumeExclusive(vol Volume) (func(), error) {
 	return nil, ErrNotSupported

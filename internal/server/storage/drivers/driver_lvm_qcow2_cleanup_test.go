@@ -46,6 +46,10 @@ case "${0##*/}" in
 	lvchange)
 		printf '%s %s\n' "$mode" "$last" >> "$state/requests"
 		[ -s "$file" ] || missing "$last"
+		if [ -e "$state/fail-lock" ] && [ "$last" = "$INCUS_LVM_TEST_SNAPSHOT" ] && [ "$mode" = "ey" ]; then
+			printf 'Injected lock failure, already exists elsewhere\n' >&2
+			exit 5
+		fi
 		;;
 	lvs)
 		case "$field" in
@@ -61,10 +65,18 @@ case "${0##*/}" in
 				printf '%s\n' "$value"
 				;;
 			lv_name)
-				for candidate in "$state"/lv-*; do
-					[ -s "$candidate" ] || continue
-					printf '%s\n' "${candidate##*/lv-}"
-				done
+				case "$last" in
+					*/*)
+						[ -s "$file" ] || missing "$last"
+						printf '%s\n' "${last#*/}"
+						;;
+					*)
+						for candidate in "$state"/lv-*; do
+							[ -s "$candidate" ] || continue
+							printf '%s\n' "${candidate##*/lv-}"
+						done
+						;;
+				esac
 				;;
 			*) exit 1 ;;
 		esac
@@ -83,6 +95,10 @@ case "${0##*/}" in
 		fi
 		if [ -e "$state/fail-replace" ] && [ "$1" = "$INCUS_LVM_TEST_SNAPSHOT" ]; then
 			printf 'Logical volume "%s" already exists (injected replacement failure)\n' "$2" >&2
+			exit 5
+		fi
+		if [ -e "$state/fail-putback" ] && [ "$1" = "$INCUS_LVM_TEST_TEMPORARY" ]; then
+			printf 'Logical volume "%s" already exists (injected put-back failure)\n' "$2" >&2
 			exit 5
 		fi
 		IFS= read -r marker < "$source"
@@ -227,6 +243,14 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 		{
 			name:              "temporary_exists",
 			existingTemporary: true,
+			wantMarkers:       [3]string{"", "merged", ""},
+			wantModes:         [3][]string{{"ey"}, {"ey", "ey"}, nil},
+			wantWarning:       "Removed leftover replaced LVM logical volume",
+		},
+		{
+			name:              "temporary_remove_refused",
+			existingTemporary: true,
+			flags:             []string{"fail-remove"},
 			wantErr:           true,
 			wantMarkers:       [3]string{"merged", "child", "existing"},
 			wantModes:         [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
@@ -318,6 +342,10 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 			err = d.Qcow2DeletionCleanup(snapVol, childName)
 			if tt.wantErr {
 				require.Error(t, err)
+
+				if tt.existingTemporary {
+					require.Contains(t, err.Error(), "Failed removing leftover LVM logical volume")
+				}
 			} else {
 				require.NoError(t, err)
 			}

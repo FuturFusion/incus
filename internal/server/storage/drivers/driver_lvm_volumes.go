@@ -2300,8 +2300,7 @@ func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 	vgName := d.config["lvm.vg_name"]
 	childVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, childName)
 	snapVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, snapVol.name)
-	// The temporary name is as long as the child's, so any child can be moved aside, and lacks a volume type prefix, so listings skip it.
-	tmpVolPath := fmt.Sprintf("%s/%s", vgName, strings.Replace(d.lvmFullVolumeName(snapVol.volType, snapVol.contentType, childName), "_", ".", 1))
+	tmpVolPath := d.qcow2TemporaryPath(snapVol, childName)
 	childVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, childName, snapVol.config, snapVol.poolConfig)
 
 	// The snapshot rollback hooks discard the returned error, so failures are logged here.
@@ -2358,7 +2357,7 @@ func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 	}()
 
 	// Move the old child aside first, so that it can be put back if the merged volume can't take its name.
-	err = d.renameLogicalVolume(childVolPath, tmpVolPath)
+	err = d.qcow2MoveAside(childVolPath, tmpVolPath)
 	if err != nil {
 		logFailure("move child aside", err)
 		return fmt.Errorf("Failed moving LVM logical volume %q aside: %w", childVolPath, err)
@@ -2408,6 +2407,137 @@ func (d *lvm) Qcow2DeletionCleanup(snapVol Volume, childName string) error {
 	childVolAt = ""
 
 	return nil
+}
+
+// Qcow2CommitHead runs a live commit of a volume's head into its newest snapshot, moving the head aside first so its name never refers to the image the guest leaves.
+func (d *lvm) Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error {
+	vgName := d.config["lvm.vg_name"]
+	headVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, headName)
+	snapVolPath := d.lvmPath(vgName, snapVol.volType, snapVol.contentType, snapVol.name)
+	tmpVolPath := d.qcow2TemporaryPath(snapVol, headName)
+	headVol := NewVolume(d, d.name, snapVol.volType, snapVol.contentType, headName, snapVol.config, snapVol.poolConfig)
+
+	// The snapshot rollback hooks discard the returned error, so failures are logged here.
+	logFailure := func(stage string, err error) {
+		d.logger.Warn("Failed qcow2 live commit", logger.Ctx{"stage": stage, "snapshot": snapVolPath, "head": headVolPath, "err": err})
+	}
+
+	// Activate volume if needed.
+	activated, err := d.activateVolume(headVol)
+	if err != nil {
+		logFailure("activate head", err)
+		return err
+	}
+
+	defer func() {
+		// Deactivate volume if was not active before operation.
+		if activated {
+			_, _ = d.deactivateVolume(headVol)
+		}
+	}()
+
+	_, err = d.acquireExclusive(snapVol)
+	if err != nil {
+		logFailure("lock snapshot", err)
+		return err
+	}
+
+	// The snapshot's lock is released under whichever name it ends up with.
+	mergedVol := snapVol
+	defer func() { d.releaseExclusive(mergedVol) }()
+
+	_, err = d.acquireExclusive(headVol)
+	if err != nil {
+		logFailure("lock head", err)
+		return err
+	}
+
+	// The head's lock is released where it is, or dropped by deactivating the replaced head under its temporary name.
+	headVolAt := headVolPath
+	defer func() {
+		switch headVolAt {
+		case headVolPath:
+			d.releaseExclusive(headVol)
+		case tmpVolPath:
+			_, err := lvmTryRunCommand("lvchange", "--activate", "n", "--ignoreactivationskip", tmpVolPath)
+			if err != nil {
+				d.logger.Warn("Failed deactivating replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
+			}
+		}
+	}()
+
+	err = d.qcow2MoveAside(headVolPath, tmpVolPath)
+	if err != nil {
+		logFailure("move head aside", err)
+		return fmt.Errorf("Failed moving LVM logical volume %q aside: %w", headVolPath, err)
+	}
+
+	headVolAt = tmpVolPath
+
+	err = commit()
+	if err != nil {
+		// A failed commit leaves the guest on the old head, so it goes back under its name.
+		putBackErr := d.renameLogicalVolume(tmpVolPath, headVolPath)
+		if putBackErr != nil {
+			headVolAt = ""
+			d.logger.Error("Failed putting back qcow2 head LVM logical volume after a failed commit: rename the replaced volume to the head", logger.Ctx{"head": headVolPath, "replaced": tmpVolPath, "err": err, "putBackErr": putBackErr})
+			return err
+		}
+
+		headVolAt = headVolPath
+
+		return err
+	}
+
+	err = d.renameLogicalVolume(snapVolPath, headVolPath)
+	if err != nil {
+		err = fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", snapVolPath, headVolPath, err)
+		d.logger.Error("Failed replacing qcow2 head LVM logical volume after a live commit, the instance runs on the snapshot: rename the snapshot to the head, remove the replaced volume and retry the snapshot deletion", logger.Ctx{"snapshot": snapVolPath, "head": headVolPath, "replaced": tmpVolPath, "err": err})
+		return err
+	}
+
+	mergedVol = headVol
+
+	err = d.removeLogicalVolume(tmpVolPath)
+	if err != nil {
+		d.logger.Warn("Failed removing replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
+		return nil
+	}
+
+	headVolAt = ""
+
+	return nil
+}
+
+// qcow2TemporaryPath returns where a qcow2 volume is moved aside: as long as its own name, so any volume fits, and lacking a volume type prefix, so listings skip it.
+func (d *lvm) qcow2TemporaryPath(vol Volume, name string) string {
+	return fmt.Sprintf("%s/%s", d.config["lvm.vg_name"], strings.Replace(d.lvmFullVolumeName(vol.volType, vol.contentType, name), "_", ".", 1))
+}
+
+// qcow2MoveAside renames a qcow2 volume to its temporary name, removing a leftover there, which only ever holds a replaced image.
+func (d *lvm) qcow2MoveAside(volPath string, tmpVolPath string) error {
+	renameErr := d.renameLogicalVolume(volPath, tmpVolPath)
+	if renameErr == nil {
+		return nil
+	}
+
+	exists, err := d.logicalVolumeExists(tmpVolPath)
+	if err != nil {
+		return fmt.Errorf("Failed checking leftover LVM logical volume %q: %w", tmpVolPath, err)
+	}
+
+	if !exists {
+		return renameErr
+	}
+
+	err = d.removeLogicalVolume(tmpVolPath)
+	if err != nil {
+		return fmt.Errorf("Failed removing leftover LVM logical volume %q: %w", tmpVolPath, err)
+	}
+
+	d.logger.Warn("Removed leftover replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": renameErr})
+
+	return d.renameLogicalVolume(volPath, tmpVolPath)
 }
 
 // IsImageCloneSourceReady checks if the image clone source is ready if clustered LVM is used.
