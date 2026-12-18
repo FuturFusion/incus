@@ -11,12 +11,18 @@ import (
 
 // GetOperationUUIDs returns a list of operation uuids.
 func (r *ProtocolIncus) GetOperationUUIDs() ([]string, error) {
-	// Fetch the raw URL values.
-	urls := []string{}
+	// Fetch the raw URL values, keyed by operation status.
+	urlsByStatus := map[string][]string{}
 	baseURL := "/operations"
-	_, err := r.queryStruct("GET", baseURL, nil, "", &urls)
+	_, err := r.queryStruct("GET", baseURL, nil, "", &urlsByStatus)
 	if err != nil {
 		return nil, err
+	}
+
+	// Gather the URLs of every status.
+	urls := []string{}
+	for _, statusURLs := range urlsByStatus {
+		urls = append(urls, statusURLs...)
 	}
 
 	// Parse it.
