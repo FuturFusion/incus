@@ -15549,19 +15549,20 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 
 	deviceNames := []string{}
 	for _, devName := range candidates {
-		// Only block-backed disks have a matching QEMU block node, this filters out filesystem
-		// shares (e.g. virtiofs) which can't be exported over NBD.
 		nodeName := d.blockNodeName(linux.PathNameEncode(devName))
-		_, ok := nodeSet[nodeName]
-		if !ok {
+
+		// A snapshot delete may have removed the node named after the disk, so look for its whole chain.
+		if len(filterAndSortQcow2Blockdevs(namedNodes, nodeName)) == 0 {
+			// The root disk is always attached, so the export must not go on without it.
+			if devName == rootDiskName {
+				return nil, nil, fmt.Errorf("No block device found for root disk %q", devName)
+			}
+
+			// Filesystem shares as well as detached or missing optional disks have no block node to export.
 			continue
 		}
 
 		deviceNames = append(deviceNames, devName)
-	}
-
-	if len(deviceNames) == 0 {
-		return nil, nil, errors.New("Instance has no exportable disks")
 	}
 
 	// Export the disks in a stable order.

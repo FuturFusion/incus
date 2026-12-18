@@ -108,6 +108,7 @@ type bug107Arguments struct {
 	Shutdown string           `json:"shutdown"`
 	Active   bool             `json:"active"`
 	Image    string           `json:"image-node-name"`
+	Backing  any              `json:"backing"`
 }
 
 type bug107Command struct {
