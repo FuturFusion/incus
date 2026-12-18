@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/shared/api"
+	requestcancel "github.com/lxc/incus/v7/shared/cancel"
 )
 
 // TestOperationUpdatedAt checks that every status change of an operation moves its updated_at.
@@ -172,15 +174,22 @@ func TestOperationUpdatedAt(t *testing.T) {
 		startCancel(t, f)
 		check(t, f, mark, "cancelling", api.Cancelling)
 
-		mark = seed(f)
+		// The cancel hook is done but the run isn't, so the operation stays cancelling.
 		f.cancelInput <- nil
 		require.NoError(t, cancelResult(t, f))
-		check(t, f, mark, "cancelled", api.Cancelled)
+		_, rendered, err := f.op.Render()
+		require.NoError(t, err)
+		require.Equal(t, api.Cancelling, rendered.StatusCode, "hook done, run still going")
+		require.Empty(t, rendered.Err, "hook done, run still going")
 
 		mark = seed(f)
 		f.runInput <- errRun
 		require.ErrorIs(t, wait(t, f), errRun)
 		check(t, f, mark, "run ended", api.Cancelled)
+
+		_, rendered, err = f.op.Render()
+		require.NoError(t, err)
+		require.Equal(t, errRun.Error(), rendered.Err)
 	})
 
 	t.Run("failed_cancel", func(t *testing.T) {
@@ -203,5 +212,50 @@ func TestOperationUpdatedAt(t *testing.T) {
 		require.NoError(t, cancelResult(t, f))
 		require.NoError(t, wait(t, f))
 		check(t, f, mark, "cancelled", api.Cancelled)
+	})
+
+	t.Run("cancel_with_canceler", func(t *testing.T) {
+		f := newOp(t, OperationClassTask, true, false)
+
+		// A pending request is the operation's only way to be cancelled.
+		canceler := requestcancel.NewHTTPRequestCanceller()
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid", nil)
+		require.NoError(t, err)
+
+		var requestCtx context.Context
+		_, chDone, err := requestcancel.CancelableDownload(canceler, func(r *http.Request) (*http.Response, error) {
+			requestCtx = r.Context()
+			return &http.Response{}, nil
+		}, req)
+		require.NoError(t, err)
+		t.Cleanup(func() { close(chDone) })
+
+		f.op.SetCanceler(canceler)
+		require.NoError(t, f.op.Start())
+
+		mark := seed(f)
+		startCancel(t, f)
+		require.NoError(t, cancelResult(t, f))
+
+		select {
+		case <-requestCtx.Done():
+		default:
+			t.Fatal("Request context was not cancelled")
+		}
+
+		// The request is cancelled but the run isn't done, so the operation stays cancelling.
+		check(t, f, mark, "cancelling", api.Cancelling)
+		_, rendered, err := f.op.Render()
+		require.NoError(t, err)
+		require.Empty(t, rendered.Err, "request cancelled, run still going")
+
+		mark = seed(f)
+		f.runInput <- errRun
+		require.ErrorIs(t, wait(t, f), errRun)
+		check(t, f, mark, "run ended", api.Cancelled)
+
+		_, rendered, err = f.op.Render()
+		require.NoError(t, err)
+		require.Equal(t, errRun.Error(), rendered.Err)
 	})
 }
