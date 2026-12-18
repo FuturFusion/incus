@@ -168,6 +168,9 @@ type disk struct {
 	restrictedParentSourcePath string
 	pool                       storagePools.Pool
 
+	// addRevert undoes volume changes when this device's attach is reverted.
+	addRevert revert.Hook
+
 	// io.bus can contain imprecise information about the actual bus being used.
 	bus string
 }
@@ -1113,9 +1116,13 @@ func (d *disk) Add() error {
 	if d.config["pool"] != "" && d.config["source"] != "" {
 		// During migration, the storage volume may not be present at this moment,
 		// so do not raise an error.
-		_, err := d.updateDependentConfig()
+		cleanup, err := d.updateDependentConfig()
 		if err != nil && !response.IsNotFoundError(err) {
 			return err
+		}
+
+		if err == nil {
+			d.addRevert = cleanup
 		}
 	}
 
@@ -2035,7 +2042,7 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 			return err
 		}
 
-		reverter.Add(func() { _ = cleanup() })
+		reverter.Add(cleanup)
 
 		oldDependent := util.IsTrue(oldDevices[d.name]["dependent"])
 		if isRunning && oldDependent != util.IsTrue(d.config["dependent"]) {
@@ -3661,6 +3668,15 @@ func (d *disk) Remove(cleanupDependencies bool) error {
 		}
 	}
 
+	// A reverted attach on the same device restores the volume, a deliberate detach keeps its snapshots.
+	if cleanupDependencies && d.addRevert != nil {
+		cleanup := d.addRevert
+		d.addRevert = nil
+		cleanup()
+
+		return nil
+	}
+
 	if d.config["pool"] != "" && d.config["source"] != "" && util.IsTrue(d.config["dependent"]) && cleanupDependencies {
 		d.config["dependent"] = ""
 		// If the volume doesn't exist, ignore this as we remove the device anyway.
@@ -3725,8 +3741,8 @@ func (d *disk) updateDependentAccessMode() (func(), error) {
 	return func() { _ = d.pool.Driver().SetVolumeAccessMode(vol, revertMode) }, nil
 }
 
-// updateDependentConfig applies changes to dependent configuration settings.
-func (d *disk) updateDependentConfig() (func() error, error) {
+// updateDependentConfig applies changes to dependent configuration settings and returns a hook reverting them.
+func (d *disk) updateDependentConfig() (revert.Hook, error) {
 	// Parse the volume name and path.
 	volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
 
@@ -3743,6 +3759,9 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	if dbVolume.Type == db.StoragePoolVolumeTypeNameCustom {
 		// A volume already flagged dependent was restored with its instance, its snapshots are in sync.
@@ -3776,8 +3795,18 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 				if err != nil {
 					return nil, err
 				}
+
+				fullSnapshotName := storageDrivers.GetSnapshotVolumeName(volName, snapName)
+				reverter.Add(func() {
+					logger.WarnOnError(func() error {
+						return d.pool.DeleteCustomVolumeSnapshot(storageProjectName, fullSnapshotName, nil)
+					}, "Failed to remove backfilled volume snapshot", logger.Ctx{"project": storageProjectName, "pool": d.config["pool"], "volume": fullSnapshotName})
+				})
 			}
 		}
+
+		// Save the stored flag before the write below changes the config map it shares.
+		previousDependent := dbVolume.Config["dependent"]
 
 		poolVolumePut := dbVolume.Writable()
 		poolVolumePut.Config["dependent"] = d.config["dependent"]
@@ -3788,25 +3817,28 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		// Restore only the flag, as later steps such as an idmap shift may have changed other keys.
+		if previousDependent != d.config["dependent"] {
+			reverter.Add(func() {
+				logger.WarnOnError(func() error {
+					return d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+						current, err := tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+						if err != nil {
+							return err
+						}
+
+						current.Config["dependent"] = previousDependent
+
+						return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), current.Description, current.Config)
+					})
+				}, "Failed to restore volume dependent flag", logger.Ctx{"project": storageProjectName, "pool": d.config["pool"], "volume": volName})
+			})
+		}
 	}
 
-	cleanup := func() error {
-		poolVolumePut := dbVolume.Writable()
-		if util.IsTrue(d.config["dependent"]) {
-			poolVolumePut.Config["dependent"] = ""
-		} else {
-			poolVolumePut.Config["dependent"] = "true"
-		}
-
-		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
-		})
-		if err != nil {
-			return err
-		}
-
-		return nil
-	}
+	cleanup := reverter.Clone().Fail
+	reverter.Success()
 
 	return cleanup, nil
 }
