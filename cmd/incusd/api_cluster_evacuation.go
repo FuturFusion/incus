@@ -22,6 +22,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
@@ -143,6 +144,10 @@ func evacuateClusterSetState(s *state.State, name string, newState int) error {
 func evacuateStopInstance(s *state.State, inst instance.Instance, action string) error {
 	l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 
+	// The stop is a step of the evacuation, so it keeps an ephemeral instance.
+	release := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+	defer release()
+
 	switch action {
 	case "force-stop":
 		// Handle forced shutdown.
@@ -207,18 +212,20 @@ func evacuateMigrateInstance(r *http.Request) evacuateMigrateFunc {
 			_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
 		}
 
-		startOp, err := dest.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
-		if err != nil {
-			return err
-		}
-
-		err = startOp.Wait()
-		if err != nil {
-			return err
-		}
-
-		return nil
+		return evacuateStartInstance(dest, inst.Name())
 	}
+}
+
+// evacuateStartInstance starts the moved instance on its target, keeping it if the start fails.
+func evacuateStartInstance(dest incus.InstanceServer, name string) error {
+	return instanceKeepEphemeral(dest, name, func() error {
+		startOp, err := dest.UpdateInstanceState(name, api.InstanceStatePut{Action: "start"}, "")
+		if err != nil {
+			return err
+		}
+
+		return startOp.Wait()
+	})
 }
 
 // evacuateWaitForOperations waits for local instance operations that would block a migration to complete.
@@ -815,6 +822,10 @@ func restoreProjectInstances(s *state.State, r *http.Request, op *operations.Ope
 func restoreStartInstance(inst instance.Instance, op *operations.Operation) error {
 	_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
 
+	// The start is a step of the restore, so the stop of a failed start keeps an ephemeral instance.
+	release := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+	defer release()
+
 	// If configured for stateful stop, try restoring its state.
 	err := inst.Start(inst.CanMigrate() == "stateful-stop")
 	if err != nil {
@@ -891,32 +902,40 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 			val = instanceShutdownDefaultTimeout
 		}
 
-		// Attempt a clean stop.
-		stopOp, err := source.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "stop", Force: false, Timeout: val}, "")
-		if err != nil {
-			return fmt.Errorf("Failed to stop instance %q: %w", inst.Name(), err)
-		}
-
-		// Wait for the stop operation to complete or timeout.
-		err = stopOp.Wait()
-		if err != nil {
-			l.Warn("Failed shutting down instance, forcing stop", logger.Ctx{"timeout": time.Duration(val) * time.Second, "err": err})
-			instanceForcedStopWarn(s, inst, fmt.Sprintf("Didn't shut down within %s during cluster member restore", time.Duration(val)*time.Second))
-
-			// On failure, attempt a forceful stop.
-			stopOp, err = source.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "stop", Force: true}, "")
+		// The stop is a step of the restore, so it keeps an ephemeral instance.
+		err = instanceKeepEphemeral(source, inst.Name(), func() error {
+			// Attempt a clean stop.
+			stopOp, err := source.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "stop", Force: false, Timeout: val}, "")
 			if err != nil {
-				// If this fails too, fail the whole operation.
 				return fmt.Errorf("Failed to stop instance %q: %w", inst.Name(), err)
 			}
 
-			// Wait for the forceful stop to complete.
+			// Wait for the stop operation to complete or timeout.
 			err = stopOp.Wait()
-			if err != nil && !strings.Contains(err.Error(), "The instance is already stopped") {
-				return fmt.Errorf("Failed to stop instance %q: %w", inst.Name(), err)
+			if err != nil {
+				l.Warn("Failed shutting down instance, forcing stop", logger.Ctx{"timeout": time.Duration(val) * time.Second, "err": err})
+				instanceForcedStopWarn(s, inst, fmt.Sprintf("Didn't shut down within %s during cluster member restore", time.Duration(val)*time.Second))
+
+				// On failure, attempt a forceful stop.
+				stopOp, err = source.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "stop", Force: true}, "")
+				if err != nil {
+					// If this fails too, fail the whole operation.
+					return fmt.Errorf("Failed to stop instance %q: %w", inst.Name(), err)
+				}
+
+				// Wait for the forceful stop to complete.
+				err = stopOp.Wait()
+				if err != nil && !strings.Contains(err.Error(), "The instance is already stopped") {
+					return fmt.Errorf("Failed to stop instance %q: %w", inst.Name(), err)
+				}
+			} else {
+				instanceForcedStopResolve(s, inst)
 			}
-		} else {
-			instanceForcedStopResolve(s, inst)
+
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 
 		// Keep it marked as running so that a retried restore still starts it if the return fails.
@@ -986,6 +1005,10 @@ func restoreClusterMemberFunc(inst instance.Instance, op *operations.Operation, 
 	}
 
 	_ = op.ExtendMetadata(map[string]any{"evacuation_progress": fmt.Sprintf("Starting %q in project %q", inst.Name(), inst.Project().Name)})
+
+	// The start is a step of the restore, so the stop of a failed start keeps an ephemeral instance.
+	release := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
+	defer release()
 
 	err = inst.Start(false)
 	if err != nil {
@@ -1234,6 +1257,46 @@ func autoHealClusterTask(d *Daemon) (task.Func, task.Schedule) {
 	return f, task.Every(time.Minute)
 }
 
+// healStartInstance starts a healed instance on its target, retrying every interval for up to five minutes.
+func healStartInstance(ctx context.Context, dest incus.InstanceServer, name string, interval time.Duration) error {
+	startCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	// retry waits for the next attempt, returning false once the time is up.
+	retry := func(err error) bool {
+		logger.Warn("Failed starting healed instance, retrying", logger.Ctx{"instance": name, "err": err})
+
+		select {
+		case <-startCtx.Done():
+			return false
+		case <-time.After(interval):
+			return true
+		}
+	}
+
+	// Keep an ephemeral instance through every failed start, retrying the flag change as it needs the storage too.
+	for {
+		entered := false
+		err := instanceKeepEphemeral(dest, name, func() error {
+			entered = true
+
+			for {
+				startOp, err := dest.UpdateInstanceState(name, api.InstanceStatePut{Action: "start"}, "")
+				if err == nil {
+					err = startOp.Wait()
+				}
+
+				if err == nil || !retry(err) {
+					return err
+				}
+			}
+		})
+		if err == nil || entered || !retry(err) {
+			return err
+		}
+	}
+}
+
 func healClusterMember(d *Daemon, op *operations.Operation, name string) error {
 	s := d.State()
 
@@ -1290,26 +1353,7 @@ func healClusterMember(d *Daemon, op *operations.Operation, name string) error {
 		}
 
 		// Start it back up on target, retrying while the dead member's storage locks expire.
-		startCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-
-		for {
-			startOp, err := dest.UpdateInstanceState(inst.Name(), api.InstanceStatePut{Action: "start"}, "")
-			if err == nil {
-				err = startOp.Wait()
-				if err == nil {
-					return nil
-				}
-			}
-
-			logger.Warn("Failed starting healed instance, retrying", logger.Ctx{"instance": inst.Name(), "err": err})
-
-			select {
-			case <-startCtx.Done():
-				return err
-			case <-time.After(10 * time.Second):
-			}
-		}
+		return healStartInstance(ctx, dest, inst.Name(), 10*time.Second)
 	}
 
 	// The member may have died in the middle of its own evacuation or restore.
