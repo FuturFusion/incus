@@ -258,6 +258,8 @@ func nearLiveMigrationSupported(s *state.State, inst instance.Instance, req api.
 		return errors.New("Near-live migration is only supported for containers")
 	}
 
+	// The pre-copy onto shared storage moves member-local dependent volumes under their own pool and name.
+	changedDependentDisk := ""
 	err := inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 		diskPool, err := storagePools.LoadByName(s, dev.Config["pool"])
 		if err != nil {
@@ -267,6 +269,17 @@ func nearLiveMigrationSupported(s *state.State, inst instance.Instance, req api.
 		diskPoolInfo := diskPool.Driver().Info()
 		if !diskPoolInfo.Remote && !diskPoolInfo.NearLiveMigration {
 			return fmt.Errorf("Near-live migration isn't supported for dependent disk %q on %q storage pools", dev.Name, diskPoolInfo.Name)
+		}
+
+		if !diskPoolInfo.Remote {
+			override, ok := req.Devices[dev.Name]
+			if ok && changedDependentDisk == "" {
+				volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+				overrideVolName, _ := internalInstance.SplitVolumeSource(override["source"])
+				if (override["pool"] != "" && override["pool"] != dev.Config["pool"]) || (override["source"] != "" && overrideVolName != volName) {
+					changedDependentDisk = dev.Name
+				}
+			}
 		}
 
 		return nil
@@ -292,6 +305,10 @@ func nearLiveMigrationSupported(s *state.State, inst instance.Instance, req api.
 	poolInfo := pool.Driver().Info()
 	if !poolInfo.Remote && !poolInfo.NearLiveMigration {
 		return fmt.Errorf("Near-live migration isn't supported on %q storage pools", poolInfo.Name)
+	}
+
+	if poolInfo.Remote && changedDependentDisk != "" {
+		return fmt.Errorf("Can't change the pool or volume of dependent disk %q during a near-live move with the root disk on shared storage; stop the instance and retry the move", changedDependentDisk)
 	}
 
 	return nil

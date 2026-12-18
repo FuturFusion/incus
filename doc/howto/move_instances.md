@@ -38,6 +38,7 @@ If you need to adapt the configuration for the instance to run on the target ser
 
 Within a cluster, a move to another member in the same project (with the default `--mode`) keeps the instance's own configuration: apart from a new storage pool given with `--storage` and changes to its existing local `dependent` disks, it refuses `--config`, `--device`, `--profile` and `--no-profiles` changes, which you can make before or after the move.
 A near-live move of a running instance (`--stateless --refresh`) on member-local storage applies such changes, while relocating an instance away from an offline cluster member accepts none of them.
+When the root disk is on shared storage, a near-live move can't change the pool or volume of a `dependent` disk on member-local storage; stop the instance to move it with such a change.
 
 For cross-server moves and same-server moves that use the copy-then-delete fallback, `incus move` copies the instance and then deletes the source.
 The copy doesn't include the stored backups of the instance (see [`incus info`](incus_info.md)), and deleting the source would delete them.

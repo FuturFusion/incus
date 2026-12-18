@@ -148,6 +148,34 @@ func diskHasLimitsConfig(dev deviceConfig.Device) bool {
 	return false
 }
 
+// diskLimitClear marks the throttle components that a live update removes.
+type diskLimitClear struct {
+	readBps   bool
+	readIops  bool
+	writeBps  bool
+	writeIops bool
+}
+
+// diskLimitsRemoved returns the throttle components that the old device config sets and the new one doesn't.
+func diskLimitsRemoved(oldConfig deviceConfig.Device, newConfig deviceConfig.Device) (diskLimitClear, error) {
+	oldLimits, err := diskParseLimits(oldConfig)
+	if err != nil {
+		return diskLimitClear{}, err
+	}
+
+	newLimits, err := diskParseLimits(newConfig)
+	if err != nil {
+		return diskLimitClear{}, err
+	}
+
+	return diskLimitClear{
+		readBps:   oldLimits.readBps > 0 && newLimits.readBps == 0,
+		readIops:  oldLimits.readIops > 0 && newLimits.readIops == 0,
+		writeBps:  oldLimits.writeBps > 0 && newLimits.writeBps == 0,
+		writeIops: oldLimits.writeIops > 0 && newLimits.writeIops == 0,
+	}, nil
+}
+
 // diskSourceNotFoundError error used to indicate source not found.
 type diskSourceNotFoundError struct {
 	msg string
@@ -1207,7 +1235,7 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 	runConf.PostHooks = append(runConf.PostHooks, func() error {
 		runConf := deviceConfig.RunConfig{}
 
-		err := d.generateLimits(&runConf)
+		err := d.generateLimits(&runConf, diskLimitClear{})
 		if err != nil {
 			return err
 		}
@@ -2070,7 +2098,13 @@ func (d *disk) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 		runConf := deviceConfig.RunConfig{}
 
 		if d.inst.Type() == instancetype.Container {
-			err := d.generateLimits(&runConf)
+			// The cgroup keeps a throttle until it's written again, so clear the ones this update removes.
+			removed, err := diskLimitsRemoved(oldDevices[d.name], d.config)
+			if err != nil {
+				return err
+			}
+
+			err = d.generateLimits(&runConf, removed)
 			if err != nil {
 				return err
 			}
@@ -2176,8 +2210,8 @@ func (d *disk) applyQuota(remount bool) error {
 	return nil
 }
 
-// generateLimits adds a set of cgroup rules to apply specified limits to the supplied RunConfig.
-func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
+// generateLimits adds the cgroup rules that apply the specified limits and clear the removed ones to the supplied RunConfig.
+func (d *disk) generateLimits(runConf *deviceConfig.RunConfig, removed diskLimitClear) error {
 	// Disk throttle limits.
 	hasDiskLimits := false
 	for _, dev := range d.inst.ExpandedDevices() {
@@ -2190,7 +2224,10 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 		}
 	}
 
-	if hasDiskLimits {
+	// Without the IO controller no throttle can have been applied, so there is nothing to clear.
+	clearing := removed != (diskLimitClear{}) && cgroup.Supports(cgroup.IO)
+
+	if hasDiskLimits || clearing {
 		if !cgroup.Supports(cgroup.IO) {
 			return errors.New("Cannot apply disk limits as IO cgroup controller is missing")
 		}
@@ -2232,6 +2269,31 @@ func (d *disk) generateLimits(runConf *deviceConfig.RunConfig) error {
 				if err != nil {
 					return err
 				}
+			}
+
+			// Clear the removed throttles that no disk sets on this block any more.
+			var resets []string
+			if removed.readBps && limit.readBps == 0 {
+				resets = append(resets, "rbps=max")
+			}
+
+			if removed.readIops && limit.readIops == 0 {
+				resets = append(resets, "riops=max")
+			}
+
+			if removed.writeBps && limit.writeBps == 0 {
+				resets = append(resets, "wbps=max")
+			}
+
+			if removed.writeIops && limit.writeIops == 0 {
+				resets = append(resets, "wiops=max")
+			}
+
+			if len(resets) > 0 {
+				runConf.CGroups = append(runConf.CGroups, deviceConfig.RunConfigItem{
+					Key:   "io.max",
+					Value: block + " " + strings.Join(resets, " "),
+				})
 			}
 		}
 	}
