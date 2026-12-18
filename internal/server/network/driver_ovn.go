@@ -4617,6 +4617,16 @@ func (n *ovn) deleteExternalInterfaces() error {
 			continue
 		}
 
+		associatedPort, err := vswitch.GetInterfaceAssociatedOVNSwitchPort(context.TODO(), entry)
+		if err != nil && !errors.Is(err, ovs.ErrNotFound) {
+			return fmt.Errorf("Failed getting OVS association of external interface %q: %w", entry, err)
+		}
+
+		// Leave the host side alone if another network has taken the interface over.
+		if associatedPort != "" && associatedPort != string(n.getExternalInterfacePortName(entry)) {
+			continue
+		}
+
 		err = vswitch.DeleteBridgePort(context.TODO(), integrationBridge, entry)
 		if err != nil {
 			return fmt.Errorf("Failed detaching external interface %q: %w", entry, err)
