@@ -383,3 +383,173 @@ func TestCheckClusterTargetRestriction_RestrictedFalse(t *testing.T) {
 	err = project.CheckClusterTargetRestriction(authorizer, req, p, "n1")
 	assert.NoError(t, err)
 }
+
+// Count limits exempt only copy or migration refreshes with an existing target.
+func TestAllowInstanceCreation_RefreshCountLimits(t *testing.T) {
+	copyRefresh := api.InstanceSource{Type: "copy", Source: "src", Refresh: true}
+	containerLimit := `Reached maximum number of instances of type "container" in project "p1"`
+
+	tests := []struct {
+		name     string
+		config   map[string]string
+		instType instancetype.Type
+		req      api.InstancesPost
+		err      string
+	}{
+		{
+			name:     "copy-container",
+			config:   map[string]string{"limits.containers": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeContainer, Source: copyRefresh},
+		},
+		{
+			name:     "copy-vm",
+			config:   map[string]string{"limits.virtual-machines": "1"},
+			instType: instancetype.VM,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeVM, Source: copyRefresh},
+		},
+		{
+			name:     "copy-total",
+			config:   map[string]string{"limits.instances": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeContainer, Source: copyRefresh},
+		},
+		{
+			name:     "migration-push",
+			config:   map[string]string{"limits.containers": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeContainer, Source: api.InstanceSource{Type: "migration", Mode: "push", Refresh: true}},
+		},
+		{
+			name:     "absent-refresh-target",
+			config:   map[string]string{"limits.containers": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c2", Type: api.InstanceTypeContainer, Source: copyRefresh},
+			err:      containerLimit,
+		},
+		{
+			name:     "non-refresh-migration-existing-name",
+			config:   map[string]string{"limits.containers": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeContainer, Source: api.InstanceSource{Type: "migration", Mode: "push"}},
+			err:      containerLimit,
+		},
+		{
+			name:     "other-source-refresh-flag",
+			config:   map[string]string{"limits.containers": "1"},
+			instType: instancetype.Container,
+			req:      api.InstancesPost{Name: "c1", Type: api.InstanceTypeContainer, Source: api.InstanceSource{Type: "image", Alias: "a", Refresh: true}},
+			err:      containerLimit,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, cleanup := db.NewTestClusterTx(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+			require.NoError(t, err)
+
+			err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, tt.config)
+			require.NoError(t, err)
+
+			_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+				Project:      "p1",
+				Name:         "c1",
+				Type:         tt.instType,
+				Architecture: 1,
+				Node:         "none",
+			})
+			require.NoError(t, err)
+
+			req := tt.req
+			req.Profiles = []string{}
+
+			err = project.AllowInstanceCreation(tx, "p1", req)
+			if tt.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.err)
+			}
+		})
+	}
+}
+
+// Refreshes of existing instances still undergo restriction and aggregate checks.
+func TestAllowInstanceCreation_RefreshStillValidatesRequest(t *testing.T) {
+	tests := []struct {
+		name       string
+		config     map[string]string
+		instConfig map[string]string
+		put        api.InstancePut
+		err        string
+	}{
+		{
+			name: "restricted-device",
+			config: map[string]string{
+				"limits.containers":        "1",
+				"restricted":               "true",
+				"restricted.devices.disk":  "block",
+				"features.profiles":        "true",
+				"features.storage.volumes": "true",
+			},
+			put: api.InstancePut{
+				Profiles: []string{},
+				Devices: map[string]map[string]string{
+					"host": {"type": "disk", "source": "/srv/host", "path": "/mnt/host"},
+				},
+			},
+			err: `Failed checking if instance creation allowed: Invalid device "host" on container "c1" of project "p1": Disk devices are forbidden`,
+		},
+		{
+			name:       "request-exceeds-memory-limit",
+			config:     map[string]string{"limits.containers": "1", "limits.memory": "4GiB"},
+			instConfig: map[string]string{"limits.memory": "1GiB"},
+			put: api.InstancePut{
+				Profiles: []string{},
+				Config:   map[string]string{"limits.memory": "5GiB"},
+			},
+			err: `Failed checking if instance creation allowed: Reached maximum aggregate value "4GiB" for "limits.memory" in project "p1"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, cleanup := db.NewTestClusterTx(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+			require.NoError(t, err)
+
+			err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, tt.config)
+			require.NoError(t, err)
+
+			instID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+				Project:      "p1",
+				Name:         "c1",
+				Type:         instancetype.Container,
+				Architecture: 1,
+				Node:         "none",
+			})
+			require.NoError(t, err)
+
+			if tt.instConfig != nil {
+				err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instID, tt.instConfig)
+				require.NoError(t, err)
+			}
+
+			req := api.InstancesPost{
+				InstancePut: tt.put,
+				Name:        "c1",
+				Type:        api.InstanceTypeContainer,
+				Source:      api.InstanceSource{Type: "copy", Source: "src", Refresh: true},
+			}
+
+			err = project.AllowInstanceCreation(tx, "p1", req)
+			assert.EqualError(t, err, tt.err)
+		})
+	}
+}

@@ -118,14 +118,21 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 		}
 	}
 
-	err = checkInstanceCountLimit(info, instanceType)
-	if err != nil {
-		return err
-	}
+	// A refresh of an existing instance creates none, so it isn't counted against the instance-count limits.
+	existingRefresh := req.Source.Refresh && (req.Source.Type == "copy" || req.Source.Type == "migration") && slices.ContainsFunc(info.Instances, func(inst api.Instance) bool {
+		return inst.Name == req.Name
+	})
 
-	err = checkTotalInstanceCountLimit(info)
-	if err != nil {
-		return err
+	if !existingRefresh {
+		err = checkInstanceCountLimit(info, instanceType)
+		if err != nil {
+			return err
+		}
+
+		err = checkTotalInstanceCountLimit(info)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Add the instance being created.
