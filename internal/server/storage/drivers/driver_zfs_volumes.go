@@ -4180,10 +4180,16 @@ func (d *zfs) VolumeSnapshots(vol Volume, op *operations.Operation) ([]string, e
 	return snapshots, nil
 }
 
-// CanRestoreVolume restores a volume from a snapshot.
+// CanRestoreVolume checks whether a volume can be restored from a snapshot.
 func (d *zfs) CanRestoreVolume(vol Volume, snapshotName string) error {
+	return d.canRestoreVolume(vol, snapshotName, true)
+}
+
+// canRestoreVolume checks whether a volume can be restored from a snapshot, and the filesystem volume of a VM with checkCompanion.
+func (d *zfs) canRestoreVolume(vol Volume, snapshotName string, checkCompanion bool) error {
 	// Get the list of snapshots.
-	entries, err := d.getDatasets(d.dataset(vol, false), "snapshot")
+	dataset := d.dataset(vol, false)
+	entries, err := d.getDatasets(dataset, "snapshot")
 	if err != nil {
 		return err
 	}
@@ -4214,6 +4220,23 @@ func (d *zfs) CanRestoreVolume(vol Volume, snapshotName string) error {
 		}
 	}
 
+	// The requested snapshot must exist on the dataset itself.
+	if idx < 0 {
+		return fmt.Errorf("Snapshot %q cannot be restored because it is missing from dataset %q", snapshotName, dataset)
+	}
+
+	// For VMs, check the filesystem volume before any later snapshot is deleted or anything is rolled back.
+	if checkCompanion && vol.IsVMBlock() {
+		err := d.canRestoreVolume(vol.NewVMBlockFilesystemVolume(), snapshotName, false)
+		if err != nil {
+			// Only the block's deletion request is returned by this check.
+			_, deleteSnapshots := errors.AsType[ErrDeleteSnapshots](err)
+			if !deleteSnapshots {
+				return err
+			}
+		}
+	}
+
 	// Check if snapshot removal is allowed.
 	if len(snapshots) > 0 {
 		if util.IsFalseOrEmpty(vol.ExpandedConfig("zfs.remove_snapshots")) {
@@ -4235,7 +4258,8 @@ func (d *zfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 }
 
 func (d *zfs) restoreVolume(vol Volume, snapshotName string, isMigration bool, op *operations.Operation) error {
-	err := d.CanRestoreVolume(vol, snapshotName)
+	// A VM migration refresh checks each component on its own, as the filesystem volume is received first.
+	err := d.canRestoreVolume(vol, snapshotName, !isMigration)
 	if err != nil {
 		return err
 	}
