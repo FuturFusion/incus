@@ -63,29 +63,50 @@ func Connect(address string, networkCert *localtls.CertInfo, serverCert *localtl
 
 	// Always set a proxy function to have cluster traffic bypass any configured HTTP proxy.
 	proxy := func(req *http.Request) (*url.URL, error) {
+		// Only this member states the requestor, so drop any requestor headers copied from a client's request.
+		for _, header := range []string{request.HeaderForwardedUsername, request.HeaderForwardedProtocol, request.HeaderForwardedClaims, request.HeaderForwardedAddress} {
+			req.Header.Del(header)
+		}
+
 		// If dealing with a user request, proxy through the requestor.
 		if r != nil {
 			ctx := r.Context()
 
-			val, ok := ctx.Value(request.CtxUsername).(string)
-			if ok {
-				req.Header.Add(request.HeaderForwardedUsername, val)
+			stringValue := func(key request.CtxKey) string {
+				val, ok := ctx.Value(key).(string)
+				if !ok {
+					return ""
+				}
+
+				return val
 			}
 
-			val, ok = ctx.Value(request.CtxProtocol).(string)
-			if ok {
-				req.Header.Add(request.HeaderForwardedProtocol, val)
+			username, protocol, claimsKey, requestorAddress := stringValue(request.CtxUsername), stringValue(request.CtxProtocol), request.CtxClaims, r.RemoteAddr
+
+			// A request that another member forwarded here keeps the original requestor that member stated.
+			if protocol == "cluster" && stringValue(request.CtxForwardedProtocol) != "" {
+				username, protocol, claimsKey, requestorAddress = stringValue(request.CtxForwardedUsername), stringValue(request.CtxForwardedProtocol), request.CtxForwardedClaims, stringValue(request.CtxForwardedAddress)
 			}
 
-			claims, ok := ctx.Value(request.CtxClaims).(map[string]any)
+			if username != "" {
+				req.Header.Set(request.HeaderForwardedUsername, username)
+			}
+
+			if protocol != "" {
+				req.Header.Set(request.HeaderForwardedProtocol, protocol)
+			}
+
+			claims, ok := ctx.Value(claimsKey).(map[string]any)
 			if ok && len(claims) > 0 {
 				encoded, err := json.Marshal(claims)
 				if err == nil {
-					req.Header.Add(request.HeaderForwardedClaims, string(encoded))
+					req.Header.Set(request.HeaderForwardedClaims, string(encoded))
 				}
 			}
 
-			req.Header.Add(request.HeaderForwardedAddress, r.RemoteAddr)
+			if requestorAddress != "" {
+				req.Header.Set(request.HeaderForwardedAddress, requestorAddress)
+			}
 		}
 
 		return nil, nil

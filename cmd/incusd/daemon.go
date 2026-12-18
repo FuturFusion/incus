@@ -889,13 +889,23 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 
 			// Add forwarded requestor data.
 			if protocol == "cluster" {
+				// Reject multiple requestor values, including those produced by older members on redirects or later hops.
+				for _, header := range []string{request.HeaderForwardedUsername, request.HeaderForwardedProtocol, request.HeaderForwardedClaims, request.HeaderForwardedAddress} {
+					if len(r.Header.Values(header)) > 1 {
+						logger.Warn("Rejecting cluster request with multiple forwarded requestor header values", logger.Ctx{"ip": r.RemoteAddr, "header": header})
+						_ = response.BadRequest(fmt.Errorf("Multiple values for forwarded requestor header %q", header)).Render(w)
+						return
+					}
+				}
+
 				// Add authentication/authorization context data.
 				ctx = context.WithValue(ctx, request.CtxForwardedAddress, r.Header.Get(request.HeaderForwardedAddress))
 				ctx = context.WithValue(ctx, request.CtxForwardedUsername, r.Header.Get(request.HeaderForwardedUsername))
 				ctx = context.WithValue(ctx, request.CtxForwardedProtocol, r.Header.Get(request.HeaderForwardedProtocol))
 
+				// Claims only exist for an OIDC requestor.
 				forwardedClaims := r.Header.Get(request.HeaderForwardedClaims)
-				if forwardedClaims != "" {
+				if forwardedClaims != "" && r.Header.Get(request.HeaderForwardedProtocol) == api.AuthenticationMethodOIDC {
 					forwarded := map[string]any{}
 					err := json.Unmarshal([]byte(forwardedClaims), &forwarded)
 					if err != nil {
