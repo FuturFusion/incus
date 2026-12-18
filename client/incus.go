@@ -28,13 +28,13 @@ type ProtocolIncus struct {
 	ctxConnected       context.Context
 	ctxConnectedCancel context.CancelFunc
 
-	// eventConns contains event listener connections associated to a project name (or empty for all projects).
+	// eventConns contains event listener connections keyed by the listeners' events URL.
 	eventConns map[string]*websocket.Conn
 
 	// eventConnsLock controls write access to the eventConns.
 	eventConnsLock sync.Mutex
 
-	// eventListeners is a slice of event listeners associated to a project name (or empty for all projects).
+	// eventListeners contains event listeners keyed by the listeners' events URL.
 	eventListeners     map[string][]*EventListener
 	eventListenersLock sync.Mutex
 

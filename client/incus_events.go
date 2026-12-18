@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,16 +47,6 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 		return nil, errors.New("Unexpected empty project in connection info")
 	}
 
-	if !allProjects {
-		listener.projectName = connInfo.Project
-	}
-
-	// There is an existing Go routine for the required project filter, so just add another target.
-	if r.eventListeners[listener.projectName] != nil {
-		r.eventListeners[listener.projectName] = append(r.eventListeners[listener.projectName], &listener)
-		return &listener, nil
-	}
-
 	// Setup a new connection with Incus
 	var queryParams []string
 
@@ -64,6 +55,11 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 	}
 
 	if len(eventTypes) > 0 {
+		// Canonicalize the event types without modifying the caller's slice.
+		eventTypes = slices.Clone(eventTypes)
+		slices.Sort(eventTypes)
+		eventTypes = slices.Compact(eventTypes)
+
 		for i := range len(eventTypes) {
 			eventTypes[i] = url.QueryEscape(eventTypes[i])
 		}
@@ -81,6 +77,15 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 		return nil, err
 	}
 
+	// Listeners share a connection only when they request the same events.
+	listener.connectionKey = eventsURL
+
+	// There is an existing Go routine for the required events, so just add another target.
+	if r.eventListeners[listener.connectionKey] != nil {
+		r.eventListeners[listener.connectionKey] = append(r.eventListeners[listener.connectionKey], &listener)
+		return &listener, nil
+	}
+
 	// Connect websocket and save.
 	wsConn, err := r.websocket(eventsURL)
 	if err != nil {
@@ -88,7 +93,7 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 	}
 
 	r.eventConnsLock.Lock()
-	r.eventConns[listener.projectName] = wsConn // Save for others to use.
+	r.eventConns[listener.connectionKey] = wsConn // Save for others to use.
 	r.eventConnsLock.Unlock()
 
 	// The server pings every 10s, so a silent connection is a dead one.
@@ -105,7 +110,7 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 	})
 
 	// Initialize the event listener list if we were able to connect to the events websocket.
-	r.eventListeners[listener.projectName] = []*EventListener{&listener}
+	r.eventListeners[listener.connectionKey] = []*EventListener{&listener}
 
 	// Spawn a watcher that will close the websocket connection after all
 	// listeners are gone.
@@ -118,8 +123,8 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 			case <-stopCh:
 				// The reader is gone, close our connection and clear it if still current.
 				r.eventConnsLock.Lock()
-				if r.eventConns[listener.projectName] == wsConn {
-					delete(r.eventConns, listener.projectName)
+				if r.eventConns[listener.connectionKey] == wsConn {
+					delete(r.eventConns, listener.connectionKey)
 				}
 
 				r.eventConnsLock.Unlock()
@@ -131,19 +136,19 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 
 			r.eventListenersLock.Lock()
 			r.eventConnsLock.Lock()
-			if r.ctxConnected.Err() != nil || len(r.eventListeners[listener.projectName]) == 0 {
+			if r.ctxConnected.Err() != nil || len(r.eventListeners[listener.connectionKey]) == 0 {
 				// We don't need the connection anymore, disconnect and clear.
-				if r.eventConns[listener.projectName] == wsConn {
+				if r.eventConns[listener.connectionKey] == wsConn {
 					_ = wsConn.Close()
-					delete(r.eventConns, listener.projectName)
+					delete(r.eventConns, listener.connectionKey)
 				}
 
 				// Tell any listener still around that we're going away.
-				for _, l := range r.eventListeners[listener.projectName] {
+				for _, l := range r.eventListeners[listener.connectionKey] {
 					l.ctxCancel()
 				}
 
-				r.eventListeners[listener.projectName] = nil
+				r.eventListeners[listener.connectionKey] = nil
 				r.eventListenersLock.Unlock()
 				r.eventConnsLock.Unlock()
 
@@ -165,14 +170,14 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 				defer r.eventListenersLock.Unlock()
 
 				// Tell all the current listeners about the failure
-				for _, listener := range r.eventListeners[listener.projectName] {
+				for _, listener := range r.eventListeners[listener.connectionKey] {
 					listener.err = err
 					listener.ctxCancel()
 				}
 
 				// And remove them all from the list so that when watcher routine runs it will
 				// close the websocket connection.
-				r.eventListeners[listener.projectName] = nil
+				r.eventListeners[listener.connectionKey] = nil
 
 				close(stopCh) // Instruct watcher go routine to cleanup.
 
@@ -195,7 +200,7 @@ func (r *ProtocolIncus) getEvents(allProjects bool, eventTypes []string) (*Event
 
 			// Send the message to all handlers
 			r.eventListenersLock.Lock()
-			for _, listener := range r.eventListeners[listener.projectName] {
+			for _, listener := range r.eventListeners[listener.connectionKey] {
 				listener.send(event)
 			}
 

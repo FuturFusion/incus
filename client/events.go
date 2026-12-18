@@ -19,11 +19,11 @@ type EventListener struct {
 	ctxCancel context.CancelFunc
 	err       error
 
-	// projectName stores which project this event listener is associated with (empty for all projects).
-	projectName string
-	targets     []*EventTarget
-	channels    []*eventChannel
-	targetsLock sync.Mutex
+	// connectionKey stores the events URL requested by this listener.
+	connectionKey string
+	targets       []*EventTarget
+	channels      []*eventChannel
+	targetsLock   sync.Mutex
 }
 
 // The EventTarget struct is returned to the caller of AddHandler and used in RemoveHandler.
@@ -195,11 +195,11 @@ func (e *EventListener) Disconnect() {
 	defer e.r.eventListenersLock.Unlock()
 
 	// Locate and remove it from the global list
-	for i, listener := range e.r.eventListeners[e.projectName] {
+	for i, listener := range e.r.eventListeners[e.connectionKey] {
 		if listener == e {
-			copy(e.r.eventListeners[e.projectName][i:], e.r.eventListeners[e.projectName][i+1:])
-			e.r.eventListeners[e.projectName][len(e.r.eventListeners[e.projectName])-1] = nil
-			e.r.eventListeners[e.projectName] = e.r.eventListeners[e.projectName][:len(e.r.eventListeners[e.projectName])-1]
+			copy(e.r.eventListeners[e.connectionKey][i:], e.r.eventListeners[e.connectionKey][i+1:])
+			e.r.eventListeners[e.connectionKey][len(e.r.eventListeners[e.connectionKey])-1] = nil
+			e.r.eventListeners[e.connectionKey] = e.r.eventListeners[e.connectionKey][:len(e.r.eventListeners[e.connectionKey])-1]
 			break
 		}
 	}
