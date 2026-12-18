@@ -69,8 +69,16 @@ func tlsHTTPClient(client *http.Client, tlsClientCert string, tlsClientKey strin
 
 			tlsConn := tls.Client(conn, config)
 
-			// Validate the connection
-			err = tlsConn.Handshake()
+			// Honor the dial context and the transport's TLS handshake timeout.
+			handshakeCtx := ctx
+			handshakeTimeout := transport.TLSHandshakeTimeout
+			if handshakeTimeout != 0 {
+				var cancel context.CancelFunc
+				handshakeCtx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+				defer cancel()
+			}
+
+			err = tlsConn.HandshakeContext(handshakeCtx)
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
