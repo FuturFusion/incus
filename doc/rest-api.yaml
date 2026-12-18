@@ -18476,7 +18476,7 @@ paths:
                 - networks
     /1.0/operations:
         get:
-            description: Returns a JSON object of operation type to operation list (URLs).
+            description: Returns a JSON object mapping lowercase operation status names (such as running or success) to lists of operation URLs.
             operationId: operations_get
             parameters:
                 - description: Project name
@@ -18501,7 +18501,7 @@ paths:
                                     items:
                                         type: string
                                     type: array
-                                description: JSON object of operation types to operation URLs
+                                description: JSON object mapping lowercase operation status names to lists of operation URLs
                                 example:
                                     running:
                                         - /1.0/operations/6916c8a6-9b7d-4abd-90b3-aedfec7ec7da
@@ -18794,7 +18794,7 @@ paths:
                 - operations
     /1.0/operations?recursion=1:
         get:
-            description: Returns a list of operations (structs).
+            description: Returns a JSON object mapping lowercase operation status names (such as running or success) to lists of operations.
             operationId: operations_get_recursion1
             parameters:
                 - description: Project name
@@ -18815,10 +18815,12 @@ paths:
                         description: Sync response
                         properties:
                             metadata:
-                                description: List of operations
-                                items:
-                                    $ref: '#/definitions/Operation'
-                                type: array
+                                additionalProperties:
+                                    items:
+                                        $ref: '#/definitions/Operation'
+                                    type: array
+                                description: JSON object mapping lowercase operation status names to lists of operations
+                                type: object
                             status:
                                 description: Status description
                                 example: Success
