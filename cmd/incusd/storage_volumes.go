@@ -70,7 +70,7 @@ var storagePoolVolumeTypeCmd = APIEndpoint{
 	Delete: APIEndpointAction{Handler: storagePoolVolumeDelete, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanEdit, "poolName", "type", "volumeName", "location")},
 	Get:    APIEndpointAction{Handler: storagePoolVolumeGet, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanView, "poolName", "type", "volumeName", "location")},
 	Patch:  APIEndpointAction{Handler: storagePoolVolumePatch, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanEdit, "poolName", "type", "volumeName", "location")},
-	Post:   APIEndpointAction{Handler: storagePoolVolumePost, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanEdit, "poolName", "type", "volumeName", "location")},
+	Post:   APIEndpointAction{Handler: storagePoolVolumePost, AccessHandler: allowStorageVolumePost(false)},
 	Put:    APIEndpointAction{Handler: storagePoolVolumePut, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanEdit, "poolName", "type", "volumeName", "location")},
 }
 
@@ -1002,6 +1002,14 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 		// A shared volume has no owning member, so route it like a copy naming this member.
 		if !sharedCopy {
+			// A copy pulled from another member needs the same source access as a local copy.
+			if req.Source.Type == "copy" {
+				_, _, err = storageVolumeCopySourceCheck(s, r, projectName, poolName, req.Source)
+				if err != nil {
+					return response.SmartError(err)
+				}
+			}
+
 			if nodeAddress == "" {
 				return response.BadRequest(errors.New("The source is currently offline"))
 			}
@@ -1020,20 +1028,8 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return doVolumeCreateOrCopy(s, r, request.ProjectParam(r), projectName, poolName, &req)
 	case "copy":
 		// Check that the caller is allowed to view the source volume.
-		srcProjectName := projectName
-		if req.Source.Project != "" {
-			srcProjectName, err = project.StorageVolumeProject(s.DB.Cluster, req.Source.Project, db.StoragePoolVolumeTypeCustom)
-			if err != nil {
-				return response.SmartError(err)
-			}
-		}
-
-		srcPoolName := req.Source.Pool
-		if srcPoolName == "" {
-			srcPoolName = poolName
-		}
-
-		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(srcProjectName, srcPoolName, db.StoragePoolVolumeTypeNameCustom, req.Source.Name, req.Source.Location), auth.EntitlementCanView)
+		var srcProjectName, srcPoolName string
+		srcProjectName, srcPoolName, err = storageVolumeCopySourceCheck(s, r, projectName, poolName, req.Source)
 		if err != nil {
 			return response.SmartError(err)
 		}

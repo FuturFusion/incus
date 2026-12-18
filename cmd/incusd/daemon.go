@@ -304,6 +304,12 @@ func allowAuthenticated(d *Daemon, r *http.Request) response.Response {
 // a fingerprint, the mux var for certificate fingerprints is "fingerprint", so that string should be passed in.
 // Mux vars should always be passed in with the same order they appear in the API route.
 func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, muxVars ...string) func(d *Daemon, r *http.Request) response.Response {
+	return allowPermissionWithFallback(objectType, entitlement, "", nil, muxVars...)
+}
+
+// allowPermissionWithFallback is allowPermission with a fallback entitlement: when the entitlement is cleanly
+// denied and allowFallback accepts the request, the fallback entitlement on the same object is checked instead.
+func allowPermissionWithFallback(objectType auth.ObjectType, entitlement auth.Entitlement, fallback auth.Entitlement, allowFallback func(r *http.Request) bool, muxVars ...string) func(d *Daemon, r *http.Request) response.Response {
 	return func(d *Daemon, r *http.Request) response.Response {
 		// Expansion function to deal with partial fingerprints.
 		expandFingerprint := func(projectName string, fingerprint string) string {
@@ -532,6 +538,14 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
 
 		// Validate whether the user has the needed permission
 		err = s.Authorizer.CheckPermission(r.Context(), r, objectName, entitlement)
+		if err != nil && allowFallback != nil && auth.IsDenied(err) && allowFallback(r) {
+			// Keep the original denial unless the fallback is allowed or fails to reach a decision.
+			fallbackErr := s.Authorizer.CheckPermission(r.Context(), r, objectName, fallback)
+			if fallbackErr == nil || !auth.IsDenied(fallbackErr) {
+				err = fallbackErr
+			}
+		}
+
 		if err != nil {
 			return response.SmartError(err)
 		}
