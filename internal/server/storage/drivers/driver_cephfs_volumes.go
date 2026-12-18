@@ -189,7 +189,10 @@ func (d *cephfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, 
 			_ = d.DeleteVolumeSnapshot(snapVol, op)
 		}
 
-		_ = os.RemoveAll(volPath)
+		// A refresh receives into the existing volume, so only a volume created by this receive is removed.
+		if !volTargetArgs.Refresh {
+			_ = os.RemoveAll(volPath)
+		}
 	}()
 
 	// Ensure the volume is mounted.
