@@ -9913,6 +9913,7 @@ func (n *ovn) PeerDelete(peerName string) error {
 	var peerID int64
 	var targetNetID sql.NullInt64
 	var peer *api.NetworkPeer
+	var mutualPeerNames []string
 
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		dbPeer, err := dbCluster.GetNetworkPeer(ctx, tx.Tx(), n.id, peerName)
@@ -9927,19 +9928,48 @@ func (n *ovn) PeerDelete(peerName string) error {
 			return fmt.Errorf("Failed converting network peer DB object to API object: %w", err)
 		}
 
+		// Find the mutual peer on the target network, which the delete deactivates.
+		if peer.Type == "local" && targetNetID.Valid {
+			peers, err := dbCluster.GetNetworkPeers(ctx, tx.Tx(), dbCluster.NetworkPeerFilter{TargetNetworkID: &n.id})
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+
+			names := []string{}
+			for _, mutualPeer := range peers {
+				if mutualPeer.NetworkID == targetNetID.Int64 {
+					names = append(names, mutualPeer.Name)
+				}
+			}
+
+			mutualPeerNames = names
+		}
+
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	isUsed, err := n.peerIsUsed(peer.Name)
+	aclNames, err := n.peerUsedByACLNames(n.Project(), n.Name(), peer.Name, true)
 	if err != nil {
 		return err
 	}
 
-	if isUsed {
-		return errors.New("Cannot delete a peer that is in use")
+	if len(aclNames) > 0 {
+		return fmt.Errorf("Cannot delete a peer that is in use by network ACL %q in project %q", aclNames[0], n.Project())
+	}
+
+	// An ACL selecting the mutual peer can't compile once the delete deactivates it.
+	for _, mutualPeerName := range mutualPeerNames {
+		aclNames, err := n.peerUsedByACLNames(peer.TargetProject, peer.TargetNetwork, mutualPeerName, true)
+		if err != nil {
+			return err
+		}
+
+		if len(aclNames) > 0 {
+			return fmt.Errorf("Cannot delete a peer that is in use: mutual peer %q of network %q in project %q is used by network ACL %q", mutualPeerName, peer.TargetNetwork, peer.TargetProject, aclNames[0])
+		}
 	}
 
 	if peer.Status == api.NetworkStatusCreated {

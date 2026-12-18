@@ -1608,27 +1608,45 @@ func (n *common) peerIsUsed(peerName string) (bool, error) {
 
 // peerUsedBy returns a list of API endpoints referencing this peer.
 func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
-	usedBy := []string{}
+	aclNames, err := n.peerUsedByACLNames(n.Project(), n.Name(), peerName, firstOnly)
+	if err != nil {
+		return nil, err
+	}
+
+	usedBy := make([]string, 0, len(aclNames))
+	for _, aclName := range aclNames {
+		usedBy = append(usedBy, api.NewURL().Project(n.Project()).Path(version.APIVersion, "network-acls", aclName).String())
+	}
+
+	return usedBy, nil
+}
+
+// peerUsedByACLNames returns the names of the ACLs in a project whose rules select a peer of a network.
+func (n *common) peerUsedByACLNames(projectName string, networkName string, peerName string, firstOnly bool) ([]string, error) {
+	aclNames := []string{}
 
 	rulesUsePeer := func(rules []api.NetworkACLRule) bool {
 		for _, rule := range rules {
-			for _, subject := range util.SplitNTrimSpace(rule.Source, ",", -1, true) {
-				if !strings.HasPrefix(subject, "@") {
-					continue
-				}
+			// Ingress rules select peers by source and egress rules by destination.
+			for _, subjects := range []string{rule.Source, rule.Destination} {
+				for _, subject := range util.SplitNTrimSpace(subjects, ",", -1, true) {
+					if !strings.HasPrefix(subject, "@") {
+						continue
+					}
 
-				peerParts := strings.SplitN(strings.TrimPrefix(subject, "@"), "/", 2)
-				if len(peerParts) != 2 {
-					continue // Not a valid network/peer name combination.
-				}
+					peerParts := strings.SplitN(strings.TrimPrefix(subject, "@"), "/", 2)
+					if len(peerParts) != 2 {
+						continue // Not a valid network/peer name combination.
+					}
 
-				peer := dbCluster.NetworkPeerConnection{
-					NetworkName: peerParts[0],
-					PeerName:    peerParts[1],
-				}
+					peer := dbCluster.NetworkPeerConnection{
+						NetworkName: peerParts[0],
+						PeerName:    peerParts[1],
+					}
 
-				if peer.NetworkName == n.Name() && peer.PeerName == peerName {
-					return true
+					if peer.NetworkName == networkName && peer.PeerName == peerName {
+						return true
+					}
 				}
 			}
 		}
@@ -1640,8 +1658,6 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 
 	// Read the rules with the list, so an ACL deleted or renamed meanwhile can't fail the scan.
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		projectName := n.Project()
-
 		var err error
 		acls, err = dbCluster.GetNetworkACLs(ctx, tx.Tx(), dbCluster.NetworkACLFilter{Project: &projectName})
 
@@ -1652,23 +1668,16 @@ func (n *common) peerUsedBy(peerName string, firstOnly bool) ([]string, error) {
 	}
 
 	for _, aclInfo := range acls {
-		aclName := aclInfo.Name
+		if rulesUsePeer(aclInfo.Ingress) || rulesUsePeer(aclInfo.Egress) {
+			aclNames = append(aclNames, aclInfo.Name)
 
-		// Ingress rules can specify peer names in their Source subjects.
-		for _, rules := range [][]api.NetworkACLRule{aclInfo.Ingress, aclInfo.Egress} {
-			if rulesUsePeer(rules) {
-				usedBy = append(usedBy, api.NewURL().Project(n.Project()).Path(version.APIVersion, "network-acls", aclName).String())
-
-				if firstOnly {
-					return usedBy, err
-				}
-
-				break
+			if firstOnly {
+				return aclNames, nil
 			}
 		}
 	}
 
-	return usedBy, nil
+	return aclNames, nil
 }
 
 // State returns the current state of the network.
