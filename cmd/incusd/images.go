@@ -4705,6 +4705,9 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Use the full fingerprint when the request used a prefix.
+	fingerprint = imgInfo.Fingerprint
+
 	req := api.ImageExportPost{}
 
 	err = json.NewDecoder(r.Body).Decode(&req)
@@ -4744,7 +4747,7 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 		defer logger.WarnOnError(metaFile.Close, "Failed to close metadata file")
 
 		createArgs.MetaFile = metaFile
-		createArgs.MetaName = filepath.Base(imageMetaPath)
+		createArgs.MetaName = imgInfo.Filename
 
 		if util.PathExists(imageRootfsPath) {
 			rootfsFile, err := os.Open(imageRootfsPath)
@@ -4755,11 +4758,11 @@ func imageExportPost(d *Daemon, r *http.Request) response.Response {
 			defer logger.WarnOnError(rootfsFile.Close, "Failed to close rootfs file")
 
 			createArgs.RootfsFile = rootfsFile
-			createArgs.RootfsName = filepath.Base(imageRootfsPath)
+			createArgs.RootfsName = imgInfo.Filename
 		}
 
 		image := api.ImagesPost{
-			Filename: createArgs.MetaName,
+			Filename: imgInfo.Filename,
 			Source: &api.ImagesPostSource{
 				Fingerprint: fingerprint,
 				Secret:      req.Secret,
