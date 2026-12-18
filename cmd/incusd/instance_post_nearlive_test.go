@@ -12,11 +12,13 @@ import (
 
 	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/internal/server/db"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 type nearLiveMigrationTestSuite struct {
@@ -171,6 +173,162 @@ func (s *nearLiveMigrationTestSuite) createVolumeRecord(name string) {
 		return err
 	})
 	s.Require().NoError(err)
+}
+
+// dependentDiskTransferTestInstance yields dependent disks in a fixed order.
+type dependentDiskTransferTestInstance struct {
+	instance.Instance
+
+	disks []deviceConfig.DeviceNamed
+}
+
+// ForEachDependentDiskType visits the test disks in their configured order.
+func (i *dependentDiskTransferTestInstance) ForEachDependentDiskType(action func(deviceConfig.DeviceNamed) error) error {
+	for _, dev := range i.disks {
+		err := action(dev)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// dependentDiskTransferTestTarget tracks destination volumes and interrupts accepted transfers.
+type dependentDiskTransferTestTarget struct {
+	incus.InstanceServer
+
+	volumes      map[string]bool
+	creates      []string
+	deletes      []string
+	sourceOps    []*operations.Operation
+	cancelSource context.CancelFunc
+}
+
+// CreateStoragePoolVolume records the source operation and simulates the destination response.
+func (t *dependentDiskTransferTestTarget) CreateStoragePoolVolume(_ string, req api.StorageVolumesPost) error {
+	t.creates = append(t.creates, req.Name)
+
+	sourceOp, err := operations.OperationGetInternal(path.Base(req.Source.Operation))
+	if err != nil {
+		return err
+	}
+
+	t.sourceOps = append(t.sourceOps, sourceOp)
+	if !req.Source.Refresh && t.volumes[req.Name] {
+		return api.StatusErrorf(http.StatusConflict, "Volume by that name already exists")
+	}
+
+	t.volumes[req.Name] = true
+	t.cancelSource()
+
+	return nil
+}
+
+// DeleteStoragePoolVolume records each deletion attempt and removes an existing volume.
+func (t *dependentDiskTransferTestTarget) DeleteStoragePoolVolume(_, _, name string) error {
+	t.deletes = append(t.deletes, name)
+	if !t.volumes[name] {
+		return api.StatusErrorf(http.StatusNotFound, "Volume %q not found", name)
+	}
+
+	delete(t.volumes, name)
+
+	return nil
+}
+
+// TestDependentDiskTransferRollbackOwnership checks that rollback only deletes accepted target volumes.
+func (s *nearLiveMigrationTestSuite) TestDependentDiskTransferRollbackOwnership() {
+	tests := []struct {
+		name        string
+		instName    string
+		volumes     []string
+		wantErrors  []string
+		wantCreates []string
+		wantDeletes []string
+	}{
+		{
+			name:        "existing_volume_conflict",
+			instName:    "dependent-conflict",
+			volumes:     []string{"existing"},
+			wantErrors:  []string{"Volume by that name already exists", `"existing"`},
+			wantCreates: []string{"existing"},
+		},
+		{
+			name:        "accepted_volume_transfer_failure",
+			instName:    "dependent-transfer-failure",
+			volumes:     []string{"new", "existing"},
+			wantErrors:  []string{`Transfer of dependent volume "new" to destination failed`},
+			wantCreates: []string{"new"},
+			wantDeletes: []string{"new"},
+		},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			req := s.Require()
+
+			// The source operations wait for the target to connect until this shutdown context ends.
+			st := s.d.State()
+			shutdownCtx, cancelSource := context.WithCancel(st.ShutdownCtx)
+			st.ShutdownCtx = shutdownCtx
+
+			target := &dependentDiskTransferTestTarget{
+				volumes:      map[string]bool{"existing": true},
+				cancelSource: cancelSource,
+			}
+
+			defer func() {
+				cancelSource()
+
+				waitCtx, cancelWait := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancelWait()
+
+				for _, sourceOp := range target.sourceOps {
+					_ = sourceOp.Wait(waitCtx)
+				}
+
+				req.NoError(waitCtx.Err(), "Timed out waiting for source operations")
+			}()
+
+			source, createOp, _, err := instance.CreateInternal(st, db.InstanceArgs{Type: instancetype.Container, Name: tt.instName}, nil, true, true, false)
+			req.NoError(err)
+			createOp.Done(nil)
+
+			wrapped := &dependentDiskTransferTestInstance{Instance: source}
+			for _, volName := range tt.volumes {
+				wrapped.disks = append(wrapped.disks, deviceConfig.DeviceNamed{
+					Name: "disk-" + volName,
+					Config: deviceConfig.Device{
+						"type":   "disk",
+						"pool":   daemonTestSuiteDefaultStoragePool,
+						"source": volName,
+						"path":   "/mnt/" + volName,
+					},
+				})
+			}
+
+			transfer := dependentDiskTransfer{
+				s:                st,
+				inst:             wrapped,
+				target:           target,
+				sourceMemberInfo: &db.NodeInfo{Name: "member1", Address: "127.0.0.1:8443"},
+				op:               &operations.Operation{},
+			}
+
+			reverter := revert.New()
+			err = transfer.start(context.Background(), reverter)
+			reverter.Fail()
+
+			for _, wantErr := range tt.wantErrors {
+				req.ErrorContains(err, wantErr)
+			}
+
+			s.Equal(tt.wantCreates, target.creates)
+			s.Equal(tt.wantDeletes, target.deletes)
+			s.Equal(map[string]bool{"existing": true}, target.volumes)
+		})
+	}
 }
 
 // TestNearLiveMigrationPreservesRestartIntent checks that an instance stopped by a near-live migration stays marked as running if it isn't started again.

@@ -36,6 +36,7 @@ type dependentDiskTransfer struct {
 	op               *operations.Operation
 
 	devs               []deviceConfig.DeviceNamed
+	createdOnTarget    map[string]bool
 	storageProjectName string
 	snapPrefix         string
 	snapshots          []string
@@ -74,6 +75,8 @@ func (t *dependentDiskTransfer) start(ctx context.Context, reverter *revert.Reve
 		return err
 	}
 
+	t.createdOnTarget = make(map[string]bool, len(t.devs))
+
 	// Undo the pre-copy if the move doesn't get as far as handing the instance over.
 	reverter.Add(func() {
 		for _, dev := range t.devs {
@@ -90,6 +93,11 @@ func (t *dependentDiskTransfer) start(ctx context.Context, reverter *revert.Reve
 				}
 			} else {
 				logger.Warn("Failed loading storage pool of dependent volume", logger.Ctx{"project": t.inst.Project().Name, "instance": t.inst.Name(), "pool": poolName, "err": err})
+			}
+
+			// A volume of the same name may already exist on the target member, only remove the ones this move created.
+			if !t.createdOnTarget[dev.Name] {
+				continue
 			}
 
 			err = t.target.DeleteStoragePoolVolume(poolName, "custom", volName)
@@ -192,6 +200,11 @@ func (t *dependentDiskTransfer) transfer(ctx context.Context, snapName string, r
 		})
 		if err != nil {
 			return fmt.Errorf("Failed requesting create of dependent volume %q on destination: %w", volName, err)
+		}
+
+		// An accepted create belongs to this move even if the transfer later fails.
+		if !refresh {
+			t.createdOnTarget[dev.Name] = true
 		}
 
 		// The source only finishes once the target has confirmed the transfer, so this covers both ends.
