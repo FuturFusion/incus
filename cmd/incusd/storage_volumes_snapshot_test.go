@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/response"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -498,4 +504,211 @@ func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskCreationPl
 
 func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskExpiryPlacement() {
 	s.checkSnapshotTaskPlacement(true, operationtype.CustomVolumeSnapshotsExpire)
+}
+
+// setupSnapshotItemFailures returns vola and volc on the mock pool and volb on a dir pool, or their expired snapshots.
+func (s *storageVolumesSnapshotTestSuite) setupSnapshotItemFailures(expired bool) []db.StorageVolumeArgs {
+	ctx := context.Background()
+	dirPoolID, err := dbStoragePoolCreateAndUpdateCache(ctx, s.d.State(), "dirpool", "", "dir", map[string]string{"source": s.T().TempDir()})
+	s.Require().NoError(err)
+
+	for _, dir := range []string{"custom", "custom-snapshots"} {
+		s.Require().NoError(os.MkdirAll(filepath.Join(os.Getenv("INCUS_DIR"), "storage-pools", "dirpool", dir), 0o711))
+	}
+
+	now := time.Now()
+	byParent := map[string]db.StorageVolumeArgs{}
+	err = s.d.State().DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.StoragePoolCreated("dirpool")
+		if err != nil {
+			return err
+		}
+
+		mockPoolID, err := tx.GetStoragePoolID(ctx, daemonTestSuiteDefaultStoragePool)
+		if err != nil {
+			return err
+		}
+
+		for name, poolID := range map[string]int64{"vola": mockPoolID, "volb": dirPoolID, "volc": mockPoolID} {
+			_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, name, "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, db.StoragePoolVolumeContentTypeBlock, now.Add(-2*time.Hour))
+			if err != nil {
+				return err
+			}
+
+			if expired {
+				_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, name+"/snap0", "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, now.Add(-time.Hour), now.Add(-time.Minute))
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		var items []db.StorageVolumeArgs
+		if expired {
+			items, err = tx.GetExpiredStorageVolumeSnapshots(ctx, true)
+		} else {
+			items, err = tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeCustom, true)
+		}
+
+		if err != nil {
+			return err
+		}
+
+		for _, item := range items {
+			parentName, _, _ := api.GetParentAndSnapshotName(item.Name)
+			byParent[parentName] = item
+		}
+
+		return nil
+	})
+	s.Require().NoError(err)
+	s.Require().Len(byParent, 3)
+
+	return []db.StorageVolumeArgs{byParent["vola"], byParent["volb"], byParent["volc"]}
+}
+
+// snapshotRecordExists reports whether the custom volume snapshot record exists in the default project.
+func (s *storageVolumesSnapshotTestSuite) snapshotRecordExists(poolName string, name string) bool {
+	exists := false
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.GetStoragePoolVolume(ctx, poolID, api.ProjectDefaultName, db.StoragePoolVolumeTypeCustom, name, true)
+		if err != nil && !response.IsNotFoundError(err) {
+			return err
+		}
+
+		exists = err == nil
+
+		return nil
+	})
+	s.Require().NoError(err)
+
+	return exists
+}
+
+// withoutMockMode runs f with MockMode off, so that the dir pool is a real pool and the mock pool fails to load.
+func (s *storageVolumesSnapshotTestSuite) withoutMockMode(f func() error) error {
+	mockMode := s.d.os.MockMode
+	s.d.os.MockMode = false
+	defer func() { s.d.os.MockMode = mockMode }()
+
+	return f()
+}
+
+func (s *storageVolumesSnapshotTestSuite) TestAutoCreateCustomVolumeSnapshotsItemFailures() {
+	volumes := s.setupSnapshotItemFailures(false)
+
+	volumePath := filepath.Join(os.Getenv("INCUS_DIR"), "storage-pools", "dirpool", "custom", "default_volb")
+	s.Require().NoError(os.MkdirAll(volumePath, 0o711))
+	s.Require().NoError(os.WriteFile(filepath.Join(volumePath, "root.img"), make([]byte, 8192), 0o600))
+
+	err := s.withoutMockMode(func() error {
+		return autoCreateCustomVolumeSnapshots(context.Background(), s.d.State(), volumes)
+	})
+
+	s.EqualError(err, `Error loading pool for volume "vola" (project "default", pool "testrunPool"): Unknown driver`+"\n"+
+		`Error loading pool for volume "volc" (project "default", pool "testrunPool"): Unknown driver`)
+	s.True(s.snapshotRecordExists("dirpool", "volb/snap0"))
+	s.False(s.snapshotRecordExists(daemonTestSuiteDefaultStoragePool, "vola/snap0"))
+	s.False(s.snapshotRecordExists(daemonTestSuiteDefaultStoragePool, "volc/snap0"))
+}
+
+func (s *storageVolumesSnapshotTestSuite) TestPruneExpiredCustomVolumeSnapshotsItemFailures() {
+	snapshots := s.setupSnapshotItemFailures(true)
+	s.T().Cleanup(func() {
+		for _, snapshot := range snapshots {
+			customVolSnapshotsPruneRunning.Delete(snapshot.ID)
+		}
+	})
+
+	err := s.withoutMockMode(func() error {
+		return pruneExpiredCustomVolumeSnapshots(context.Background(), s.d.State(), snapshots)
+	})
+
+	s.EqualError(err, `Error loading pool for volume snapshot "vola/snap0" (project "default", pool "testrunPool"): Unknown driver`+"\n"+
+		`Error loading pool for volume snapshot "volc/snap0" (project "default", pool "testrunPool"): Unknown driver`)
+	s.False(s.snapshotRecordExists("dirpool", "volb/snap0"))
+	s.True(s.snapshotRecordExists(daemonTestSuiteDefaultStoragePool, "vola/snap0"))
+	s.True(s.snapshotRecordExists(daemonTestSuiteDefaultStoragePool, "volc/snap0"))
+
+	for _, snapshot := range snapshots {
+		_, running := customVolSnapshotsPruneRunning.Load(snapshot.ID)
+		s.False(running, snapshot.Name)
+	}
+}
+
+func (s *storageVolumesSnapshotTestSuite) TestStoragePoolVolumeSnapshotsContentType() {
+	cases := []struct {
+		volumeName  string
+		contentType int
+		want        string
+	}{
+		{volumeName: "vol1", contentType: db.StoragePoolVolumeContentTypeBlock, want: "block"},
+		{volumeName: "vol2", contentType: db.StoragePoolVolumeContentTypeFS, want: "filesystem"},
+	}
+
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, daemonTestSuiteDefaultStoragePool)
+		if err != nil {
+			return err
+		}
+
+		for _, c := range cases {
+			_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, c.volumeName, "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, c.contentType, time.Now())
+			if err != nil {
+				return err
+			}
+
+			_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, c.volumeName+"/snap0", "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, time.Now(), time.Time{})
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	s.Require().NoError(err)
+
+	for _, c := range cases {
+		s.Run(c.want, func() {
+			require := s.Require()
+			snapshotsURL := "/1.0/storage-pools/" + daemonTestSuiteDefaultStoragePool + "/volumes/custom/" + c.volumeName + "/snapshots"
+
+			req := httptest.NewRequest(http.MethodGet, snapshotsURL+"?recursion=1", nil)
+			req.SetPathValue("poolName", daemonTestSuiteDefaultStoragePool)
+			req.SetPathValue("type", "custom")
+			req.SetPathValue("volumeName", c.volumeName)
+			recorder := httptest.NewRecorder()
+			require.NoError(storagePoolVolumeSnapshotsTypeGet(s.d, req).Render(recorder))
+			require.Equal(http.StatusOK, recorder.Code)
+
+			var list struct {
+				Metadata []api.StorageVolumeSnapshot `json:"metadata"`
+			}
+
+			require.NoError(json.NewDecoder(recorder.Body).Decode(&list))
+			require.Len(list.Metadata, 1)
+			s.Equal(c.want, list.Metadata[0].ContentType)
+
+			req = httptest.NewRequest(http.MethodGet, snapshotsURL+"/snap0", nil)
+			req.SetPathValue("poolName", daemonTestSuiteDefaultStoragePool)
+			req.SetPathValue("type", "custom")
+			req.SetPathValue("volumeName", c.volumeName)
+			req.SetPathValue("snapshotName", "snap0")
+			recorder = httptest.NewRecorder()
+			require.NoError(storagePoolVolumeSnapshotTypeGet(s.d, req).Render(recorder))
+			require.Equal(http.StatusOK, recorder.Code)
+
+			var single struct {
+				Metadata api.StorageVolumeSnapshot `json:"metadata"`
+			}
+
+			require.NoError(json.NewDecoder(recorder.Body).Decode(&single))
+			s.Equal(c.want, single.Metadata.ContentType)
+		})
+	}
 }

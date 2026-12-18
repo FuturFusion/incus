@@ -551,6 +551,7 @@ func storagePoolVolumeSnapshotsTypeGet(d *Daemon, r *http.Request) response.Resp
 			tmp.Config = vol.Config
 			tmp.Description = vol.Description
 			tmp.Name = vol.Name
+			tmp.ContentType = vol.ContentType
 			tmp.CreatedAt = vol.CreatedAt
 
 			expiryDate := volume.ExpiryDate
@@ -1747,10 +1748,13 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 var customVolSnapshotsPruneRunning = sync.Map{}
 
 func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expiredSnapshots []db.StorageVolumeArgs) error {
+	var failures []error
+
+	// Delete the snapshots sequentially, a failing snapshot doesn't stop the others.
 	for _, v := range expiredSnapshots {
 		err := ctx.Err()
 		if err != nil {
-			return err // Stop if context is cancelled.
+			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
 		_, loaded := customVolSnapshotsPruneRunning.LoadOrStore(v.ID, struct{}{})
@@ -1761,49 +1765,55 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 		pool, err := storagePools.LoadByName(s, v.PoolName)
 		if err != nil {
 			customVolSnapshotsPruneRunning.Delete(v.ID)
-			return fmt.Errorf("Error loading pool for volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error loading pool for volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
+			continue
 		}
 
 		err = pool.DeleteCustomVolumeSnapshot(v.ProjectName, v.Name, nil)
 		customVolSnapshotsPruneRunning.Delete(v.ID)
 		if err != nil {
-			return fmt.Errorf("Error deleting custom volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error deleting custom volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volumes []db.StorageVolumeArgs) error {
-	// Make the snapshots sequentially.
+	var failures []error
+
+	// Make the snapshots sequentially, a failing volume doesn't stop the others.
 	for _, v := range volumes {
 		err := ctx.Err()
 		if err != nil {
-			return err // Stop if context is cancelled.
+			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
 		snapshotName, err := volumeDetermineNextSnapshotName(ctx, s, v, "snap%d")
 		if err != nil {
-			return fmt.Errorf("Error retrieving next snapshot name for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error retrieving next snapshot name for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
+			continue
 		}
 
 		expiry, err := internalInstance.GetExpiry(time.Now(), v.Config["snapshots.expiry"])
 		if err != nil {
-			return fmt.Errorf("Error getting snapshot expiry for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error getting snapshot expiry for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
+			continue
 		}
 
 		pool, err := storagePools.LoadByName(s, v.PoolName)
 		if err != nil {
-			return fmt.Errorf("Error loading pool for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error loading pool for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
+			continue
 		}
 
 		err = pool.CreateCustomVolumeSnapshot(v.ProjectName, v.Name, snapshotName, expiry, false, nil)
 		if err != nil {
-			return fmt.Errorf("Error creating snapshot for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+			failures = append(failures, fmt.Errorf("Error creating snapshot for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 func volumeDetermineNextSnapshotName(ctx context.Context, s *state.State, volume db.StorageVolumeArgs, defaultPattern string) (string, error) {
