@@ -896,7 +896,9 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 //	    $ref: "#/responses/InternalServerError"
 func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance) response.Response {
 	remove := func(op *operations.Operation) error {
-		release, err := reserveSnapshotChange(snapInst)
+		// Refuse snapshot deletion while a backup of the instance is in progress.
+		parentName, _, _ := api.GetParentAndSnapshotName(snapInst.Name())
+		release, err := operationlock.ReserveSnapshotDeletion(snapInst.Project().Name, parentName)
 		if err != nil {
 			return err
 		}

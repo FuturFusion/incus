@@ -52,10 +52,10 @@ const ActionRename Action = "rename"
 // non-reusuable operation that has now completed successfully.
 var ErrNonReusuableSucceeded = errors.New("A matching non-reusable operation has now succeeded")
 
-// ErrSnapshotsLocked is returned when snapshot changes are refused because the instance is being moved, live-migrated or deleted.
+// ErrSnapshotsLocked is returned when a snapshot reservation conflicts with an operation in progress.
 var ErrSnapshotsLocked = errors.New("Instance snapshots can't be changed")
 
-// ErrBackupsLocked is returned when backup creations are refused because the instance is being moved, live-migrated or deleted.
+// ErrBackupsLocked is returned when a backup reservation conflicts with an operation in progress.
 var ErrBackupsLocked = errors.New("Instance backups can't be created")
 
 var (
@@ -65,7 +65,10 @@ var (
 	// snapshotChanges counts the snapshot changes in progress per instance, using the keys of instanceOperations.
 	snapshotChanges = make(map[string]int)
 
-	// backupCreations counts the stored backup creations in progress per instance, using the keys of instanceOperations.
+	// snapshotDeletions counts the API snapshot deletions in progress per instance, using the keys of instanceOperations.
+	snapshotDeletions = make(map[string]int)
+
+	// backupCreations counts backup creations in progress per instance, using the keys of instanceOperations.
 	backupCreations = make(map[string]int)
 
 	// migrationStops counts the moves, migrations and evacuations whose stops must keep the instance, using the keys of instanceOperations.
@@ -108,7 +111,7 @@ func Create(projectName string, instanceName string, apiOp *operations.Operation
 	return createLocked(projectName, instanceName, apiOp, action, createReusuable, reuseExisting)
 }
 
-// CreateMove creates a move lock unless snapshots are changing or stored backups are being created.
+// CreateMove creates a move lock unless snapshots are changing or backups are being created.
 func CreateMove(projectName string, instanceName string, apiOp *operations.Operation) (*InstanceOperation, error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
@@ -119,7 +122,7 @@ func CreateMove(projectName string, instanceName string, apiOp *operations.Opera
 
 	opKey := project.Instance(projectName, instanceName)
 
-	if snapshotChanges[opKey] > 0 {
+	if snapshotChanges[opKey] > 0 || snapshotDeletions[opKey] > 0 {
 		return nil, errors.New("Instance is busy changing its snapshots")
 	}
 
@@ -165,7 +168,7 @@ func reserveMigration(projectName string, instanceName string, crossMember bool,
 		return nil, errors.New("Instance is already undergoing live migration")
 	}
 
-	if snapshotChanges[opKey] > 0 || snapshotPrunes[opKey] > 0 {
+	if snapshotChanges[opKey] > 0 || snapshotDeletions[opKey] > 0 || snapshotPrunes[opKey] > 0 {
 		return nil, errors.New("Instance is busy changing its snapshots")
 	}
 
@@ -200,26 +203,31 @@ func reserveMigration(projectName string, instanceName string, crossMember bool,
 
 // ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move, live migration or delete.
 func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, nil)
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, nil, "")
 }
 
 // ReserveSnapshotCreation registers a snapshot creation by apiOp like ReserveSnapshotChange, also allowed for the operation moving the instance to another member.
 func ReserveSnapshotCreation(projectName string, instanceName string, apiOp *operations.Operation) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp)
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp, "")
 }
 
-// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member or a live migration.
+// ReserveSnapshotDeletion registers an API snapshot deletion and returns its release; refused during a backup, move, live migration or delete.
+func ReserveSnapshotDeletion(projectName string, instanceName string) (func(), error) {
+	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil, "busy creating backups", backupCreations)
+}
+
+// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member, a live migration, or while backups of the instance are created.
 func ReserveSnapshotPrune(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil)
+	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil, "busy creating backups", backupCreations)
 }
 
-// ReserveBackupCreation registers a stored backup creation of the instance and returns its release; refused during a move, live migration or delete.
+// ReserveBackupCreation registers a backup creation and returns its release; refused during a snapshot deletion, move, live migration or delete.
 func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
-	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true, nil)
+	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true, nil, "busy deleting snapshots", snapshotDeletions, snapshotPrunes)
 }
 
-// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move to another member not owned by snapshotOp, a live migration, or a move or delete when checkParentOperation is set.
-func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string, checkParentOperation bool, snapshotOp *operations.Operation) (func(), error) {
+// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move to another member not owned by snapshotOp, a live migration, a move or delete when checkParentOperation is set, or while any of conflicts counts a change (conflictReason).
+func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string, checkParentOperation bool, snapshotOp *operations.Operation, conflictReason string, conflicts ...map[string]int) (func(), error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
 	}
@@ -241,6 +249,12 @@ func reserveChange(counts map[string]int, lockedErr error, projectName string, i
 	op := instanceOperations[opKey]
 	if checkParentOperation && op != nil && op.ActionMatch(ActionMove, ActionDelete) {
 		return nil, fmt.Errorf("%w while the instance is busy running a %q operation", lockedErr, op.action)
+	}
+
+	for _, conflict := range conflicts {
+		if conflict[opKey] > 0 {
+			return nil, fmt.Errorf("%w while the instance is %s", lockedErr, conflictReason)
+		}
 	}
 
 	counts[opKey]++

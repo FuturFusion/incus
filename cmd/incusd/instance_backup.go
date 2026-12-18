@@ -371,16 +371,20 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		fullName = name + internalInstance.SnapshotDelimiter + req.Name
 	}
 
+	releaseDirect := func() {}
+
 	backup := func(op *operations.Operation) error {
-		// A stored backup is removed with its instance, so don't create one while the instance is moved or deleted.
-		if !direct && req.Target == nil {
-			release, err := operationlock.ReserveBackupCreation(projectName, name)
+		// Every backup reads the instance's storage, so none is created while the instance is moved, migrated or deleted, or its snapshots are deleted.
+		release := releaseDirect
+		if !direct {
+			var err error
+			release, err = operationlock.ReserveBackupCreation(projectName, name)
 			if err != nil {
 				return err
 			}
-
-			defer release()
 		}
+
+		defer release()
 
 		args := db.InstanceBackup{
 			Name:                 fullName,
@@ -445,15 +449,27 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		resources["backups"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", name, "backups", req.Name)}
 	}
 
+	// A direct backup can only report a refusal before its stream starts.
+	if direct {
+		release, err := operationlock.ReserveBackupCreation(projectName, name)
+		if err != nil {
+			return response.Conflict(err)
+		}
+
+		releaseDirect = release
+	}
+
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask,
 		operationtype.BackupCreate, resources, nil, backup, nil, nil, r)
 	if err != nil {
+		releaseDirect()
 		return response.InternalError(err)
 	}
 
 	if direct {
 		err = op.Start()
 		if err != nil {
+			releaseDirect()
 			return response.InternalError(err)
 		}
 

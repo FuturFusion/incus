@@ -713,7 +713,7 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 		if err != nil {
 			instSnapshotsPruneRunning.Delete(snapshot.ID())
 
-			// The instance is being moved to another member or live-migrated, a later run prunes the snapshot if it's still there.
+			// A backup, cross-member move or live migration is in progress, a later run prunes the snapshot if it's still there.
 			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
 				continue
 			}
