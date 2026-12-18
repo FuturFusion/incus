@@ -34,14 +34,18 @@ type backupMoveRemote struct {
 	path     string
 	instance api.Instance
 
-	mu         sync.Mutex
-	backups    []string
-	listFails  bool
-	listings   int
-	mutations  []string
-	operations int
-	onCreate   func()
-	websockets []*websocket.Conn
+	mu            sync.Mutex
+	backups       []string
+	listFails     bool
+	listings      int
+	mutations     []string
+	operations    int
+	onCreate      func()
+	websockets    []*websocket.Conn
+	extensions    []string
+	volumeBackups map[string][]string
+	volumeFails   bool
+	volumeQueries []string
 }
 
 // newBackupMoveRemote starts a fake server holding the given instance under any name.
@@ -49,6 +53,7 @@ func newBackupMoveRemote(t *testing.T, dir string, name string, instance api.Ins
 	t.Helper()
 
 	r := &backupMoveRemote{path: filepath.Join(dir, name+".socket"), instance: instance}
+	r.extensions = []string{"container_backup", "container_push", "container_push_target", "container_incremental_copy", "dependent", "custom_volume_backup"}
 
 	reply := func(w http.ResponseWriter, code int, resp api.Response) {
 		w.Header().Set("Content-Type", "application/json")
@@ -78,9 +83,14 @@ func newBackupMoveRemote(t *testing.T, dir string, name string, instance api.Ins
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /1.0", func(w http.ResponseWriter, _ *http.Request) {
-		server := api.Server{ServerUntrusted: api.ServerUntrusted{APIExtensions: []string{"container_backup", "container_push", "container_push_target", "container_incremental_copy", "dependent"}, Auth: "trusted", APIVersion: "1.0"}}
+		r.mu.Lock()
+		extensions := r.extensions
+		r.mu.Unlock()
+
+		server := api.Server{ServerUntrusted: api.ServerUntrusted{APIExtensions: extensions, Auth: "trusted", APIVersion: "1.0"}}
 		server.Environment.ServerName = name
 		server.Environment.Addresses = []string{"127.0.0.1:8443"}
+		server.Environment.ServerClustered = r.instance.Location != ""
 		syncReply(w, server)
 	})
 
@@ -115,6 +125,27 @@ func newBackupMoveRemote(t *testing.T, dir string, name string, instance api.Ins
 
 		if fails {
 			reply(w, http.StatusInternalServerError, api.Response{Type: api.ErrorResponse, Code: http.StatusInternalServerError, Error: "Injected backup listing failure"})
+			return
+		}
+
+		syncReply(w, urls)
+	})
+
+	mux.HandleFunc("GET /1.0/storage-pools/{pool}/volumes/custom/{volume}/backups", func(w http.ResponseWriter, req *http.Request) {
+		key := req.PathValue("pool") + "/" + req.PathValue("volume")
+
+		r.mu.Lock()
+		r.volumeQueries = append(r.volumeQueries, key+"?"+req.URL.RawQuery)
+		fails := r.volumeFails
+		urls := []string{}
+		for _, backup := range r.volumeBackups[key] {
+			urls = append(urls, "/1.0/storage-pools/"+req.PathValue("pool")+"/volumes/custom/"+req.PathValue("volume")+"/backups/"+backup)
+		}
+
+		r.mu.Unlock()
+
+		if fails {
+			reply(w, http.StatusInternalServerError, api.Response{Type: api.ErrorResponse, Code: http.StatusInternalServerError, Error: "Injected volume backup listing failure"})
 			return
 		}
 
@@ -186,6 +217,34 @@ func (r *backupMoveRemote) failListing() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.listFails = true
+}
+
+// setVolumeBackups sets the stored backups the server lists for the volume "<pool>/<volume>".
+func (r *backupMoveRemote) setVolumeBackups(volume string, names ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumeBackups = map[string][]string{volume: names}
+}
+
+// failVolumeListing makes the volume backup listing fail.
+func (r *backupMoveRemote) failVolumeListing() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumeFails = true
+}
+
+// volumeListings returns the volume backup listings asked of the server, as "<pool>/<volume>?<query>".
+func (r *backupMoveRemote) volumeListings() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.volumeQueries...)
+}
+
+// setExtensions sets the API extensions the server advertises.
+func (r *backupMoveRemote) setExtensions(extensions ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.extensions = extensions
 }
 
 // setOnCreate sets a function run when the server is asked to create an instance.
@@ -307,6 +366,133 @@ func TestMoveFallbackStoredBackups(t *testing.T) {
 					require.Zero(t, target.listingCount(), "The target's backups were listed")
 				}
 
+				if tc.wantDst == nil {
+					require.Empty(t, target.recorded(), "The target was changed")
+				} else {
+					require.Equal(t, tc.wantDst, target.recorded())
+				}
+			}
+		})
+	}
+}
+
+// TestMoveFallbackDependentVolumeBackups checks that a move by copy never deletes a source whose dependent volumes have stored backups.
+func TestMoveFallbackDependentVolumeBackups(t *testing.T) {
+	dependent := map[string]map[string]string{"data": {"type": "disk", "path": "/mnt", "pool": "p1", "source": "vol1", "dependent": "true"}}
+	newInstance := func(status api.StatusCode, devices map[string]map[string]string, expanded map[string]map[string]string, location string) api.Instance {
+		return api.Instance{Type: "container", Status: status.String(), StatusCode: status, Location: location, ExpandedDevices: expanded, InstancePut: api.InstancePut{Config: map[string]string{}, Devices: devices}}
+	}
+
+	twoDevices := map[string]map[string]string{"data": dependent["data"], "alias": {"type": "disk", "path": "/alias", "pool": "p1", "source": "vol1", "dependent": "true"}}
+	stopped := newInstance(api.Stopped, dependent, dependent, "")
+	running := newInstance(api.Running, dependent, dependent, "")
+	noVolumeBackupExtension := []string{"container_backup", "container_push", "container_push_target", "container_incremental_copy", "dependent"}
+	refused := []string{"c1", "p1/vol1: b0", "deletes the source with its dependent volumes"}
+	moved := []string{"POST /1.0/instances/c1", "DELETE /1.0/instances/c1"}
+
+	for _, tc := range []struct {
+		name       string
+		instance   api.Instance
+		backups    bool
+		listFails  bool
+		late       func(source *backupMoveRemote)
+		extensions []string
+		project    string
+		oneRemote  bool
+		args       []string
+		flags      func(c *cmdMove)
+		wantErr    []string
+		want500    bool
+		listings   []string
+		wantSrc    []string
+		wantDst    []string
+	}{
+		{name: "cross-server-before-copy", instance: newInstance(api.Stopped, twoDevices, twoDevices, ""), backups: true, args: []string{"src:c1", "dst:"}, wantErr: refused, listings: []string{"p1/vol1?"}},
+		{name: "same-server-before-copy", instance: stopped, backups: true, oneRemote: true, args: []string{"c1", "c2"}, flags: func(c *cmdMove) { c.flagMode = "relay"; c.flagStorage = "p2" }, wantErr: refused, listings: []string{"p1/vol1?"}},
+		{name: "listing-error-before-copy", instance: stopped, listFails: true, args: []string{"src:c1", "dst:"}, wantErr: []string{"Failed listing the stored backups of the dependent volumes of instance", "p1/vol1", "Injected volume backup listing failure"}, want500: true, listings: []string{"p1/vol1?"}},
+		{name: "backup-before-delete", instance: running, late: func(source *backupMoveRemote) { source.setVolumeBackups("p1/vol1", "b0") }, args: []string{"src:c1", "dst:"}, flags: func(c *cmdMove) { c.flagStateless = true }, wantErr: []string{"c1", "p1/vol1: b0", "its dependent volumes got stored backups during the move"}, listings: []string{"p1/vol1?", "p1/vol1?"}, wantSrc: []string{"POST /1.0/instances/c1"}, wantDst: []string{"POST /1.0/instances", "PUT /1.0/instances/c1/state"}},
+		{name: "listing-error-before-delete", instance: running, late: func(source *backupMoveRemote) { source.failVolumeListing() }, args: []string{"src:c1", "dst:"}, flags: func(c *cmdMove) { c.flagStateless = true }, wantErr: []string{"listing the stored backups of its dependent volumes failed", "Injected volume backup listing failure"}, want500: true, listings: []string{"p1/vol1?", "p1/vol1?"}, wantSrc: []string{"POST /1.0/instances/c1"}, wantDst: []string{"POST /1.0/instances", "PUT /1.0/instances/c1/state"}},
+		{name: "clustered-source", instance: newInstance(api.Stopped, dependent, dependent, "member1"), backups: true, project: "proj", args: []string{"src:c1", "dst:"}, wantErr: refused, listings: []string{"p1/vol1?project=proj&target=member1"}},
+		{name: "profile-device", instance: newInstance(api.Stopped, map[string]map[string]string{}, dependent, ""), backups: true, args: []string{"src:c1", "dst:"}, wantErr: refused, listings: []string{"p1/vol1?"}},
+		{name: "volume-source-with-subpath", instance: newInstance(api.Stopped, map[string]map[string]string{}, map[string]map[string]string{"data": {"type": "disk", "path": "/mnt", "pool": "p1", "source": "vol1/sub", "dependent": "true"}}, ""), backups: true, args: []string{"src:c1", "dst:"}, wantErr: refused, listings: []string{"p1/vol1?"}},
+		{name: "without-instance-backups", instance: stopped, backups: true, extensions: []string{"container_push", "container_push_target", "container_incremental_copy", "dependent", "custom_volume_backup"}, args: []string{"src:c1", "dst:"}, wantErr: refused, listings: []string{"p1/vol1?"}},
+		{name: "no-volume-backups", instance: stopped, args: []string{"src:c1", "dst:"}, listings: []string{"p1/vol1?", "p1/vol1?"}, wantSrc: moved, wantDst: []string{"POST /1.0/instances"}},
+		{name: "not-dependent", instance: newInstance(api.Stopped, map[string]map[string]string{}, map[string]map[string]string{"data": {"type": "disk", "path": "/mnt", "pool": "p1", "source": "vol1"}}, ""), backups: true, args: []string{"src:c1", "dst:"}, wantSrc: moved, wantDst: []string{"POST /1.0/instances"}},
+		{name: "without-dependent-extension", instance: stopped, backups: true, extensions: []string{"container_backup", "container_push", "container_push_target", "container_incremental_copy", "custom_volume_backup"}, args: []string{"src:c1", "dst:"}, wantSrc: moved, wantDst: []string{"POST /1.0/instances"}},
+		{name: "without-volume-backup-extension", instance: stopped, backups: true, extensions: noVolumeBackupExtension, args: []string{"src:c1", "dst:"}, wantSrc: moved, wantDst: []string{"POST /1.0/instances"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := newBackupMoveRemote(t, dir, "src", tc.instance)
+			if tc.backups {
+				source.setVolumeBackups("p1/vol1", "b0")
+			}
+
+			if tc.listFails {
+				source.failVolumeListing()
+			}
+
+			if tc.extensions != nil {
+				source.setExtensions(tc.extensions...)
+			}
+
+			remotes := map[string]cliconfig.Remote{"src": {Addrs: []string{"unix://" + source.path}, Protocol: "incus", Project: tc.project}}
+
+			target := source
+			if !tc.oneRemote {
+				target = newBackupMoveRemote(t, dir, "dst", api.Instance{Type: "container", Status: api.Stopped.String(), StatusCode: api.Stopped, InstancePut: api.InstancePut{Config: map[string]string{}, Devices: map[string]map[string]string{}}})
+				remotes["dst"] = cliconfig.Remote{Addrs: []string{"unix://" + target.path}, Protocol: "incus"}
+			}
+
+			// A backup created on a dependent volume, or a listing failure, while the instance is being copied.
+			if tc.late != nil {
+				target.setOnCreate(func() { tc.late(source) })
+			}
+
+			c := cmdMove{global: &cmdGlobal{conf: &cliconfig.Config{DefaultRemote: "src", ConfigDir: t.TempDir(), Remotes: remotes}, flagQuiet: true}}
+			cmd := c.command()
+			if tc.flags != nil {
+				tc.flags(&c)
+			}
+
+			result := make(chan error, 1)
+			go func() {
+				result <- c.run(cmd, tc.args)
+			}()
+
+			var err error
+			select {
+			case err = <-result:
+			case <-time.After(backupMoveTimeout):
+				require.FailNow(t, "Move did not finish before the test deadline")
+			}
+
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				for _, part := range tc.wantErr {
+					require.ErrorContains(t, err, part)
+				}
+			}
+
+			if tc.want500 {
+				require.True(t, api.StatusErrorCheck(err, http.StatusInternalServerError), "The listing error wasn't kept: %v", err)
+			}
+
+			if tc.listings == nil {
+				require.Empty(t, source.volumeListings(), "The volume backups were listed")
+			} else {
+				require.Equal(t, tc.listings, source.volumeListings())
+			}
+
+			// The source must never be stopped or deleted while its dependent volumes have stored backups.
+			if tc.wantSrc == nil {
+				require.Empty(t, source.recorded(), "The source was changed")
+			} else {
+				require.Equal(t, tc.wantSrc, source.recorded())
+			}
+
+			if !tc.oneRemote {
 				if tc.wantDst == nil {
 					require.Empty(t, target.recorded(), "The target was changed")
 				} else {

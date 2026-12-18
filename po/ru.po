@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: lxd\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-05 09:26+0000\n"
+"POT-Creation-Date: 2026-12-05 14:27+0000\n"
 "PO-Revision-Date: 2026-04-27 17:09+0000\n"
 "Last-Translator: Kazantsev Mikhail <kazan417@mail.ru>\n"
 "Language-Team: Russian <https://hosted.weblate.org/projects/incus/cli/ru/>\n"
@@ -832,7 +832,7 @@ msgstr "Параметр --recursive/-r необходим при извлече
 msgid "--recursive/-r is required when pushing directories"
 msgstr "Параметр --recursive/-r необходим при извлечении каталогов"
 
-#: cmd/incus/move.go:108
+#: cmd/incus/move.go:111
 #, fuzzy
 msgid "--refresh can only be used with --stateless"
 msgstr "--refresh может использоваться только с экземплярами"
@@ -845,7 +845,7 @@ msgstr "--refresh может использоваться только с экз
 msgid "--reuse requires --copy-aliases"
 msgstr ""
 
-#: cmd/incus/move.go:261
+#: cmd/incus/move.go:328
 msgid "--target can only be used with clusters"
 msgstr "--target может использоваться только с кластерами"
 
@@ -1363,7 +1363,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:304
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:371
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1483,7 +1483,16 @@ msgstr "Кеши:"
 msgid "Can't bind address %q: %w"
 msgstr "Не удается привязать адрес %q: %w"
 
-#: cmd/incus/move.go:198
+#: cmd/incus/move.go:211
+#, c-format
+msgid ""
+"Can't move instance %s: this move copies the instance and then deletes the "
+"source with its dependent volumes, which would delete their stored backups "
+"(%s). Download the backups you want to keep, then delete them from the "
+"volumes and try again, or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/move.go:201
 #, c-format
 msgid ""
 "Can't move instance %s: this move copies the instance and then deletes the "
@@ -1492,19 +1501,19 @@ msgid ""
 "or use \"incus copy\" and keep the source"
 msgstr ""
 
-#: cmd/incus/move.go:128
+#: cmd/incus/move.go:131
 msgid "Can't override configuration or profiles in local rename"
 msgstr ""
 "Не удается переопределить конфигурацию или профили при локальном "
 "переименовании"
 
-#: cmd/incus/move.go:132
+#: cmd/incus/move.go:135
 #, fuzzy
 msgid "Can't perform an incremental transfer in local rename"
 msgstr ""
 "Невозможно выполнить локальное переименование без нового имени экземпляра"
 
-#: cmd/incus/move.go:124
+#: cmd/incus/move.go:127
 msgid "Can't perform local rename without a new instance name"
 msgstr ""
 "Невозможно выполнить локальное переименование без нового имени экземпляра"
@@ -1741,7 +1750,7 @@ msgstr "Кластерный участник %s удален из группы 
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
 #: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
-#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:72
+#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:75
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
 #: cmd/incus/network.go:1528 cmd/incus/network.go:1590
@@ -1868,7 +1877,7 @@ msgid ""
 "Config key/value to apply to the new project (may be passed multiple times)"
 msgstr "Параметр \"ключ/значение\", который будет применен к новому проекту"
 
-#: cmd/incus/move.go:63
+#: cmd/incus/move.go:66
 #, fuzzy
 msgid ""
 "Config key/value to apply to the target instance (may be passed multiple "
@@ -1937,7 +1946,7 @@ msgstr "Тип контента: %s"
 msgid "Control: %s (%s)"
 msgstr "api контроля визуализации: %s (%s)"
 
-#: cmd/incus/copy.go:67 cmd/incus/move.go:70
+#: cmd/incus/copy.go:67 cmd/incus/move.go:73
 msgid "Copy a stateful instance stateless"
 msgstr "Копировать экземпляр с сохранением его состояния"
 
@@ -2016,7 +2025,7 @@ msgstr "Копировать экземпляр без его моменталь
 msgid "Copy the volume without its snapshots"
 msgstr "Копировать том без его моментальных снимков"
 
-#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:73
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:76
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr "Копировать в проект, отличный от исходного"
@@ -3413,9 +3422,15 @@ msgstr "Не удалось получить статус точки обмен�
 msgid "Failed import request: %w"
 msgstr "Неудачный запрос на импорт: %w"
 
-#: cmd/incus/move.go:194
+#: cmd/incus/move.go:197
 #, fuzzy, c-format
 msgid "Failed listing the stored backups of instance %s: %w"
+msgstr "Не удалось скопировать память экземпляра: %w"
+
+#: cmd/incus/move.go:207
+#, fuzzy, c-format
+msgid ""
+"Failed listing the stored backups of the dependent volumes of instance %s: %w"
 msgstr "Не удалось скопировать память экземпляра: %w"
 
 #: cmd/incus/create.go:152
@@ -3559,7 +3574,7 @@ msgstr "Не удалось создать резервную копию том�
 msgid "Failed to delete bitmap: %w"
 msgstr "Не удалось запросить дамп: %w"
 
-#: cmd/incus/move.go:236
+#: cmd/incus/move.go:258
 #, c-format
 msgid "Failed to delete original instance after copying it: %w"
 msgstr "Не удалось удалить исходный экземпляр после его копирования: %w"
@@ -4512,7 +4527,7 @@ msgstr ""
 "Игнорировать любое настроенное автоматическое истечение срока действия для "
 "тома хранения"
 
-#: cmd/incus/copy.go:74 cmd/incus/move.go:74
+#: cmd/incus/copy.go:74 cmd/incus/move.go:77
 msgid "Ignore copy errors for volatile files"
 msgstr "Игнорировать ошибки копирования для временных файлов"
 
@@ -4664,7 +4679,7 @@ msgstr ""
 msgid "Input file contains no certificate"
 msgstr "Сгенерировать клиентский сертификат"
 
-#: cmd/incus/move.go:228
+#: cmd/incus/move.go:241
 #, c-format
 msgid ""
 "Instance %s was copied but not deleted, because it got stored backups during "
@@ -4672,11 +4687,28 @@ msgid ""
 "backups you want to keep before you delete the source instance, or keep it"
 msgstr ""
 
-#: cmd/incus/move.go:224
+#: cmd/incus/move.go:250
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because its dependent volumes got "
+"stored backups during the move (%s). Both instances now exist and may be "
+"running. Download the backups you want to keep before you delete the source "
+"instance, or keep it"
+msgstr ""
+
+#: cmd/incus/move.go:237
 #, c-format
 msgid ""
 "Instance %s was copied but not deleted, because listing its stored backups "
 "failed. Both instances now exist and may be running: %w"
+msgstr ""
+
+#: cmd/incus/move.go:246
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because listing the stored backups "
+"of its dependent volumes failed. Both instances now exist and may be "
+"running: %w"
 msgstr ""
 
 #: cmd/incus/info.go:934
@@ -7059,12 +7091,12 @@ msgstr "Использование памяти:"
 msgid "Memory:"
 msgstr "Память:"
 
-#: cmd/incus/move.go:338
+#: cmd/incus/move.go:405
 #, c-format
 msgid "Migration API failure: %w"
 msgstr "Сбой API миграции: %w"
 
-#: cmd/incus/move.go:357
+#: cmd/incus/move.go:424
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr "Операция миграции завершилась с ошибкой: %w"
@@ -7160,11 +7192,11 @@ msgstr ""
 msgid "Move custom storage volumes between pools"
 msgstr "Перемещение пользовательских томов хранения между пулами"
 
-#: cmd/incus/move.go:42
+#: cmd/incus/move.go:45
 msgid "Move instances within or in between servers"
 msgstr "Перемещение экземпляров внутри серверов или между ними"
 
-#: cmd/incus/move.go:43
+#: cmd/incus/move.go:46
 msgid ""
 "Move instances within or in between servers\n"
 "\n"
@@ -7193,7 +7225,7 @@ msgstr ""
 "Режим передачи pull является режимом по умолчанию, поскольку он совместим со "
 "всеми версиями сервера.\n"
 
-#: cmd/incus/move.go:67
+#: cmd/incus/move.go:70
 msgid "Move the instance without its snapshots"
 msgstr "Переместить экземпляр без его моментальных снимков"
 
@@ -7577,7 +7609,7 @@ msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr "Новые псевдонимы для добавления к образу"
 
 #: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
-#: cmd/incus/move.go:64
+#: cmd/incus/move.go:67
 #, fuzzy
 msgid ""
 "New key/value to apply to a specific device (may be passed multiple times)"
@@ -8108,7 +8140,7 @@ msgstr "Профиль, применяемый к новому образу"
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr "Профиль, применяемый к новому экземпляру"
 
-#: cmd/incus/move.go:65
+#: cmd/incus/move.go:68
 #, fuzzy
 msgid "Profile to apply to the target instance (may be passed multiple times)"
 msgstr "Профиль, применяемый к целевому экземпляру"
@@ -9761,7 +9793,7 @@ msgid "Storage pool description"
 msgstr "Описание пула хранения"
 
 #: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
-#: cmd/incus/move.go:71
+#: cmd/incus/move.go:74
 msgid "Storage pool name"
 msgstr "Название пула хранения"
 
@@ -10208,7 +10240,7 @@ msgstr ""
 msgid "The server doesn't have a web UI installed"
 msgstr "На сервере не установлен веб интерфейс"
 
-#: cmd/incus/move.go:266
+#: cmd/incus/move.go:333
 #, fuzzy
 msgid "The server doesn't implement incremental instance transfers"
 msgstr "Сервер не реализует новый API ресурсов v2"
@@ -10375,12 +10407,12 @@ msgstr "Тип передатчика: %s"
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr "Режим передачи, один из pull (по умолчанию), push или relay"
 
-#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:68
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:71
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr "Режим передачи. Один из pull, push или relay"
 
-#: cmd/incus/move.go:69
+#: cmd/incus/move.go:72
 msgid ""
 "Transfer the instance incrementally, reducing the downtime of a running "
 "instance"
@@ -10391,7 +10423,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr "Передача образа: %s"
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:343 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "Передача экземпляра: %s"
@@ -10648,7 +10680,7 @@ msgstr "Убрать параметров конфигурации класте�
 msgid "Unset a cluster member's configuration keys"
 msgstr "Убрать параметры конфигурации участника кластера"
 
-#: cmd/incus/move.go:66
+#: cmd/incus/move.go:69
 msgid "Unset all profiles on the target instance"
 msgstr "Убрать все профили с целевого экземпляра"
 
@@ -11844,7 +11876,7 @@ msgstr ""
 "incus monitor --type=lifecycle\n"
 "    Отображать только события жизненного цикла."
 
-#: cmd/incus/move.go:54
+#: cmd/incus/move.go:57
 msgid ""
 "incus move [<remote>:]<source instance> [<remote>:][<destination instance>] "
 "[--instance-only]\n"

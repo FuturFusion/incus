@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,8 +13,10 @@ import (
 	"github.com/lxc/incus/v7/cmd/incus/color"
 	u "github.com/lxc/incus/v7/cmd/incus/usage"
 	"github.com/lxc/incus/v7/internal/i18n"
+	"github.com/lxc/incus/v7/internal/instance"
 	"github.com/lxc/incus/v7/shared/api"
 	cli "github.com/lxc/incus/v7/shared/cmd"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 type cmdMove struct {
@@ -198,6 +201,16 @@ func (c *cmdMove) run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf(i18n.G("Can't move instance %s: this move copies the instance and then deletes the source, which would delete its stored backups (%s). Download the backups you want to keep, then delete all stored backups from the source and try again, or use \"incus copy\" and keep the source"), srcLabel, strings.Join(backups, ", "))
 	}
 
+	// Deleting the source also deletes its dependent volumes with their stored backups.
+	volumeBackups, err := moveSourceDependentBackups(srcServer, srcInstanceName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Failed listing the stored backups of the dependent volumes of instance %s: %w"), srcLabel, err)
+	}
+
+	if len(volumeBackups) > 0 {
+		return fmt.Errorf(i18n.G("Can't move instance %s: this move copies the instance and then deletes the source with its dependent volumes, which would delete their stored backups (%s). Download the backups you want to keep, then delete them from the volumes and try again, or use \"incus copy\" and keep the source"), srcLabel, strings.Join(volumeBackups, "; "))
+	}
+
 	cpy := cmdCopy{}
 	cpy.global = c.global
 	cpy.flagTarget = c.flagTarget
@@ -228,6 +241,15 @@ func (c *cmdMove) run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf(i18n.G("Instance %s was copied but not deleted, because it got stored backups during the move (%s). Both instances now exist and may be running. Download the backups you want to keep before you delete the source instance, or keep it"), srcLabel, strings.Join(backups, ", "))
 	}
 
+	volumeBackups, err = moveSourceDependentBackups(srcServer, srcInstanceName)
+	if err != nil {
+		return fmt.Errorf(i18n.G("Instance %s was copied but not deleted, because listing the stored backups of its dependent volumes failed. Both instances now exist and may be running: %w"), srcLabel, err)
+	}
+
+	if len(volumeBackups) > 0 {
+		return fmt.Errorf(i18n.G("Instance %s was copied but not deleted, because its dependent volumes got stored backups during the move (%s). Both instances now exist and may be running. Download the backups you want to keep before you delete the source instance, or keep it"), srcLabel, strings.Join(volumeBackups, "; "))
+	}
+
 	del := cmdDelete{global: c.global}
 	del.flagForce = true
 	del.flagForceProtected = true
@@ -246,6 +268,51 @@ func moveSourceBackupNames(server incus.InstanceServer, instanceName string) ([]
 	}
 
 	return server.GetInstanceBackupNames(instanceName)
+}
+
+// moveSourceDependentBackups returns the stored backups of the instance's dependent volumes, as "<pool>/<volume>: <backups>" for each volume having some.
+func moveSourceDependentBackups(server incus.InstanceServer, instanceName string) ([]string, error) {
+	if !server.HasExtension("dependent") || !server.HasExtension("custom_volume_backup") {
+		return nil, nil
+	}
+
+	inst, _, err := server.GetInstance(instanceName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Volumes on local pools are listed on the instance's member.
+	if server.IsClustered() && inst.Location != "" {
+		server = server.UseTarget(inst.Location)
+	}
+
+	found := []string{}
+	seen := map[[2]string]bool{}
+	for _, devName := range slices.Sorted(maps.Keys(inst.ExpandedDevices)) {
+		dev := inst.ExpandedDevices[devName]
+		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" {
+			continue
+		}
+
+		volName, _ := instance.SplitVolumeSource(dev["source"])
+		key := [2]string{dev["pool"], volName}
+		if seen[key] {
+			continue
+		}
+
+		seen[key] = true
+
+		names, err := server.GetStorageVolumeBackupNames(dev["pool"], volName)
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s: %w", dev["pool"], volName, err)
+		}
+
+		if len(names) > 0 {
+			found = append(found, fmt.Sprintf("%s/%s: %s", dev["pool"], volName, strings.Join(names, ", ")))
+		}
+	}
+
+	return found, nil
 }
 
 // Move an instance between pools and projects using special POST /instances/<name> API.

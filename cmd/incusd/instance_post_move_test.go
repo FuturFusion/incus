@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,8 @@ import (
 
 	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
+	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
@@ -747,4 +750,314 @@ func (s *instanceMoveTestSuite) TestMoveWithRenameRefusesStaleSnapshotChange() {
 	s.requireSnapshotsUnchanged("c2")
 	s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"))
 	s.Nil(operationlock.Get(api.ProjectDefaultName, "c2"))
+}
+
+// createDependentVolume adds the record of a dependent custom volume on the pool and, unless backup is empty, a stored backup of it.
+func (s *instanceMoveTestSuite) createDependentVolume(poolName string, name string, backup string) int64 {
+	var volID int64
+
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		volID, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, name, "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{"dependent": "true"}, db.StoragePoolVolumeContentTypeFS, time.Now())
+		if err != nil {
+			return err
+		}
+
+		if backup == "" {
+			return nil
+		}
+
+		return tx.CreateStoragePoolVolumeBackup(ctx, db.StoragePoolVolumeBackup{VolumeID: volID, Name: name + "/" + backup, CreationDate: time.Now()})
+	})
+	s.Req.NoError(err)
+
+	return volID
+}
+
+// dependentVolumeExists returns whether the custom volume exists on this member.
+func (s *instanceMoveTestSuite) dependentVolumeExists(poolName string, name string) bool {
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.GetStoragePoolVolume(ctx, poolID, api.ProjectDefaultName, db.StoragePoolVolumeTypeCustom, name, true)
+
+		return err
+	})
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return false
+	}
+
+	s.Req.NoError(err)
+
+	return true
+}
+
+// dependentVolumeBackups returns the names of the stored backups of the custom volumes of that name on the pool.
+func (s *instanceMoveTestSuite) dependentVolumeBackups(poolName string, name string) []string {
+	backups := []string{}
+
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		rows, err := tx.GetStoragePoolVolumeBackups(ctx, api.ProjectDefaultName, name, poolID)
+		if err != nil {
+			return err
+		}
+
+		backups = []string{}
+		for _, row := range rows {
+			backups = append(backups, row.Name)
+		}
+
+		return nil
+	})
+	s.Req.NoError(err)
+
+	return backups
+}
+
+// createDependentInstance creates the stopped container name with its root disk on rootPool and the given other disks.
+func (s *instanceMoveTestSuite) createDependentInstance(name string, rootPool string, disks map[string]map[string]string) instance.Instance {
+	st := s.d.State()
+	root := map[string]string{"type": "disk", "path": "/", "pool": rootPool}
+
+	inst, op, _, err := instance.CreateInternal(st, db.InstanceArgs{Type: instancetype.Container, Name: name, Devices: deviceConfig.Devices{"root": root}}, nil, true, true, false)
+	s.Req.NoError(err)
+	op.Done(nil)
+
+	s.createVolumeRecord(name, rootPool)
+
+	// Added directly, as the device validation of the mock pools looks volumes up in the pool with ID 1.
+	devices := map[string]map[string]string{"root": root}
+	maps.Copy(devices, disks)
+
+	err = st.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbDevices, err := dbCluster.APIToDevices(devices)
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.UpdateInstanceDevices(ctx, tx.Tx(), int64(inst.ID()), dbDevices)
+	})
+	s.Req.NoError(err)
+
+	inst, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, name)
+	s.Req.NoError(err)
+
+	return inst
+}
+
+// TestMoveRefusesDependentVolumeBackups checks that a move doesn't start while it would delete the stored backups of a dependent volume.
+func (s *instanceMoveTestSuite) TestMoveRefusesDependentVolumeBackups() {
+	st := s.d.State()
+	ctx := context.Background()
+
+	// Loading a ceph pool only looks up these tools and asks rbd for its version.
+	binDir := s.T().TempDir()
+	for _, name := range []string{"ceph", "rbd"} {
+		err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\necho 'ceph version 19.2.0 (0) squid (stable)'\n"), 0o755)
+		s.Req.NoError(err)
+	}
+
+	s.T().Setenv("PATH", binDir)
+
+	for _, pool := range []struct{ name, driver string }{{"poolB", "mock"}, {"shared", "ceph"}, {"shared2", "ceph"}} {
+		_, err := dbStoragePoolCreateAndUpdateCache(ctx, st, pool.name, "", pool.driver, map[string]string{})
+		s.Req.NoError(err)
+	}
+
+	// Project "p2" has its own storage volumes.
+	var memberID int64
+	err := st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "p2"})
+		if err != nil {
+			return err
+		}
+
+		err = dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.storage.volumes": "true"})
+		if err != nil {
+			return err
+		}
+
+		memberID, err = tx.CreateNode("member2", "10.0.0.2:8443")
+
+		return err
+	})
+	s.Req.NoError(err)
+
+	var copiesLock sync.Mutex
+	copies := 0
+	s.startFakeMoveTarget(func([]byte) {
+		copiesLock.Lock()
+		copies++
+		copiesLock.Unlock()
+	})
+
+	copyCount := func() int {
+		copiesLock.Lock()
+		defer copiesLock.Unlock()
+
+		return copies
+	}
+
+	for i, tc := range []struct {
+		name    string
+		shared  bool
+		backup  bool
+		alias   bool
+		setup   func(volName string)
+		req     func(volName string) api.InstancePost
+		refused bool
+	}{
+		{name: "pool-override", backup: true, alias: true, refused: true, req: func(v string) api.InstancePost {
+			return api.InstancePost{Pool: "poolB", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": "poolB", "source": v, "dependent": "true"}}}
+		}},
+		{name: "source-override", backup: true, refused: true, req: func(v string) api.InstancePost {
+			return api.InstancePost{Pool: "poolB", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": daemonTestSuiteDefaultStoragePool, "source": v + "-new", "dependent": "true"}}}
+		}},
+		{name: "rename-and-pool-override", backup: true, refused: true, req: func(v string) api.InstancePost {
+			return api.InstancePost{Name: "renamed", Pool: "poolB", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": "poolB", "source": v, "dependent": "true"}}}
+		}},
+		{name: "project-change", backup: true, refused: true, req: func(string) api.InstancePost {
+			return api.InstancePost{Project: "p2", Migration: true}
+		}},
+		{name: "shared-pool-override", shared: true, backup: true, refused: true, req: func(v string) api.InstancePost {
+			return api.InstancePost{Pool: "shared2", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": "shared2", "source": v, "dependent": "true"}}}
+		}},
+		{name: "shared-project-change", shared: true, backup: true, refused: true, req: func(string) api.InstancePost {
+			return api.InstancePost{Project: "p2", Migration: true}
+		}},
+		{name: "shared-kept", shared: true, backup: true, req: func(string) api.InstancePost {
+			return api.InstancePost{Pool: "shared2", Migration: true}
+		}},
+		{name: "no-backups", req: func(v string) api.InstancePost {
+			return api.InstancePost{Pool: "poolB", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": "poolB", "source": v, "dependent": "true"}}}
+		}},
+		{name: "backups-of-same-name-elsewhere", setup: func(v string) {
+			s.createDependentVolume("poolB", v, "other-pool")
+
+			// A volume of the same name and pool on another member.
+			otherID := s.createDependentVolume(daemonTestSuiteDefaultStoragePool, v, "other-member")
+			s.execSQL(fmt.Sprintf("UPDATE storage_volumes SET node_id = %d WHERE id = %d", memberID, otherID))
+		}, req: func(v string) api.InstancePost {
+			return api.InstancePost{Pool: "poolB", Migration: true, Devices: api.DevicesMap{"data": {"type": "disk", "path": "/mnt", "pool": daemonTestSuiteDefaultStoragePool, "source": v + "-new", "dependent": "true"}}}
+		}},
+	} {
+		s.Run(tc.name, func() {
+			require := s.Require()
+
+			instName := fmt.Sprintf("c%d", i)
+			volName := fmt.Sprintf("vol%d", i)
+			pool := daemonTestSuiteDefaultStoragePool
+			if tc.shared {
+				pool = "shared"
+			}
+
+			if tc.setup != nil {
+				tc.setup(volName)
+			}
+
+			backup := ""
+			if tc.backup {
+				backup = "backup0"
+			}
+
+			s.createDependentVolume(pool, volName, backup)
+			disks := map[string]map[string]string{"data": {"type": "disk", "path": "/mnt", "pool": pool, "source": volName, "dependent": "true"}}
+			if tc.alias {
+				disks["alias"] = map[string]string{"type": "disk", "path": "/alias", "pool": pool, "source": volName, "dependent": "true"}
+			}
+
+			inst := s.createDependentInstance(instName, pool, disks)
+			backupsBefore := s.dependentVolumeBackups(pool, volName)
+
+			// The ceph pools are only treated as shared when they are really loaded.
+			if tc.shared {
+				s.d.os.MockMode = false
+				defer func() { s.d.os.MockMode = true }()
+			}
+
+			before := copyCount()
+			err := migrateInstance(ctx, st, inst, tc.req(volName), nil, nil, "", &operations.Operation{}, func(api.Operation) {})
+
+			if !tc.refused {
+				require.ErrorContains(err, "Fake copy refused")
+				require.Equal(before+1, copyCount())
+
+				return
+			}
+
+			require.ErrorContains(err, fmt.Sprintf("Can't move instance %q", instName))
+			require.ErrorContains(err, "which would delete their stored backups ("+pool+"/"+volName+": backup0)")
+			require.Equal(before, copyCount(), "The move started copying")
+
+			// Nothing was changed: no rename, the volume and its backup are unchanged, no lock is left.
+			_, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, instName)
+			require.NoError(err)
+
+			require.True(s.dependentVolumeExists(pool, volName))
+			require.Equal(backupsBefore, s.dependentVolumeBackups(pool, volName))
+			require.Nil(operationlock.Get(api.ProjectDefaultName, instName))
+		})
+	}
+}
+
+// TestCleanupDependentDisksKeepsVolumesWithBackups checks that the cleanup after a move keeps the dependent volumes that have stored backups.
+func (s *instanceMoveTestSuite) TestCleanupDependentDisksKeepsVolumesWithBackups() {
+	st := s.d.State()
+	ctx := context.Background()
+
+	_, err := dbStoragePoolCreateAndUpdateCache(ctx, st, "dirpool", "", "dir", map[string]string{"source": s.T().TempDir()})
+	s.Req.NoError(err)
+
+	// "kept" has a stored backup, "deleted" none, and the backups of "unlisted" can't be listed.
+	s.createDependentVolume("dirpool", "kept", "backup0")
+	s.createDependentVolume("dirpool", "deleted", "")
+	s.createDependentVolume("dirpool", "unlisted", "backup0")
+	s.execSQL("UPDATE storage_volumes_backups SET volume_only = 'invalid' WHERE name = 'unlisted/backup0'")
+
+	err = st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, "dirpool")
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.GetStoragePoolVolumeBackups(ctx, api.ProjectDefaultName, "unlisted", poolID)
+
+		return err
+	})
+	s.Req.Error(err, "The broken backup record can be listed")
+
+	backupFile := internalUtil.VarPath("backups", "custom", "dirpool", project.StorageVolume(api.ProjectDefaultName, "kept"), "backup0")
+	s.Req.NoError(os.MkdirAll(filepath.Dir(backupFile), 0o700))
+	s.Req.NoError(os.WriteFile(backupFile, []byte("volume backup"), 0o600))
+
+	disks := map[string]map[string]string{}
+	for _, name := range []string{"kept", "deleted", "unlisted"} {
+		disks[name] = map[string]string{"type": "disk", "path": "/mnt/" + name, "pool": "dirpool", "source": name, "dependent": "true"}
+	}
+
+	inst := s.createDependentInstance("c1", daemonTestSuiteDefaultStoragePool, disks)
+
+	// The dir pool is only a real pool when MockMode is off.
+	s.d.os.MockMode = false
+	err = cleanupDependentDisks(st, inst, nil, "", &operations.Operation{})
+	s.d.os.MockMode = true
+	s.Req.NoError(err)
+
+	s.True(s.dependentVolumeExists("dirpool", "kept"))
+	s.Equal([]string{"kept/backup0"}, s.dependentVolumeBackups("dirpool", "kept"))
+	s.FileExists(backupFile)
+	s.False(s.dependentVolumeExists("dirpool", "deleted"))
+	s.True(s.dependentVolumeExists("dirpool", "unlisted"))
 }

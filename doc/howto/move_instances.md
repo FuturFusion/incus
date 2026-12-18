@@ -43,6 +43,14 @@ Download the backups you want to keep (`GET /1.0/instances/<instance_name>/backu
 After a successful copy, `incus move` checks the source's stored backups again before deleting it.
 If this check finds backups or fails, the command reports an error and leaves both instances in place; either may be running.
 
+The same applies to the stored backups of the instance's dependent volumes (disk devices with `dependent` set to `true`): deleting the source deletes these volumes and their stored backups.
+`incus move` checks them at the same two points.
+A server-side move also refuses to start while a dependent volume that it removes from the source has stored backups.
+It removes a dependent volume that it copies under another name, into another pool or into another project, and a dependent volume on a local storage pool when the instance moves to another cluster member.
+Dependent volumes on a shared storage pool that stay with the instance don't stop the move.
+Download the backups you want to keep (`GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/backups/<backup_name>/export`), then delete them from the volumes and retry.
+If a dependent volume gets stored backups while the server moves the instance, the server keeps that volume on the source and logs a warning.
+
 (live-migration)=
 ## Live migration
 

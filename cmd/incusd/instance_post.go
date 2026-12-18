@@ -718,6 +718,12 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		inst.SetOperation(op)
 	}
 
+	// Refuse the move if it would delete the stored backups of the instance's dependent volumes.
+	err = checkMoveDependentVolumeBackups(s, inst, req.Devices, req.Project)
+	if err != nil {
+		return err
+	}
+
 	// Save the original value of the "volatile.apply_template" config key,
 	// since we'll want to preserve it in the copied container.
 	instVolatileApplyTemplate := inst.LocalConfig()["volatile.apply_template"]
@@ -1392,11 +1398,18 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	return nil
 }
 
-// cleanupDependentDisks removes dependent volumes from the source after migration if needed.
-func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrides api.DevicesMap, targetProject string, op *operations.Operation) error {
+// moveDependentVolume is a dependent volume that a move removes from the source.
+type moveDependentVolume struct {
+	pool    storagePools.Pool
+	project string
+	name    string
+}
+
+// moveDependentVolumes returns the dependent volumes that a move removes from the source.
+func moveDependentVolumes(s *state.State, inst instance.Instance, deviceOverrides api.DevicesMap, targetProject string) ([]moveDependentVolume, error) {
 	volProject, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// A volume only left the source project if the two projects have separate storage volumes.
@@ -1404,12 +1417,14 @@ func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrid
 	if targetProject != "" {
 		targetVolProject, err := project.StorageVolumeProject(s.DB.Cluster, targetProject, db.StoragePoolVolumeTypeCustom)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		volumeProjectChanged = targetVolProject != volProject
 	}
 
+	volumes := []moveDependentVolume{}
+	seen := map[[2]string]bool{}
 	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 		diskPool, err := storagePools.LoadByName(s, dev.Config["pool"])
 		if err != nil {
@@ -1418,26 +1433,127 @@ func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrid
 
 		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
 
-		// If new disk was created than delete source volume.
+		// A volume copied under another name or into another pool is replaced by the copy.
+		replaced := false
 		override, ok := deviceOverrides[dev.Name]
 		if ok {
 			overrideVolName, _ := internalInstance.SplitVolumeSource(override["source"])
-			if (override["source"] != "" && overrideVolName != volName) || (override["pool"] != "" && override["pool"] != dev.Config["pool"]) {
-				_ = diskPool.DeleteCustomVolume(volProject, volName, op)
-			}
+			replaced = (override["source"] != "" && overrideVolName != volName) || (override["pool"] != "" && override["pool"] != dev.Config["pool"])
 		}
 
-		// Volumes on remote pools cannot be removed, unless they were copied into another project.
-		if diskPool.Driver().Info().Remote && !volumeProjectChanged {
+		// Volumes on remote pools stay with the instance, unless they were copied.
+		if !replaced && diskPool.Driver().Info().Remote && !volumeProjectChanged {
 			return nil
 		}
 
-		_ = diskPool.DeleteCustomVolume(volProject, volName, op)
+		// Two devices can use the same volume.
+		key := [2]string{diskPool.Name(), volName}
+		if seen[key] {
+			return nil
+		}
+
+		seen[key] = true
+		volumes = append(volumes, moveDependentVolume{pool: diskPool, project: volProject, name: volName})
 
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+
+	return volumes, nil
+}
+
+// dependentVolumeBackupNames returns the names of the stored backups of the volume on this member.
+func dependentVolumeBackupNames(s *state.State, vol moveDependentVolume) ([]string, error) {
+	var names []string
+
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		names = []string{}
+
+		poolID, err := tx.GetStoragePoolID(ctx, vol.pool.Name())
+		if err != nil {
+			return err
+		}
+
+		dbVol, err := tx.GetStoragePoolVolume(ctx, poolID, vol.project, db.StoragePoolVolumeTypeCustom, vol.name, true)
+		if err != nil {
+			return err
+		}
+
+		backups, err := tx.GetStoragePoolVolumeBackups(ctx, vol.project, vol.name, poolID)
+		if err != nil {
+			return err
+		}
+
+		// The listing also has the backups of same-named volumes on other members.
+		for _, backup := range backups {
+			if backup.VolumeID != dbVol.ID {
+				continue
+			}
+
+			_, backupName, _ := strings.Cut(backup.Name, "/")
+			names = append(names, backupName)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return names, nil
+}
+
+// checkMoveDependentVolumeBackups refuses a move that would delete the stored backups of the instance's dependent volumes.
+func checkMoveDependentVolumeBackups(s *state.State, inst instance.Instance, deviceOverrides api.DevicesMap, targetProject string) error {
+	volumes, err := moveDependentVolumes(s, inst, deviceOverrides, targetProject)
+	if err != nil {
 		return err
+	}
+
+	found := []string{}
+	for _, vol := range volumes {
+		backups, err := dependentVolumeBackupNames(s, vol)
+		if err != nil {
+			return fmt.Errorf("Can't move instance %q: failed listing the stored backups of its dependent volume %q on pool %q: %w", inst.Name(), vol.name, vol.pool.Name(), err)
+		}
+
+		if len(backups) > 0 {
+			found = append(found, fmt.Sprintf("%s/%s: %s", vol.pool.Name(), vol.name, strings.Join(backups, ", ")))
+		}
+	}
+
+	if len(found) > 0 {
+		return fmt.Errorf("Can't move instance %q: the move deletes its dependent volumes from the source, which would delete their stored backups (%s). Download the backups you want to keep, then delete them from the volumes and try again", inst.Name(), strings.Join(found, "; "))
+	}
+
+	return nil
+}
+
+// cleanupDependentDisks removes dependent volumes from the source after migration if needed.
+func cleanupDependentDisks(s *state.State, inst instance.Instance, deviceOverrides api.DevicesMap, targetProject string, op *operations.Operation) error {
+	volumes, err := moveDependentVolumes(s, inst, deviceOverrides, targetProject)
+	if err != nil {
+		return err
+	}
+
+	for _, vol := range volumes {
+		// Stored backups made during the move would be deleted with the volume, so keep it.
+		backups, err := dependentVolumeBackupNames(s, vol)
+		if err != nil || len(backups) > 0 {
+			ctx := logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volumeProject": vol.project, "pool": vol.pool.Name(), "volume": vol.name}
+			if err != nil {
+				ctx["err"] = err
+			} else {
+				ctx["backups"] = backups
+			}
+
+			logger.Warn("Kept dependent volume on the source after the move, because it has stored backups or listing them failed", ctx)
+			continue
+		}
+
+		_ = vol.pool.DeleteCustomVolume(vol.project, vol.name, op)
 	}
 
 	return nil

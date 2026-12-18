@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: incus\n"
 "Report-Msgid-Bugs-To: lxc-devel@lists.linuxcontainers.org\n"
-"POT-Creation-Date: 2026-12-05 09:26+0000\n"
+"POT-Creation-Date: 2026-12-05 14:27+0000\n"
 "PO-Revision-Date: 2026-04-21 03:05+0000\n"
 "Last-Translator: Anonymous <noreply@weblate.org>\n"
 "Language-Team: Georgian <https://hosted.weblate.org/projects/incus/cli/ka/>\n"
@@ -584,7 +584,7 @@ msgstr ""
 msgid "--recursive/-r is required when pushing directories"
 msgstr ""
 
-#: cmd/incus/move.go:108
+#: cmd/incus/move.go:111
 #, fuzzy
 msgid "--refresh can only be used with --stateless"
 msgstr "--refresh გამოყენება მხოლოდ გაშვებულ ასლებთან ერთად შეგიძლიათ"
@@ -597,7 +597,7 @@ msgstr "--refresh გამოყენება მხოლოდ გაშვ
 msgid "--reuse requires --copy-aliases"
 msgstr ""
 
-#: cmd/incus/move.go:261
+#: cmd/incus/move.go:328
 msgid "--target can only be used with clusters"
 msgstr ""
 
@@ -1080,7 +1080,7 @@ msgstr ""
 msgid "Bad header, expecting \"name: value\": %q"
 msgstr ""
 
-#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:304
+#: cmd/incus/copy.go:181 cmd/incus/create.go:209 cmd/incus/move.go:371
 #: cmd/incus/network_integration.go:139 cmd/incus/project.go:168
 #, c-format
 msgid "Bad key=value pair: %q"
@@ -1200,7 +1200,16 @@ msgstr "ქეშები:"
 msgid "Can't bind address %q: %w"
 msgstr ""
 
-#: cmd/incus/move.go:198
+#: cmd/incus/move.go:211
+#, c-format
+msgid ""
+"Can't move instance %s: this move copies the instance and then deletes the "
+"source with its dependent volumes, which would delete their stored backups "
+"(%s). Download the backups you want to keep, then delete them from the "
+"volumes and try again, or use \"incus copy\" and keep the source"
+msgstr ""
+
+#: cmd/incus/move.go:201
 #, c-format
 msgid ""
 "Can't move instance %s: this move copies the instance and then deletes the "
@@ -1209,15 +1218,15 @@ msgid ""
 "or use \"incus copy\" and keep the source"
 msgstr ""
 
-#: cmd/incus/move.go:128
+#: cmd/incus/move.go:131
 msgid "Can't override configuration or profiles in local rename"
 msgstr ""
 
-#: cmd/incus/move.go:132
+#: cmd/incus/move.go:135
 msgid "Can't perform an incremental transfer in local rename"
 msgstr ""
 
-#: cmd/incus/move.go:124
+#: cmd/incus/move.go:127
 msgid "Can't perform local rename without a new instance name"
 msgstr ""
 
@@ -1442,7 +1451,7 @@ msgstr ""
 
 #: cmd/incus/config.go:105 cmd/incus/config.go:387 cmd/incus/config.go:529
 #: cmd/incus/config.go:697 cmd/incus/config.go:821 cmd/incus/copy.go:69
-#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:72
+#: cmd/incus/create.go:70 cmd/incus/info.go:59 cmd/incus/move.go:75
 #: cmd/incus/network.go:351 cmd/incus/network.go:806 cmd/incus/network.go:880
 #: cmd/incus/network.go:1057 cmd/incus/network.go:1444
 #: cmd/incus/network.go:1528 cmd/incus/network.go:1590
@@ -1552,7 +1561,7 @@ msgid ""
 "Config key/value to apply to the new project (may be passed multiple times)"
 msgstr ""
 
-#: cmd/incus/move.go:63
+#: cmd/incus/move.go:66
 msgid ""
 "Config key/value to apply to the target instance (may be passed multiple "
 "times)"
@@ -1619,7 +1628,7 @@ msgstr "შემცველობის ტიპი: %s"
 msgid "Control: %s (%s)"
 msgstr "კონტროლი: %s (%s)"
 
-#: cmd/incus/copy.go:67 cmd/incus/move.go:70
+#: cmd/incus/copy.go:67 cmd/incus/move.go:73
 msgid "Copy a stateful instance stateless"
 msgstr ""
 
@@ -1679,7 +1688,7 @@ msgstr "გაშვებული ასლის კოპირება მ
 msgid "Copy the volume without its snapshots"
 msgstr "ტომის კოპირება მისი სწრაფი ასლების გარეშე"
 
-#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:73
+#: cmd/incus/copy.go:70 cmd/incus/image.go:184 cmd/incus/move.go:76
 #: cmd/incus/profile.go:275 cmd/incus/storage_volume.go:399
 msgid "Copy to a project different from the source"
 msgstr "პროექტის კოპირება წყაროსგან განსხვავებულ სახელით"
@@ -2954,9 +2963,15 @@ msgstr ""
 msgid "Failed import request: %w"
 msgstr ""
 
-#: cmd/incus/move.go:194
+#: cmd/incus/move.go:197
 #, fuzzy, c-format
 msgid "Failed listing the stored backups of instance %s: %w"
+msgstr "sshfs-ის გაშვების შეცდომა: %w"
+
+#: cmd/incus/move.go:207
+#, fuzzy, c-format
+msgid ""
+"Failed listing the stored backups of the dependent volumes of instance %s: %w"
 msgstr "sshfs-ის გაშვების შეცდომა: %w"
 
 #: cmd/incus/create.go:152
@@ -3100,7 +3115,7 @@ msgstr ""
 msgid "Failed to delete bitmap: %w"
 msgstr ""
 
-#: cmd/incus/move.go:236
+#: cmd/incus/move.go:258
 #, c-format
 msgid "Failed to delete original instance after copying it: %w"
 msgstr ""
@@ -3975,7 +3990,7 @@ msgstr ""
 msgid "Ignore any configured auto-expiry for the storage volume"
 msgstr ""
 
-#: cmd/incus/copy.go:74 cmd/incus/move.go:74
+#: cmd/incus/copy.go:74 cmd/incus/move.go:77
 msgid "Ignore copy errors for volatile files"
 msgstr ""
 
@@ -4122,7 +4137,7 @@ msgstr ""
 msgid "Input file contains no certificate"
 msgstr "არასწორი სერტიფიკატი"
 
-#: cmd/incus/move.go:228
+#: cmd/incus/move.go:241
 #, c-format
 msgid ""
 "Instance %s was copied but not deleted, because it got stored backups during "
@@ -4130,11 +4145,28 @@ msgid ""
 "backups you want to keep before you delete the source instance, or keep it"
 msgstr ""
 
-#: cmd/incus/move.go:224
+#: cmd/incus/move.go:250
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because its dependent volumes got "
+"stored backups during the move (%s). Both instances now exist and may be "
+"running. Download the backups you want to keep before you delete the source "
+"instance, or keep it"
+msgstr ""
+
+#: cmd/incus/move.go:237
 #, c-format
 msgid ""
 "Instance %s was copied but not deleted, because listing its stored backups "
 "failed. Both instances now exist and may be running: %w"
+msgstr ""
+
+#: cmd/incus/move.go:246
+#, c-format
+msgid ""
+"Instance %s was copied but not deleted, because listing the stored backups "
+"of its dependent volumes failed. Both instances now exist and may be "
+"running: %w"
 msgstr ""
 
 #: cmd/incus/info.go:934
@@ -5798,12 +5830,12 @@ msgstr "მეხსიერების გამოყენება:"
 msgid "Memory:"
 msgstr "მეხსიერება:"
 
-#: cmd/incus/move.go:338
+#: cmd/incus/move.go:405
 #, c-format
 msgid "Migration API failure: %w"
 msgstr "მიგრაციის API ჩავარდა: %w"
 
-#: cmd/incus/move.go:357
+#: cmd/incus/move.go:424
 #, c-format
 msgid "Migration operation failure: %w"
 msgstr "მიგრაციის ოპერაცია ჩავარდა: %w"
@@ -5888,11 +5920,11 @@ msgstr ""
 msgid "Move custom storage volumes between pools"
 msgstr ""
 
-#: cmd/incus/move.go:42
+#: cmd/incus/move.go:45
 msgid "Move instances within or in between servers"
 msgstr ""
 
-#: cmd/incus/move.go:43
+#: cmd/incus/move.go:46
 msgid ""
 "Move instances within or in between servers\n"
 "\n"
@@ -5908,7 +5940,7 @@ msgid ""
 "versions.\n"
 msgstr ""
 
-#: cmd/incus/move.go:67
+#: cmd/incus/move.go:70
 msgid "Move the instance without its snapshots"
 msgstr ""
 
@@ -6284,7 +6316,7 @@ msgid "New aliases to add to the image (may be passed multiple times)"
 msgstr ""
 
 #: cmd/incus/copy.go:62 cmd/incus/create.go:64 cmd/incus/import.go:56
-#: cmd/incus/move.go:64
+#: cmd/incus/move.go:67
 msgid ""
 "New key/value to apply to a specific device (may be passed multiple times)"
 msgstr ""
@@ -6783,7 +6815,7 @@ msgstr ""
 msgid "Profile to apply to the new instance (may be passed multiple times)"
 msgstr ""
 
-#: cmd/incus/move.go:65
+#: cmd/incus/move.go:68
 msgid "Profile to apply to the target instance (may be passed multiple times)"
 msgstr ""
 
@@ -8301,7 +8333,7 @@ msgid "Storage pool description"
 msgstr ""
 
 #: cmd/incus/copy.go:68 cmd/incus/create.go:68 cmd/incus/import.go:54
-#: cmd/incus/move.go:71
+#: cmd/incus/move.go:74
 msgid "Storage pool name"
 msgstr "საცავის პულის სახელი"
 
@@ -8707,7 +8739,7 @@ msgstr ""
 msgid "The server doesn't have a web UI installed"
 msgstr ""
 
-#: cmd/incus/move.go:266
+#: cmd/incus/move.go:333
 msgid "The server doesn't implement incremental instance transfers"
 msgstr ""
 
@@ -8858,12 +8890,12 @@ msgstr "ტრანსივერის ტიპი: %s"
 msgid "Transfer mode, one of pull (default), push or relay"
 msgstr ""
 
-#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:68
+#: cmd/incus/copy.go:65 cmd/incus/image.go:183 cmd/incus/move.go:71
 #: cmd/incus/storage_volume.go:395
 msgid "Transfer mode. One of pull, push or relay"
 msgstr ""
 
-#: cmd/incus/move.go:69
+#: cmd/incus/move.go:72
 msgid ""
 "Transfer the instance incrementally, reducing the downtime of a running "
 "instance"
@@ -8874,7 +8906,7 @@ msgstr ""
 msgid "Transferring image: %s"
 msgstr "ასლის მიმოცვლა: %s"
 
-#: cmd/incus/copy.go:381 cmd/incus/move.go:343 cmd/incus/move_nearlive.go:147
+#: cmd/incus/copy.go:381 cmd/incus/move.go:410 cmd/incus/move_nearlive.go:147
 #, c-format
 msgid "Transferring instance: %s"
 msgstr "გაშვებული ასლის მიმოცვლა: %s"
@@ -9124,7 +9156,7 @@ msgstr ""
 msgid "Unset a cluster member's configuration keys"
 msgstr ""
 
-#: cmd/incus/move.go:66
+#: cmd/incus/move.go:69
 msgid "Unset all profiles on the target instance"
 msgstr ""
 
@@ -10102,7 +10134,7 @@ msgid ""
 "    Only show lifecycle events."
 msgstr ""
 
-#: cmd/incus/move.go:54
+#: cmd/incus/move.go:57
 msgid ""
 "incus move [<remote>:]<source instance> [<remote>:][<destination instance>] "
 "[--instance-only]\n"

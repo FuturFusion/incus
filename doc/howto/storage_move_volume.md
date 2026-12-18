@@ -77,3 +77,4 @@ Then use the following command to move the instance to a different pool:
 
 Moving a stopped instance to another storage pool on the same member and in the same project preserves its stored backups.
 Wait for stored-backup creation to finish before starting the move.
+This doesn't cover the stored backups of the instance's dependent volumes: a move that copies such a volume into another pool or under another name refuses to start while the volume has stored backups (see {ref}`move-instances`).
