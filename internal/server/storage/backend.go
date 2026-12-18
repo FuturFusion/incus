@@ -2782,16 +2782,8 @@ func (b *backend) RenameInstance(inst instance.Instance, newName string, op *ope
 		return err
 	}
 
-	var snapshots []string
-
-	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-
-		// Get any snapshots the instance has in the format <instance name>/<snapshot name>.
-		snapshots, err = tx.GetInstanceSnapshotsNames(ctx, inst.Project().Name, inst.Name())
-
-		return err
-	})
+	// List the snapshots by the volume record, which this renames even when the instance record's rename failed.
+	snapshots, err := VolumeDBSnapshotsGet(b, inst.Project().Name, inst.Name(), volType)
 	if err != nil {
 		return err
 	}
@@ -2820,7 +2812,8 @@ func (b *backend) RenameInstance(inst instance.Instance, newName string, op *ope
 	}
 
 	// Rename each snapshot DB record to have the new parent volume prefix.
-	for _, srcSnapshot := range snapshots {
+	for _, snapshot := range snapshots {
+		srcSnapshot := snapshot.Name
 		_, snapName, _ := api.GetParentAndSnapshotName(srcSnapshot)
 		newSnapVolName := drivers.GetSnapshotVolumeName(newName, snapName)
 

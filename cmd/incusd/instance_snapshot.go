@@ -838,8 +838,24 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 
 		defer release()
 
+		// The parent's backup file lists its snapshots: refresh it after the rename, as a snapshot delete does.
+		parent, err := instance.LoadByProjectAndName(s, snapInst.Project().Name, parentName)
+		if err != nil {
+			return fmt.Errorf("Failed loading snapshot parent %q: %w", parentName, err)
+		}
+
 		snapInst.SetOperation(op)
-		return snapInst.Rename(fullName, false)
+		err = snapInst.Rename(fullName, false)
+		if err != nil {
+			return err
+		}
+
+		err = parent.UpdateBackupFile()
+		if err != nil {
+			return fmt.Errorf("Snapshot renamed to %q, but failed updating parent backup file: %w", fullName, err)
+		}
+
+		return nil
 	}
 
 	resources := map[string][]api.URL{}
