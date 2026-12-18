@@ -133,6 +133,11 @@ func (d *common) fillVolumeConfig(vol *Volume, excludedKeys ...string) error {
 			continue
 		}
 
+		// Dependent volumes follow their instance's snapshots and can't be shared.
+		if util.IsTrue(vol.config["dependent"]) && (strings.HasPrefix(volKey, "snapshots.") || (volKey == "security.shared" && util.IsTrue(d.config[k]))) {
+			continue
+		}
+
 		if vol.config[volKey] == "" {
 			vol.config[volKey] = d.config[k]
 		}
