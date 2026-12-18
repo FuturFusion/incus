@@ -1004,6 +1004,73 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 	return nil
 }
 
+// moveVolumeAside preserves an existing volume until its replacement is complete.
+func (d *zfs) moveVolumeAside(vol Volume, op *operations.Operation) (revert.Hook, func(), error) {
+	asideVol := NewVolume(d, d.name, vol.volType, vol.contentType, uuid.New().String()+tmpVolSuffix, vol.config, vol.poolConfig)
+	components := [][2]Volume{{vol, asideVol}}
+	if vol.IsVMBlock() {
+		components = append(components, [2]Volume{vol.NewVMBlockFilesystemVolume(), asideVol.NewVMBlockFilesystemVolume()})
+	}
+
+	for _, component := range components {
+		err := d.unmountStaleSnapshots(component[0])
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+	moved := false
+
+	for _, component := range components {
+		original := component[0]
+		dataset := d.dataset(original, false)
+		asideDataset := d.dataset(component[1], false)
+		_, err := subprocess.RunCommand("zfs", "rename", dataset, asideDataset)
+		if err != nil {
+			exists, checkErr := d.datasetExists(dataset)
+			if checkErr == nil && !exists {
+				continue
+			}
+
+			return nil, nil, err
+		}
+
+		moved = true
+		reverter.Add(func() {
+			_, err := subprocess.RunCommand("zfs", "rename", asideDataset, dataset)
+			if err != nil {
+				d.logger.Warn("Failed restoring volume moved aside", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": err})
+				return
+			}
+
+			if original.contentType == ContentTypeFS {
+				err = original.EnsureMountPath(false)
+				if err != nil {
+					d.logger.Warn("Failed restoring volume mount path", logger.Ctx{"dataset": dataset, "aside": asideDataset, "err": err})
+				}
+			}
+		})
+	}
+
+	restore := reverter.Clone().Fail
+	reverter.Success()
+
+	retire := func() {
+		if !moved {
+			return
+		}
+
+		err := d.DeleteVolume(asideVol, op)
+		if err != nil {
+			d.logger.Warn("Failed deleting volume moved aside", logger.Ctx{"dataset": d.dataset(asideVol, false), "err": err})
+		}
+	}
+
+	return restore, retire, nil
+}
+
 // CreateVolumeFromMigration creates a volume being sent via a migration.
 func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, volTargetArgs localMigration.VolumeTargetArgs, preFiller *VolumeFiller, op *operations.Operation) error {
 	// Handle simple rsync and block_and_rsync through generic.
@@ -1032,6 +1099,11 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 			return fmt.Errorf("Failed decoding ZFS migration header: %w", err)
 		}
 	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	var retireAside func()
 
 	// If we're refreshing, send back all snapshots of the target.
 	if volTargetArgs.Refresh && slices.Contains(volTargetArgs.MigrationType.Features, migration.ZFSFeatureMigrationHeader) {
@@ -1145,13 +1217,15 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 			}
 		}
 
-		// A full stream can't be received over an existing encrypted dataset,
-		// so remove the existing volume ahead of a full transfer.
+		// Move the original aside because full streams cannot replace encrypted datasets.
 		if !volTargetArgs.Refresh {
-			err = d.DeleteVolume(vol, op)
+			restore, retire, err := d.moveVolumeAside(vol, op)
 			if err != nil {
 				return err
 			}
+
+			reverter.Add(restore)
+			retireAside = retire
 		}
 
 		migrationHeader = ZFSMetaDataHeader{}
@@ -1179,7 +1253,17 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 		}
 	}
 
-	return d.createVolumeFromMigrationOptimized(vol, conn, volTargetArgs, volumeOnly, preFiller, op)
+	err := d.createVolumeFromMigrationOptimized(vol, conn, volTargetArgs, volumeOnly, preFiller, op)
+	if err != nil {
+		return err
+	}
+
+	reverter.Success()
+	if retireAside != nil {
+		retireAside()
+	}
+
+	return nil
 }
 
 func (d *zfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWriteCloser, volTargetArgs localMigration.VolumeTargetArgs, volumeOnly bool, preFiller *VolumeFiller, op *operations.Operation) error {
@@ -1409,12 +1493,19 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 	// We cannot use generic vfs volume copy here, as zfs will complain if a generic
 	// copy/refresh is followed by an optimized refresh.
 	if len(targetSnapshots) == 0 || len(srcSnapshotsAll) == 0 {
-		err = d.DeleteVolume(vol, op)
+		restore, retire, err := d.moveVolumeAside(vol, op)
 		if err != nil {
 			return err
 		}
 
-		return d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshots) > 0, false, op)
+		err = d.CreateVolumeFromCopy(vol, srcVol, len(srcSnapshots) > 0, false, op)
+		if err != nil {
+			restore()
+			return err
+		}
+
+		retire()
+		return nil
 	}
 
 	// Temporarily remove the quota from the target volume as the rollbacks and incremental
