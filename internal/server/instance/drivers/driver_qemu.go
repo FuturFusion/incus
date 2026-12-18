@@ -7981,33 +7981,42 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 		// Dump the state.
 		err = d.saveState(monitor)
 		if err != nil {
+			// A failed state save may not have paused the guest, so only its partial state file is removed.
+			errRemove := os.Remove(d.StatePath())
+			if errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+				d.logger.Warn("Failed removing state file after stateful snapshot", logger.Ctx{"snapshot": name, "path": d.StatePath(), "err": errRemove})
+			}
+
 			return err
 		}
 	}
 
 	// Create the snapshot.
 	err = d.snapshotCommon(d, name, expiry, stateful)
-	if err != nil {
-		return err
-	}
 
-	// Resume the VM once the disk state has been saved.
+	// Always resume after a completed local state save, even if snapshot creation or state-file removal failed.
 	if stateful {
 		// Remove the state from the main volume.
-		err = os.Remove(d.StatePath())
-		if err != nil {
-			return err
+		errRemove := os.Remove(d.StatePath())
+		if errRemove != nil {
+			d.logger.Warn("Failed removing state file after stateful snapshot", logger.Ctx{"snapshot": name, "path": d.StatePath(), "err": errRemove})
+			if err == nil {
+				err = errRemove
+			}
 		}
 
-		err = monitor.Start()
-		if err != nil {
-			return err
+		errStart := monitor.Start()
+		if errStart != nil {
+			d.logger.Warn("Failed resuming instance after stateful snapshot", logger.Ctx{"snapshot": name, "err": errStart})
+			if err == nil {
+				err = errStart
+			}
+		} else {
+			d.resyncAgentClock()
 		}
-
-		d.resyncAgentClock()
 	}
 
-	return nil
+	return err
 }
 
 // Snapshot takes a new snapshot.
