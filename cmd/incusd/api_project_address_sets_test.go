@@ -115,7 +115,7 @@ func (s *projectAddressSetsTestSuite) TestForceDelete() {
 
 	eventCtx, cancelEvents := context.WithTimeout(context.Background(), 10*time.Second)
 	serverEnd, clientEnd := memorypipe.NewPipePair(eventCtx)
-	listener, err := s.d.events.AddListener(projectName, false, nil, events.NewSimpleListenerConnection(serverEnd), []string{api.EventTypeLifecycle}, nil, nil, nil)
+	listener, err := s.d.events.AddListener(projectName, false, nil, events.NewSimpleListenerConnection(serverEnd), []string{api.EventTypeLifecycle}, nil, nil, nil, nil)
 	defer func() {
 		cancelEvents()
 		if listener != nil {

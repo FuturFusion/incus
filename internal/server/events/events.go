@@ -67,7 +67,7 @@ func (s *Server) SetLocalLocation(location string) {
 }
 
 // AddListener creates and returns a new event listener.
-func (s *Server) AddListener(projectName string, allProjects bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string) (*Listener, error) {
+func (s *Server) AddListener(projectName string, allProjects bool, projectPermissionFunc auth.PermissionChecker, connection EventListenerConnection, messageTypes []string, excludeSources []EventSource, recvFunc EventHandler, excludeLocations []string, requestor *api.EventLifecycleRequestor) (*Listener, error) {
 	if allProjects && projectName != "" {
 		return nil, errors.New("Cannot specify project name when listening for events on all projects")
 	}
@@ -93,6 +93,8 @@ func (s *Server) AddListener(projectName string, allProjects bool, projectPermis
 		projectPermissionFunc: projectPermissionFunc,
 		excludeSources:        excludeSources,
 		excludeLocations:      excludeLocations,
+		canViewDefault:        projectPermissionFunc(auth.ObjectProject(api.ProjectDefaultName)),
+		requestor:             requestor,
 	}
 
 	s.lock.Lock()
@@ -116,6 +118,11 @@ func (s *Server) SendLifecycle(projectName string, event api.EventLifecycle) {
 
 // Send broadcasts a custom event.
 func (s *Server) Send(projectName string, eventType string, eventMessage any) error {
+	return s.SendWithRequestor(projectName, eventType, eventMessage, nil)
+}
+
+// SendWithRequestor broadcasts a custom event raised for a requestor, who may receive it without the rights a project-less operation event otherwise needs.
+func (s *Server) SendWithRequestor(projectName string, eventType string, eventMessage any, requestor *api.EventLifecycleRequestor) error {
 	encodedMessage, err := json.Marshal(eventMessage)
 	if err != nil {
 		return err
@@ -128,7 +135,7 @@ func (s *Server) Send(projectName string, eventType string, eventMessage any) er
 		Project:   projectName,
 	}
 
-	return s.broadcast(event, EventSourceLocal)
+	return s.broadcast(event, EventSourceLocal, requestor)
 }
 
 // Inject an event from another member into the local events dispatcher.
@@ -147,13 +154,13 @@ func (s *Server) Inject(event api.Event, eventSource EventSource) {
 		}
 	}
 
-	err := s.broadcast(event, eventSource)
+	err := s.broadcast(event, eventSource, nil)
 	if err != nil {
 		logger.Warn("Failed to forward event from member", logger.Ctx{"member": event.Location, "err": err})
 	}
 }
 
-func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
+func (s *Server) broadcast(event api.Event, eventSource EventSource, requestor *api.EventLifecycleRequestor) error {
 	sourceInSlice := func(source EventSource, sources []EventSource) bool {
 		return slices.Contains(sources, source)
 	}
@@ -203,6 +210,11 @@ func (s *Server) broadcast(event api.Event, eventSource EventSource) error {
 			continue
 		}
 
+		// A project-less operation event needs event rights on the default project, unless the listener requested the operation.
+		if event.Project == "" && event.Type == api.EventTypeOperation && !listener.canViewDefault && !listener.isRequestor(requestor) {
+			continue
+		}
+
 		if sourceInSlice(eventSource, listener.excludeSources) {
 			continue
 		}
@@ -236,4 +248,11 @@ type Listener struct {
 	projectPermissionFunc auth.PermissionChecker
 	excludeSources        []EventSource
 	excludeLocations      []string
+	canViewDefault        bool
+	requestor             *api.EventLifecycleRequestor
+}
+
+// isRequestor reports whether the listener was opened by the given requestor.
+func (l *Listener) isRequestor(requestor *api.EventLifecycleRequestor) bool {
+	return requestor != nil && l.requestor != nil && requestor.Username == l.requestor.Username && requestor.Protocol == l.requestor.Protocol
 }

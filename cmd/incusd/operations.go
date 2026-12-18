@@ -780,6 +780,20 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(fmt.Errorf("Failed to get operation permission checker: %w", err))
 	}
 
+	// A project-less operation is listed for its requestor and for operation viewers of the default project, as its view by ID allows.
+	canListOperation := func(op *operations.Operation) bool {
+		projectName := op.Project()
+		if projectName == "" {
+			if operationRequestorMayView(op) && op.IsSameRequestor(r) {
+				return true
+			}
+
+			projectName = api.ProjectDefaultName
+		}
+
+		return userHasPermission(auth.ObjectProject(projectName))
+	}
+
 	localOperationURLs := func() (jmap.Map, error) {
 		// Get all the operations.
 		localOps := operations.Clone()
@@ -792,7 +806,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				continue
 			}
 
-			if !userHasPermission(auth.ObjectProject(v.Project())) {
+			if !canListOperation(v) {
 				continue
 			}
 
@@ -824,7 +838,7 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
 				continue
 			}
 
-			if !userHasPermission(auth.ObjectProject(v.Project())) {
+			if !canListOperation(v) {
 				continue
 			}
 

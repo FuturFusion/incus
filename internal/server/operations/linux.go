@@ -70,5 +70,5 @@ func (op *Operation) sendEvent(eventMessage any) {
 		}
 	}
 
-	_ = op.events.Send(op.projectName, api.EventTypeOperation, eventMessage)
+	_ = op.events.SendWithRequestor(op.projectName, api.EventTypeOperation, eventMessage, op.requestor)
 }
