@@ -1134,8 +1134,7 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 		}
 
 		if volumeOnly {
-			// No snapshots are being received; just drop any target snapshot
-			// that isn't on the source so the target volume matches.
+			// Deleting a target-only snapshot without snapshot transfer would leave its database record.
 			for _, snapVol := range snapshots {
 				targetOnlySnapshot := true
 				_, snapName, _ := api.GetParentAndSnapshotName(snapVol.name)
@@ -1148,10 +1147,7 @@ func (d *zfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, vol
 				}
 
 				if targetOnlySnapshot {
-					err = d.DeleteVolume(snapVol, op)
-					if err != nil {
-						return err
-					}
+					return fmt.Errorf("Cannot refresh volume %q without snapshot transfer: target snapshot %q is absent from the source", vol.Name(), snapName)
 				}
 			}
 		} else {
@@ -1487,12 +1483,69 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		if err != nil {
 			return fmt.Errorf("Failed to get source snapshots: %w", err)
 		}
+	} else {
+		// A snapshot source can also fill a missing target, which has no snapshots to list.
+		var exists bool
+
+		exists, err = d.datasetExists(d.dataset(vol, false))
+		if err != nil {
+			return err
+		}
+
+		if exists {
+			targetSnapshots, err = vol.Snapshots(op)
+			if err != nil {
+				return fmt.Errorf("Failed to get target snapshots: %w", err)
+			}
+		}
 	}
 
-	// If there are no target or source snapshots, perform a simple copy using zfs.
+	// Keep the target's snapshots when the source is a snapshot or has none, and only refresh the head.
+	if len(targetSnapshots) > 0 && len(srcSnapshotsAll) == 0 {
+		return d.refreshVolumeHead(vol, srcVol, func() error {
+			copySource := srcVol
+			if !srcVol.IsSnapshot() {
+				var err error
+				copySource, err = srcVol.NewSnapshot(uuid.New().String())
+				if err != nil {
+					return err
+				}
+
+				// Remove the temporary source snapshot even when creation fails after making its directory.
+				defer func() {
+					err := d.DeleteVolumeSnapshot(copySource, op)
+					if err != nil {
+						d.logger.Warn("Failed deleting temporary source snapshot for refresh", logger.Ctx{"snapshot": copySource.Name(), "err": err})
+					}
+				}()
+
+				var unfreezeFS func() error
+				sourcePath := srcVol.MountPath()
+				if !allowInconsistent && srcVol.contentType == ContentTypeFS && srcVol.IsBlockBacked() && linux.IsMountPoint(sourcePath) {
+					unfreezeFS, err = d.filesystemFreeze(sourcePath)
+					if err != nil {
+						return err
+					}
+				}
+
+				err = d.CreateVolumeSnapshot(copySource, op)
+				if unfreezeFS != nil {
+					_ = unfreezeFS()
+				}
+
+				if err != nil {
+					return err
+				}
+			}
+
+			return genericVFSCopyVolume(d, nil, vol, copySource, srcSnapshots, true, allowInconsistent, op)
+		}, op)
+	}
+
+	// A target without snapshots has nothing to keep, so perform a simple copy using zfs.
 	// We cannot use generic vfs volume copy here, as zfs will complain if a generic
 	// copy/refresh is followed by an optimized refresh.
-	if len(targetSnapshots) == 0 || len(srcSnapshotsAll) == 0 {
+	if len(targetSnapshots) == 0 {
 		restore, retire, err := d.moveVolumeAside(vol, op)
 		if err != nil {
 			return err
@@ -1759,6 +1812,128 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 	}
 
 	return restoreQuota()
+}
+
+// refreshVolumeHead copies a source into the head of a volume that keeps its own snapshots, and puts the head back if the refresh fails.
+func (d *zfs) refreshVolumeHead(vol Volume, srcVol Volume, copyHead func() error, op *operations.Operation) error {
+	dataset := d.dataset(vol, false)
+	quotaHandled := vol.contentType == ContentTypeFS && !d.isBlockBacked(vol)
+
+	// Save the limits that the refresh changes, so a failed refresh can put them back.
+	var savedQuota []string
+	if quotaHandled {
+		keys := []string{"quota", "refquota", "reservation", "refreservation"}
+
+		props, err := d.getDatasetProperties(dataset, keys...)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range keys {
+			value, ok := props[key]
+			if !ok {
+				return fmt.Errorf("Failed reading property %q of %q", key, dataset)
+			}
+
+			if value == "0" {
+				value = "none"
+			}
+
+			savedQuota = append(savedQuota, key+"="+value)
+		}
+	}
+
+	restorePoint, err := vol.NewSnapshot(uuid.New().String())
+	if err != nil {
+		return err
+	}
+
+	_, restorePointName, _ := api.GetParentAndSnapshotName(restorePoint.Name())
+
+	// Remove the temporary snapshot on every exit, also when creating it failed part-way.
+	defer func() {
+		err := d.DeleteVolumeSnapshot(restorePoint, op)
+		if err != nil {
+			d.logger.Warn("Failed deleting temporary snapshot for refresh", logger.Ctx{"snapshot": restorePoint.Name(), "err": err})
+		}
+	}()
+
+	// The copy rewrites the head in place, so a temporary snapshot lets a failed refresh put it back.
+	err = d.CreateVolumeSnapshot(restorePoint, op)
+	if err != nil {
+		return err
+	}
+
+	refreshErr := func() error {
+		if quotaHandled {
+			// Lift the limit while the kept snapshots still hold the old data, as the incremental path does.
+			err := d.setDatasetProperties(dataset, "quota=none", "refquota=none")
+			if err != nil {
+				return err
+			}
+		}
+
+		err := copyHead()
+		if err != nil {
+			return err
+		}
+
+		if quotaHandled {
+			// The head now holds the source, so its limit follows the source size as after an incremental refresh.
+			return d.SetVolumeQuota(vol, srcVol.ConfigSize(), false, op)
+		}
+
+		return nil
+	}()
+	if refreshErr == nil {
+		return nil
+	}
+
+	errs := []error{fmt.Errorf("Failed refreshing volume %q while keeping its snapshots: %w", vol.Name(), refreshErr)}
+
+	// A limit applied before the failure could refuse the rollback.
+	if quotaHandled {
+		err := d.setDatasetProperties(dataset, "quota=none", "refquota=none")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed clearing limits of %q before rollback: %w", dataset, err))
+		}
+	}
+
+	// Roll each component back to the temporary snapshot, without the filesystem UUID change of a snapshot restore.
+	components := []Volume{vol}
+	if vol.IsVMBlock() {
+		components = append(components, vol.NewVMBlockFilesystemVolume())
+	}
+
+	for _, component := range components {
+		componentDataset := d.dataset(component, false)
+
+		entries, err := d.getDatasets(componentDataset, "snapshot")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed listing snapshots of %q: %w", componentDataset, err))
+			continue
+		}
+
+		for _, entry := range entries {
+			if !strings.HasSuffix(entry, "@snapshot-"+restorePointName) {
+				continue
+			}
+
+			_, err := subprocess.RunCommand("zfs", "rollback", componentDataset+entry)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("Failed rolling back %q: %w", componentDataset+entry, err))
+			}
+		}
+	}
+
+	if quotaHandled {
+		err := d.setDatasetProperties(dataset, savedQuota...)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Failed restoring the limits of %q: %w", dataset, err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // DeleteVolume deletes a volume of the storage device. If any snapshots of the volume remain then

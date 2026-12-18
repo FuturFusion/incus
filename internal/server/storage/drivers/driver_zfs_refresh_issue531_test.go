@@ -529,7 +529,7 @@ func TestIssue531LocalRefresh(t *testing.T) {
 		// A source snapshot does not protect a target without snapshots from clone failure.
 		{name: "l-target-without-snapshots", failure: "clone", sourceSnapshot: true, retry: true},
 		// A source without snapshots must not lose the target head or its snapshot on failure.
-		{name: "l-source-without-snapshots", failure: "clone", targetSnapshot: true},
+		{name: "l-source-without-snapshots", failure: "get-volmode", targetSnapshot: true},
 		// A snapshot source with cloning disabled exercises failed local send/receive.
 		{name: "l-snapshot-source-receive-fails", failure: "receive", snapshotSource: true},
 		// Taking the source copy snapshot can fail before replacement cleanup is registered.
