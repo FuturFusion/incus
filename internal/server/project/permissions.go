@@ -1309,6 +1309,20 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 		return err
 	}
 
+	// An update replaces the whole config, so it can't drop unsafe volatile.* keys; a restore keeps its own rules.
+	if !restore && instance.IsVolatileConfigRestricted(info.Project, instType.ToAPI()) {
+		for key := range currentConfig {
+			if !strings.HasPrefix(key, instance.ConfigVolatilePrefix) || instance.IsSafeVolatileKey(key) {
+				continue
+			}
+
+			_, ok := req.Config[key]
+			if !ok {
+				return fmt.Errorf("Removing %q from %s %q in project %q is forbidden", key, instType, updatedInstance.Name, info.Project.Name)
+			}
+		}
+	}
+
 	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
 	if err != nil {
 		return fmt.Errorf("Failed checking if instance update allowed: %w", err)

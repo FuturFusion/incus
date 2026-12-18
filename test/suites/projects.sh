@@ -987,6 +987,7 @@ test_projects_restrictions() {
     # It's not possible to change low-level options
     ! incus config set c1 "raw.idmap=both 0 0" || false
     ! incus config set c1 volatile.uuid="foo" || false
+    incus config unset c1 volatile.uuid 2>&1 | grep -F 'Removing "volatile.uuid" from container "c1" in project "p1" is forbidden'
 
     # It's not possible to attach character devices.
     ! incus profile device add default tty unix-char path=/dev/ttyS0 || false
