@@ -292,14 +292,17 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 			return err
 		}
 
+		// A guest that reported itself ready is still running.
+		running := entry.StatusCode == api.Running || entry.StatusCode == api.Ready
+
 		// Only start the instance back up if doing a stateless migration.
 		// It's the server's job to start things back up when receiving a stateful migration.
-		if entry.StatusCode == api.Running && move && !stateful {
+		if running && move && !stateful {
 			start = true
 		}
 
 		// A live move of a running virtual machine must stop its source once the running state was handed over.
-		if entry.StatusCode == api.Running && move && stateful && entry.Type == string(api.InstanceTypeVM) {
+		if running && move && stateful && entry.Type == string(api.InstanceTypeVM) {
 			if srcServer.HasExtension("fincus_instance_migration_move") {
 				args.Move = true
 				liveMove = true
@@ -364,7 +367,7 @@ func (c *cmdCopy) copyOrMove(cmd *cobra.Command, src *u.Parsed, dst *u.Parsed, k
 		}
 
 		// A stateless move of a running container is performed as a near-live migration.
-		if srcServer.HasExtension("container_incremental_copy") && dstServer.HasExtension("container_incremental_copy") && move && !stateful && c.flagRefresh && !instanceOnly && entry.StatusCode == api.Running && entry.Type == "container" {
+		if srcServer.HasExtension("container_incremental_copy") && dstServer.HasExtension("container_incremental_copy") && move && !stateful && c.flagRefresh && !instanceOnly && running && entry.Type == "container" {
 			return c.nearLiveMoveInstance(srcServer, dstServer, srcInstanceName, dstInstanceName, entry, &args)
 		}
 

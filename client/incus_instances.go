@@ -805,7 +805,7 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 	}
 
 	if req.Source.Live {
-		req.Source.Live = instance.StatusCode == api.Running
+		req.Source.Live = instance.StatusCode == api.Running || instance.StatusCode == api.Ready
 	}
 
 	sourceInfo, err := source.GetConnectionInfo()
