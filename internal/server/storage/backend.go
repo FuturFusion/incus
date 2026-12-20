@@ -2286,7 +2286,7 @@ func (b *backend) removeRefreshedSnapshots(inst instance.Instance, vol drivers.V
 		snapInstsByName[snapName] = snapInst
 	}
 
-	// Deleting a qcow2 snapshot names its child after the next snapshot record, so only the last record is safe.
+	// Stop qcow2 cleanup if the snapshot has a later volume record.
 	qcow2 := drivers.IsQcow2Block(vol)
 	var qcow2Records []string
 	if qcow2 {
@@ -10636,35 +10636,36 @@ func (b *backend) qcow2CanRestoreSnapshot(vol drivers.Volume, snapVol drivers.Vo
 				return fmt.Errorf("Snapshot %q cannot be restored due to subsequent snapshot(s). Set lvmcluster.remove_snapshots to override", snapVol.Name())
 			}
 
-			snapshots := []string{}
-			for i := len(volSnaps); i > 0; i-- {
-				snap := volSnaps[i-1]
+			snapNames := make(map[string]string, len(volSnaps))
+			for _, snap := range volSnaps {
 				currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snap.Name, vol.Type()), nil)
 				currentSnapVolDiskPath, err := b.driver.GetQcow2BackingFilePath(currentSnapVol)
 				if err != nil {
 					return err
 				}
 
-				_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
+				_, snapNames[currentSnapVolDiskPath], _ = api.GetParentAndSnapshotName(snap.Name)
+			}
+
+			// The snapshots to delete are the layers above the restored one, which can have another order than the records.
+			snapshots := []string{}
+			for path := imgInfo.BackingFilename; path != snapVolDevPath; path = imgInfo.BackingFilename {
+				snapName, ok := snapNames[path]
+				if !ok {
+					return fmt.Errorf("Snapshot %q not found while restoring", snapVol.Name())
+				}
+
+				// Each layer counts once, so that a damaged chain ends.
+				delete(snapNames, path)
 				snapshots = append(snapshots, snapName)
-				imgInfo, err := drivers.Qcow2Info(currentSnapVolDiskPath)
+				imgInfo, err = drivers.Qcow2Info(path)
 				if err != nil {
 					return err
-				}
-
-				if imgInfo.BackingFilename == snapVolDevPath {
-					break
-				}
-
-				if imgInfo.BackingFilename == "" {
-					return fmt.Errorf("Snapshot %q not found while restoring", snapVol.Name())
 				}
 			}
 
 			// Setup custom error to tell the backend what to delete.
-			err := drivers.ErrDeleteSnapshots{}
-			err.Snapshots = snapshots
-			return err
+			return drivers.ErrDeleteSnapshots{Snapshots: snapshots}
 		}
 
 		return nil
@@ -10786,6 +10787,11 @@ func (b *backend) qcow2RenameSnapshot(vol drivers.Volume, snapVol drivers.Volume
 				snapIndex = index
 				break
 			}
+		}
+
+		err = b.qcow2CheckRunningLayer(vol, snapVol, snapIndex, "")
+		if err != nil {
+			return nil, err
 		}
 
 		err = inst.RenameQcow2Snapshot(devName, snapIndex, newSnapVolDiskPath)
@@ -10987,6 +10993,12 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			}
 		}
 
+		// The records can have another order than the layers, and the commit would then replace a volume it didn't merge.
+		err = b.qcow2CheckRunningLayer(vol, snapVol, snapIndex, childPath)
+		if err != nil {
+			return err
+		}
+
 		err = b.qcow2GrowForCommit(vol, snapVol, childPath, op)
 		if err != nil {
 			return err
@@ -11060,6 +11072,11 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 				}
 
 				if imgInfo.BackingFilename == snapVolDiskPath {
+					// The merge would take the snapshot away from the other image.
+					if destinationVol != "" {
+						return fmt.Errorf("Cannot delete qcow2 snapshot %q as both %q and %q are based on it", snapVol.Name(), childVol.Name(), currentSnapVol.Name())
+					}
+
 					destinationVol = currentSnapVolDiskPath
 					childVol = currentSnapVol
 				}
@@ -11068,6 +11085,9 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			if destinationVol == "" {
 				return fmt.Errorf("Cannot find child of qcow2 snapshot %q", snapVol.Name())
 			}
+
+			// The records can lack the snapshot or have another order than the layers, so only the merged child gets replaced.
+			childName = childVol.Name()
 
 			// Growing the snapshot's volume takes and releases its lock, so it comes before the locks of the commit.
 			err = b.qcow2GrowForCommit(vol, snapVol, destinationVol, op)
@@ -11128,6 +11148,33 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	err = b.driver.Qcow2DeletionCleanup(snapVol, childName)
 	if err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// qcow2CheckRunningLayer refuses when a snapshot of a running disk isn't at the position of its record or, if given, directly below childPath, as QEMU takes the layers by position.
+func (b *backend) qcow2CheckRunningLayer(vol drivers.Volume, snapVol drivers.Volume, snapIndex int, childPath string) error {
+	headPath, err := b.driver.GetQcow2BackingFilePath(vol)
+	if err != nil {
+		return err
+	}
+
+	snapPath, err := b.driver.GetQcow2BackingFilePath(snapVol)
+	if err != nil {
+		return err
+	}
+
+	chain, err := drivers.Qcow2BackingChain(headPath)
+	if err != nil {
+		return err
+	}
+
+	// The disk comes first, then its layers from the newest to the oldest.
+	layers := append([]string{headPath}, chain...)
+	index := len(chain) - snapIndex
+	if index < 1 || index > len(chain) || layers[index] != snapPath || (childPath != "" && layers[index-1] != childPath) {
+		return fmt.Errorf("Cannot use qcow2 snapshot %q of a running instance as the disk's layers have another order than its snapshots, stop the instance first", snapVol.Name())
 	}
 
 	return nil

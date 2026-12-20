@@ -165,7 +165,7 @@ func Qcow2Flatten(path string) error {
 	return nil
 }
 
-// Qcow2Commit commits changes from a qcow2 image to its immediate backing file, which takes over the image's dirty bitmaps.
+// Qcow2Commit commits changes from a qcow2 image to its immediate backing file, which takes over the image's dirty bitmaps if it has the same size.
 func Qcow2Commit(path string) error {
 	imgInfo, err := Qcow2Info(path)
 	if err != nil {
@@ -205,6 +205,12 @@ func Qcow2Commit(path string) error {
 
 			// An inconsistent bitmap can't be copied.
 			if slices.Contains(bitmap.Flags, "in-use") {
+				continue
+			}
+
+			// A bitmap only fits an image of the same size, and the disk may have been grown since the snapshot.
+			if imgInfo.VirtualSize != backingInfo.VirtualSize {
+				logger.Warn("Skipping dirty bitmap copy as the images have different sizes; once merged into the disk, the next backup using this bitmap must be full", logger.Ctx{"path": path, "backing": backingPath, "bitmap": bitmap.Name})
 				continue
 			}
 

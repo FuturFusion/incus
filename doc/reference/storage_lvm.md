@@ -58,6 +58,12 @@ To use this with Incus, you must:
 The volumes of a running instance (its root disk, the configuration volume of a VM and its dependent custom volumes) are locked exclusively by the cluster member running it. Other members can't activate them until the instance is stopped or moved, which also prevents cluster healing from starting an instance that's still running on an unreachable member. Snapshots, images, ISO volumes and other custom volumes are activated in shared mode. Protection against a member which lost access to the shared storage relies on the `sanlock` watchdog (`wdmd`).
 
 ```{warning}
+Virtual machine disks and custom block volumes created by Incus 6.20 to 7.0.0 can run out of room for their `qcow2` metadata and report write errors as they fill up.
+After upgrading to Incus 7.0.1 or later, grow each affected disk once by a small amount, for example from `100GiB` to `101GiB`.
+This also works while the instance is running.
+```
+
+```{warning}
 `lvmcluster` has the following limitations:
 
    - Snapshots for shared custom storage volumes are not supported.

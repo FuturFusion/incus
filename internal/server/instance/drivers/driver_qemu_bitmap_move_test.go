@@ -266,6 +266,46 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		}
 	})
 
+	t.Run("grown", func(t *testing.T) {
+		d, model, base, top := issue61Chain(t)
+		log := &issue159Logger{Logger: d.logger}
+		d.logger = log
+
+		model.mu.Lock()
+		top.size = 128 * 1024 * 1024
+		issue61Bitmap(base, "old", 65536, true, true, 9)
+		issue61Bitmap(base, "same", 65536, true, true, 9)
+		issue61Bitmap(top, "new", 65536, false, true, 1)
+		issue61Bitmap(top, "same", 65536, true, true, 1)
+		model.mu.Unlock()
+
+		err := d.DeleteQcow2Snapshot("root", 0, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bitmaps, err := d.GetBitmaps("root")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		warnings := log.matching("the next backup using this bitmap must be full")
+		if len(warnings) != 2 {
+			t.Errorf("Warnings = %q, want one for each dropped bitmap", warnings)
+		}
+
+		// A bitmap of the base would miss everything written since the snapshot.
+		if len(bitmaps) != 0 {
+			t.Errorf("Bitmaps after the delete = %+v, want none", bitmaps)
+		}
+
+		model.mu.Lock()
+		defer model.mu.Unlock()
+		if len(bug107Commands(model.commands, "block-commit")) != 1 {
+			t.Error("Snapshot was not merged")
+		}
+	})
+
 	t.Run("commit-fails", func(t *testing.T) {
 		d, model, base, top := issue61Chain(t)
 

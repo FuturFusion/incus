@@ -42,6 +42,20 @@ case "${0##*/} $*" in
 		printf 'Insufficient free space: 64 extents needed, but only 0 available\n' >&2
 		exit 5
 		;;
+	"qemu-img info "*" --backing-chain "*)
+		separator='['
+		while [ -n "$name" ]; do
+			IFS= read -r value < "$state/info-$name" || exit 1
+			printf '%s%s' "$separator" "$value"
+			separator=', '
+			name="${value#*\"backing-filename\": \"}"
+			name="${name%%\"*}"
+			name="${name##*/}"
+		done
+
+		printf ']\n'
+		exit 0
+		;;
 	"qemu-img info "*)
 		IFS= read -r value < "$state/info-$name" || exit 1
 		printf '%s\n' "$value"

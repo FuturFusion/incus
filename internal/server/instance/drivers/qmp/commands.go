@@ -1707,10 +1707,11 @@ func (m *Monitor) GetBlockNodeFile(nodeName string) (*BlockNodeFile, error) {
 type BlockNodeInfo struct {
 	Driver       string
 	ReadOnly     bool
+	VirtualSize  int64
 	DirtyBitmaps []BlockDirtyInfo
 }
 
-// GetBlockNodeInfo returns the driver, read-only state and dirty bitmaps of the given block node.
+// GetBlockNodeInfo returns the driver, read-only state, virtual size and dirty bitmaps of the given block node.
 func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
 	var resp struct {
 		Return []struct {
@@ -1718,6 +1719,9 @@ func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
 			Driver       string           `json:"drv"`
 			ReadOnly     bool             `json:"ro"`
 			DirtyBitmaps []BlockDirtyInfo `json:"dirty-bitmaps"`
+			Image        struct {
+				VirtualSize int64 `json:"virtual-size"`
+			} `json:"image"`
 		} `json:"return"`
 	}
 
@@ -1728,7 +1732,7 @@ func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
 
 	for _, node := range resp.Return {
 		if node.NodeName == nodeName {
-			return &BlockNodeInfo{Driver: node.Driver, ReadOnly: node.ReadOnly, DirtyBitmaps: node.DirtyBitmaps}, nil
+			return &BlockNodeInfo{Driver: node.Driver, ReadOnly: node.ReadOnly, VirtualSize: node.Image.VirtualSize, DirtyBitmaps: node.DirtyBitmaps}, nil
 		}
 	}
 

@@ -61,7 +61,28 @@ case "${0##*/}" in
 	modprobe) ;;
 	qemu-img)
 		[ -s "$state/lv-${last##*/}" ] || missing "$last"
-		printf '{}\n'
+		case "$*" in
+			*" --backing-chain "*)
+				name="${last##*/}"
+				name="${name%.block}"
+
+				# An image still names a layer whose volume was moved aside.
+				for aside in "$state/lv-${name%%_*}.${name#*_}"-*.block; do
+					layer="${aside##*/lv-"${name%%_*}".}"
+					layer="${name%%_*}_$layer"
+					[ ! -s "$aside" ] || [ -s "$state/lv-$layer" ] || missing "${last%/*}/$layer"
+				done
+
+				# The layers are the snapshots that have a volume, in the order of their names.
+				chain='{}]'
+				for layer in "$state/lv-$name"-*.block; do
+					[ ! -s "$layer" ] || chain="{\"backing-filename\": \"${last%/*}/${layer##*/lv-}\"}, $chain"
+				done
+
+				printf '[%s\n' "$chain"
+				;;
+			*) printf '{}\n' ;;
+		esac
 		;;
 	lvdisplay) printf '%s:vg:3:1:-1:0:0:-1:0:0:-1:-1:-1\n' "$last" ;;
 	lvs)

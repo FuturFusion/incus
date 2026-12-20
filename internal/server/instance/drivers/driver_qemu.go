@@ -16524,6 +16524,12 @@ func (d *qemu) carryBitmapsBack(monitor *qmp.Monitor, diskName string, top strin
 			continue
 		}
 
+		// A bitmap only fits an image of the same size, and the disk may have been grown since the snapshot.
+		if topInfo.VirtualSize != baseInfo.VirtualSize {
+			d.logger.Warn("Skipping dirty bitmap copy as the images have different sizes; once merged into the disk, the next backup using this bitmap must be full", logger.Ctx{"top": top, "base": base, "bitmap": bitmap.Name})
+			continue
+		}
+
 		actions = append(actions, bitmapCopyActions(bitmap, top, base)...)
 		carried = append(carried, bitmap.Name)
 	}

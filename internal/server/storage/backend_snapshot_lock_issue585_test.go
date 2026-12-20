@@ -42,7 +42,15 @@ cd "$INCUS_153_DIR" || exit 1
 IFS= read -r layer < "lv-${path##*/}"
 [ -n "$layer" ] || exit 1
 case "$1 $*" in
-	"info "*" --backing-chain "*) printf '[{"format": "qcow2"}]\n' ;;
+	"info "*" --backing-chain "*)
+		chain='{}]'
+		name="${path##*/}"
+		for layer in "lv-${name%.block}"-*.block; do
+			[ ! -s "$layer" ] || chain="{\"backing-filename\": \"${path%/*}/${layer#lv-}\"}, $chain"
+		done
+
+		printf '[%s\n' "$chain"
+		;;
 	"info "*)
 		[ ! -e "backing-$layer" ] || IFS= read -r backing < "backing-$layer"
 		printf '{"virtual-size": 67108864, "format": "qcow2", "backing-filename": "%s"}\n' "$backing"

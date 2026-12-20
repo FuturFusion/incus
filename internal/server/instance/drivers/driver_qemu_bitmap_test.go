@@ -44,6 +44,7 @@ type bug107Node struct {
 	dataFile string
 	readOnly bool
 	inactive bool // A migration to a file inactivated it, as a stateful snapshot's state save does.
+	size     int  // Its virtual size, 64 MiB when zero.
 
 	// A fixture sets bitmap to give the node a dirty bitmap "b0", persistent or not.
 	bitmap     bool
@@ -545,6 +546,15 @@ func (m *bug107Monitor) clone() *bug107Monitor {
 	return trial
 }
 
+// virtualSize returns the virtual size of a node's image.
+func (n *bug107Node) virtualSize() int {
+	if n.size == 0 {
+		return 64 * 1024 * 1024
+	}
+
+	return n.size
+}
+
 // usableBitmap returns a dirty bitmap of a node that an action may read or change, as QEMU checks it.
 func (m *bug107Monitor) usableBitmap(nodeName string, bitmapName string, write bool) (*bug107Bitmap, error) {
 	node, exists := m.nodes[nodeName]
@@ -598,6 +608,11 @@ func (m *bug107Monitor) bitmapAction(action bug107Action) error {
 			bitmap, err := m.usableBitmap(source.Node, source.Name, false)
 			if err != nil {
 				return err
+			}
+
+			targetSize, sourceSize := m.nodes[data.Node].virtualSize(), m.nodes[source.Node].virtualSize()
+			if targetSize != sourceSize {
+				return fmt.Errorf("Bitmaps are of different sizes (destination size is %d, source size is %d) and can't be merged", targetSize, sourceSize)
 			}
 
 			maps.Copy(target.blocks, bitmap.blocks)
@@ -1047,7 +1062,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 				"file":          file,
 				"dirty-bitmaps": bitmaps,
 				"image": map[string]any{
-					"virtual-size":    64 * 1024 * 1024,
+					"virtual-size":    node.virtualSize(),
 					"cluster-size":    65536,
 					"format-specific": map[string]any{"data": data},
 				},
