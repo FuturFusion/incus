@@ -8491,6 +8491,13 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		return err
 	}
 
+	// An unresponsive QEMU may still use the disk that gets replaced and resized.
+	if d.isErrorStatusCode(d.statusCode()) {
+		err = fmt.Errorf("The instance cannot be restored as in %s status, forcefully stop it first", api.Error)
+		op.Done(err)
+		return err
+	}
+
 	// Load the storage driver.
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -8610,6 +8617,13 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 				delete(args.Config, "volatile.last_state.power")
 			}
 		}
+	}
+
+	// Settle the root disk size before any device changes, as a failed update can't undo all of those.
+	err = d.sizeRestoredRoot(d, pool, source, &args)
+	if err != nil {
+		op.Done(err)
+		return err
 	}
 
 	// Don't pass as user-requested as there's no way to fix a bad config.

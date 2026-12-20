@@ -180,16 +180,16 @@ func TestRestoreInstanceSnapshotVolumeConfig(t *testing.T) {
 		wantRestored bool // The root record must hold the snapshot's config and description.
 		wantDeleted  bool // The later snapshot must have been deleted.
 		wantRestores int
-		wantInfos    int // Restore checks of the parent image (qcow2).
+		wantInfos    int // Inspections of the parent image: each restore check and the new image (qcow2).
 		wantCreates  int
 	}{
-		{name: "qcow2", qcow2: true, wantRestored: true, wantInfos: 1, wantCreates: 1},
-		{name: "qcow2-retry", qcow2: true, later: true, removeLater: true, wantRestored: true, wantDeleted: true, wantInfos: 2, wantCreates: 1},
+		{name: "qcow2", qcow2: true, wantRestored: true, wantInfos: 2, wantCreates: 1},
+		{name: "qcow2-retry", qcow2: true, later: true, removeLater: true, wantRestored: true, wantDeleted: true, wantInfos: 3, wantCreates: 1},
 		{name: "retry", later: true, results: []error{drivers.ErrDeleteSnapshots{Snapshots: []string{"s1"}}, nil}, wantRestored: true, wantDeleted: true, wantRestores: 2},
 		{name: "plain", results: []error{nil}, wantRestored: true, wantRestores: 1},
 		{name: "failed", later: true, results: []error{drivers.ErrDeleteSnapshots{Snapshots: []string{"s1"}}, restoreFailure}, wantErr: restoreFailure, wantDeleted: true, wantRestores: 2},
 		{name: "qcow2-refused", qcow2: true, later: true, wantErrText: "cannot be restored due to subsequent snapshot(s)", wantInfos: 1},
-		{name: "qcow2-strip", qcow2: true, strip: true, wantErrText: "Instance metadata contained disallowed entries", wantRestored: true, wantInfos: 1, wantCreates: 1},
+		{name: "qcow2-strip", qcow2: true, strip: true, wantErrText: "Instance metadata contained disallowed entries", wantRestored: true, wantInfos: 2, wantCreates: 1},
 	}
 
 	for _, row := range rows {
@@ -373,7 +373,7 @@ func TestRestoreInstanceSnapshotVolumeConfig(t *testing.T) {
 			require.Equal(t, wantSnapshots, snapNames, "Snapshot records")
 
 			require.Equal(t, row.wantRestores, d.restores, "RestoreVolume calls")
-			require.Equal(t, row.wantInfos, d.countTrace(t, "qemu-img info -U --output=json "+d.imagePath(parentName), false), "Restore checks of the parent image")
+			require.Equal(t, row.wantInfos, d.countTrace(t, "qemu-img info -U --output=json "+d.imagePath(parentName), false), "Inspections of the parent image")
 			require.Equal(t, row.wantCreates, d.countTrace(t, "qemu-img create", true), "Image creations")
 			require.Equal(t, row.wantCreates, d.countTrace(t, "qemu-img create -f qcow2 -o lazy_refcounts=on -b "+d.imagePath(parentName+"/s0")+" -F qcow2 "+d.imagePath(parentName), false), "Image creations on s0")
 		})

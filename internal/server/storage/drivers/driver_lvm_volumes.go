@@ -825,6 +825,16 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 				return fmt.Errorf("Filesystem %q cannot be shrunk: %w", fsType, ErrCannotBeShrunk)
 			}
 
+			// LVM can't reduce the origin of a classic snapshot, so refuse before shrinking its filesystem.
+			isOrigin, err := d.isClassicSnapshotOrigin(volPath)
+			if err != nil {
+				return err
+			}
+
+			if isOrigin {
+				return fmt.Errorf("LVM volumes with snapshots cannot be shrunk without a thin pool: %w", ErrCannotBeShrunk)
+			}
+
 			if inUse {
 				return ErrInUse // We don't allow online shrinking of filesystem volumes.
 			}

@@ -47,6 +47,7 @@ import (
 	"github.com/lxc/incus/v7/shared/resources"
 	"github.com/lxc/incus/v7/shared/revert"
 	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/units"
 	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
@@ -2188,6 +2189,61 @@ func (d *common) restoreDevices(source instance.Instance) deviceConfig.Devices {
 	}
 
 	return devices
+}
+
+// sizeRestoredRoot gives the restored root volume the size in args, or makes args keep the current size if that isn't possible.
+func (d *common) sizeRestoredRoot(inst instance.Instance, pool storagePools.Pool, source instance.Instance, args *db.InstanceArgs) error {
+	// A missing root disk has no size either, the update deals with that.
+	rootName, root, _ := internalInstance.GetRootDiskDevice(db.ExpandInstanceDevices(args.Devices, args.Profiles).CloneNative())
+	_, sourceRoot, _ := internalInstance.GetRootDiskDevice(source.ExpandedDevices().CloneNative())
+	_, currentRoot, _ := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+
+	// Containers have no state volume.
+	isContainer := inst.Type() == instancetype.Container
+	if root["size"] == "" && (isContainer || root["size.state"] == "") {
+		return nil
+	}
+
+	l := d.logger.AddContext(logger.Ctx{"size": root["size"], "sizeState": root["size.state"], "currentSize": currentRoot["size"], "currentSizeState": currentRoot["size.state"]})
+
+	if isContainer {
+		// The content of a snapshot with a larger or unknown size may not fit.
+		size, _ := units.ParseByteSizeString(root["size"])
+		sourceSize, _ := units.ParseByteSizeString(sourceRoot["size"])
+		if sourceSize <= 0 || sourceSize > size {
+			l.Warn("Skipped resizing restored root disk as its content may not fit", logger.Ctx{"snapshotSize": sourceRoot["size"]})
+			return nil
+		}
+	}
+
+	err := pool.SetInstanceQuota(inst, root["size"], root["size.state"], nil)
+	if err == nil {
+		return nil
+	}
+
+	l.Warn("Failed resizing restored root disk, keeping the current size settings", logger.Ctx{"err": err})
+
+	// An unchanged configuration has the current size already.
+	if root["size"] == currentRoot["size"] && root["size.state"] == currentRoot["size.state"] {
+		return nil
+	}
+
+	currentErr := pool.SetInstanceQuota(inst, currentRoot["size"], currentRoot["size.state"], nil)
+	if currentErr != nil {
+		return fmt.Errorf("Failed resizing restored root disk: %w (and back to its current size: %w)", err, currentErr)
+	}
+
+	for _, key := range []string{"size", "size.state"} {
+		delete(root, key)
+		if currentRoot[key] != "" {
+			root[key] = currentRoot[key]
+		}
+	}
+
+	args.Devices = args.Devices.Clone()
+	args.Devices[rootName] = root
+
+	return nil
 }
 
 // selinuxCollectUsedLevels loads expanded configs of all instances on

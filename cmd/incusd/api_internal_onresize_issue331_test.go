@@ -219,7 +219,7 @@ func (s *issue331OnResizeSuite) TestStoppedGrow() {
 				}
 
 				s.Require().NoError(json.Unmarshal(w.Body.Bytes(), &result))
-				s.Equal("Qcow2 volume cannot be shrunk", result.Error)
+				s.Equal("Qcow2 volume cannot be shrunk: Cannot be shrunk", result.Error)
 			}
 
 			var trace []string

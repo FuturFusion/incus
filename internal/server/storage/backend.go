@@ -10582,6 +10582,9 @@ func (b *backend) qcow2RestoreSnapshot(vol drivers.Volume, snapVol drivers.Volum
 		return err
 	}
 
+	var imgInfo *drivers.ImageInfo
+	var resizeErr error
+
 	err = vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, op *operations.Operation) error {
 		parentDiskPath, err := b.driver.GetVolumeDiskPath(vol)
 		if err != nil {
@@ -10591,6 +10594,11 @@ func (b *backend) qcow2RestoreSnapshot(vol drivers.Volume, snapVol drivers.Volum
 		err = drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
 		if err != nil {
 			return err
+		}
+
+		if vol.IsVMBlock() {
+			// The new image has the snapshot's size.
+			imgInfo, resizeErr = drivers.Qcow2Info(parentDiskPath)
 		}
 
 		return nil
@@ -10605,6 +10613,15 @@ func (b *backend) qcow2RestoreSnapshot(vol drivers.Volume, snapVol drivers.Volum
 		err = drivers.Qcow2RestoreConfigSnapshot(fsParentVol, fsVol, op)
 		if err != nil {
 			return err
+		}
+
+		// Shrinking a volume grown since the snapshot is safe as its new image is still empty.
+		if resizeErr == nil {
+			resizeErr = b.driver.SetVolumeQuota(vol, strconv.Itoa(imgInfo.VirtualSize), true, op)
+		}
+
+		if resizeErr != nil {
+			b.logger.Warn("Failed resizing restored volume to the snapshot's size", logger.Ctx{"volume": vol.Name(), "err": resizeErr})
 		}
 	}
 
@@ -11050,7 +11067,7 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 		}
 
 		if sizeBytes < int64(imgInfo.VirtualSize) {
-			return fmt.Errorf("Qcow2 volume cannot be shrunk")
+			return fmt.Errorf("Qcow2 volume cannot be shrunk: %w", drivers.ErrCannotBeShrunk)
 		}
 
 		err = drivers.Qcow2Resize(volDiskPath, sizeBytes)

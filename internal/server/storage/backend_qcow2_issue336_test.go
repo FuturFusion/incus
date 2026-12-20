@@ -34,7 +34,7 @@ func TestQcow2Issue336RootError(t *testing.T) {
 		{name: "ready_grow", running: true, state: "READY", size: "6GiB"},
 		{name: "frozen_grow", running: true, state: "FROZEN", size: "6GiB"},
 		{name: "stopped_equal", size: "4GiB", wantTrace: []string{"mount vm1"}},
-		{name: "stopped_smaller", size: "4095MiB", wantErr: "Qcow2 volume cannot be shrunk", wantTrace: []string{"mount vm1"}},
+		{name: "stopped_smaller", size: "4095MiB", wantErr: "Qcow2 volume cannot be shrunk: Cannot be shrunk", wantTrace: []string{"mount vm1"}},
 	}
 
 	for _, tc := range tests {

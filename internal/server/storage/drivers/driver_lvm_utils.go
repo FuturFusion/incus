@@ -1093,6 +1093,21 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []Volume, refr
 	return nil
 }
 
+// isClassicSnapshotOrigin returns whether a logical volume has classic (copy-on-write) snapshots.
+func (d *lvm) isClassicSnapshotOrigin(volPath string) (bool, error) {
+	if d.usesThinpool() {
+		return false, nil
+	}
+
+	output, err := subprocess.RunCommandCLocale("lvs", "-qq", "--noheadings", "-o", "lv_attr", volPath)
+	if err != nil {
+		return false, fmt.Errorf("Error getting attributes of LVM volume %q: %w", volPath, err)
+	}
+
+	// The volume type is "o" for an origin and "O" for one with a merging snapshot.
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(output)), "o"), nil
+}
+
 // logicalVolumeSize gets the size in bytes of a logical volume.
 func (d *lvm) logicalVolumeSize(volDevPath string) (int64, error) {
 	output, err := subprocess.RunCommandCLocale("lvs", "-qq", "--noheadings", "--nosuffix", "--units", "b", "-o", "lv_size", volDevPath)

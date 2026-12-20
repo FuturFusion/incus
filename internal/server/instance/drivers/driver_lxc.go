@@ -4642,6 +4642,13 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly
 		}
 	}
 
+	// Settle the root disk size before any device changes, as a failed update can't undo all of those.
+	err = d.sizeRestoredRoot(d, pool, sourceContainer, &args)
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
 	// Don't pass as user-requested as there's no way to fix a bad config.
 	// This will call d.UpdateBackupFile() to ensure snapshot list is up to date.
 	err = d.Update(args, false)

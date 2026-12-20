@@ -199,7 +199,7 @@ func TestQcow2Issue53GrowCustomVolume(t *testing.T) {
 		{name: "raw_volume", size: "6GiB", raw: true, wantImageSize: 4 * issue53GiB},
 		{name: "remote_vm", size: "6GiB", member: "remote", wantImageSize: 4 * issue53GiB},
 		{name: "resize_failure_then_retry", size: "6GiB", retry: true, wantResize: true, wantImageSize: 6 * issue53GiB},
-		{name: "smaller_than_image", size: "4095MiB", wantImageSize: 4 * issue53GiB, wantErr: "Qcow2 volume cannot be shrunk"},
+		{name: "smaller_than_image", size: "4095MiB", wantImageSize: 4 * issue53GiB, wantErr: "Qcow2 volume cannot be shrunk: Cannot be shrunk"},
 	}
 
 	for _, tc := range tests {
