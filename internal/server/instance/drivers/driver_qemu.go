@@ -65,6 +65,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/locking"
 	"github.com/lxc/incus/v7/internal/server/metrics"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/mirror"
@@ -8353,7 +8354,30 @@ func (d *qemu) IsPrivileged() bool {
 
 // snapshot creates a snapshot of the instance.
 func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
-	var err error
+	// Wait for other creations and deletions of the instance's snapshots before the guest is paused.
+	unlock, waited, err := d.lockSnapshots()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// The instance may have changed during the wait.
+	if waited {
+		inst, err := instance.LoadByProjectAndName(d.state, d.project.Name, d.name)
+		if err != nil {
+			return err
+		}
+
+		current, ok := inst.(*qemu)
+		if !ok {
+			return errors.New("Unexpected instance type")
+		}
+
+		current.SetOperation(d.op)
+		d = current
+	}
+
 	var monitor *qmp.Monitor
 	var wasPaused bool
 
@@ -8422,7 +8446,9 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 	}
 
 	// Create the snapshot.
-	err = d.snapshotCommon(d, name, expiry, stateful)
+	err = d.snapshotCommon(d, name, expiry, stateful, func(snapInst instance.Instance) error {
+		return snapInst.(*qemu).delete(true, true) // Internal delete function that doesn't lock.
+	})
 
 	// Always restore the run state after a completed local state save, even if snapshot creation or state-file removal failed.
 	if stateful {
@@ -9931,6 +9957,18 @@ func (d *qemu) Delete(force bool, cleanupDependencies bool) error {
 	if d.IsRunning() {
 		err = api.StatusErrorf(http.StatusBadRequest, "Instance is running")
 		return err
+	}
+
+	// Keep other creations and deletions of the parent's snapshots out until its backup file is updated.
+	if d.IsSnapshot() {
+		var unlock locking.UnlockFunc
+
+		unlock, _, err = d.lockSnapshots()
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
 	}
 
 	err = d.delete(force, cleanupDependencies)

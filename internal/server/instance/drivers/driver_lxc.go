@@ -4361,6 +4361,30 @@ func (d *lxc) RenderState() (*api.InstanceState, error) {
 
 // snapshot creates a snapshot of the instance.
 func (d *lxc) snapshot(name string, expiry time.Time, stateful bool) error {
+	// Wait for other creations and deletions of the instance's snapshots before its state is dumped.
+	unlock, waited, err := d.lockSnapshots()
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	// The instance may have changed during the wait.
+	if waited {
+		inst, err := instance.LoadByProjectAndName(d.state, d.project.Name, d.name)
+		if err != nil {
+			return err
+		}
+
+		current, ok := inst.(*lxc)
+		if !ok {
+			return errors.New("Unexpected instance type")
+		}
+
+		current.SetOperation(d.op)
+		d = current
+	}
+
 	// Check that migration.stateful is set for stateful actions.
 	if stateful && !d.CanLiveMigrate() {
 		return errors.New("Stateful snapshots require that the instance has migration.stateful be set to true")
@@ -4442,7 +4466,9 @@ func (d *lxc) snapshot(name string, expiry time.Time, stateful bool) error {
 	// Wait for any file operations to complete to have a more consistent snapshot.
 	d.stopForkfile(false)
 
-	return d.snapshotCommon(d, name, expiry, stateful)
+	return d.snapshotCommon(d, name, expiry, stateful, func(snapInst instance.Instance) error {
+		return snapInst.(*lxc).delete(true, true) // Internal delete function that doesn't lock.
+	})
 }
 
 // Snapshot takes a new snapshot.
@@ -4748,6 +4774,18 @@ func (d *lxc) Delete(force bool, cleanupDependencies bool) error {
 	if d.IsRunning() {
 		err = api.StatusErrorf(http.StatusBadRequest, "Instance is running")
 		return err
+	}
+
+	// Keep other creations and deletions of the parent's snapshots out until its backup file is updated.
+	if d.IsSnapshot() {
+		var unlock locking.UnlockFunc
+
+		unlock, _, err = d.lockSnapshots()
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
 	}
 
 	err = d.delete(force, cleanupDependencies)

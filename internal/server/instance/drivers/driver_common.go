@@ -902,7 +902,7 @@ func (d *common) runHooks(hooks []func() error) error {
 }
 
 // snapshot handles the common part of the snapshotting process.
-func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time.Time, stateful bool) error {
+func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time.Time, stateful bool, deleteFunc func(snapInst instance.Instance) error) error {
 	// Refuse while the instance is moved, live-migrated or deleted, unless this operation moves it; reserved first so a failed snapshot is cleaned up before a move.
 	release, err := operationlock.ReserveSnapshotCreation(inst.Project().Name, inst.Name(), d.op)
 	if err != nil {
@@ -949,7 +949,11 @@ func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time
 		return fmt.Errorf("Create instance snapshot: %w", err)
 	}
 
-	reverter.Add(func() { _ = snap.Delete(true, true) })
+	// The caller holds the snapshots lock, so the snapshot can't be deleted through its Delete function.
+	reverter.Add(func() {
+		_ = deleteFunc(snap)
+		_ = inst.UpdateBackupFile()
+	})
 
 	// Mount volume for backup.yaml writing.
 	_, err = pool.MountInstance(inst, d.op)
@@ -1790,6 +1794,21 @@ func (d *common) devicesRemove(inst instance.Instance, cleanupDependencies bool)
 func (d *common) updateBackupFileLock(ctx context.Context) (locking.UnlockFunc, error) {
 	parentName, _, _ := api.GetParentAndSnapshotName(d.Name())
 	return locking.Lock(ctx, fmt.Sprintf("instance_updatebackupfile_%s_%s", d.Project().Name, parentName))
+}
+
+// lockSnapshots excludes other creations and deletions of the instance's snapshots; waited means that one ran first, so the loaded instance may be outdated.
+func (d *common) lockSnapshots() (unlock locking.UnlockFunc, waited bool, err error) {
+	parentName, _, _ := api.GetParentAndSnapshotName(d.Name())
+	lockName := fmt.Sprintf("instance_snapshots_%s", project.Instance(d.Project().Name, parentName))
+
+	unlock, _ = locking.TryLock(lockName)
+	if unlock != nil {
+		return unlock, false, nil
+	}
+
+	unlock, err = locking.Lock(d.state.ShutdownCtx, lockName)
+
+	return unlock, true, err
 }
 
 // deleteSnapshots calls the deleteFunc on each of the instance's snapshots in reverse order.

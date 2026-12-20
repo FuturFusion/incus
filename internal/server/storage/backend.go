@@ -4434,6 +4434,11 @@ func (b *backend) getInstanceDisk(inst instance.Instance) (string, error) {
 	return diskPath, nil
 }
 
+// lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots, as each can replace its head and relies on the order of its snapshots.
+func (b *backend) lockVolumeSnapshots(volType drivers.VolumeType, volStorageName string) (locking.UnlockFunc, error) {
+	return locking.Lock(context.TODO(), drivers.OperationLockName("VolumeSnapshots", b.name, volType, "", volStorageName))
+}
+
 // CreateInstanceSnapshot creates a snapshot of an instance volume.
 func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.Instance, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "src": src.Name()})
@@ -4466,20 +4471,19 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 
 	contentType := InstanceContentType(inst)
 
-	// Load storage volume from database.
-	srcDBVol, err := VolumeDBGet(b, src.Project().Name, src.Name(), volType)
-	if err != nil {
-		return err
-	}
-
-	// Lock this operation to ensure that the only one snapshot is made at the time.
-	// Other operations will wait for this one to finish.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateInstanceSnapshot", b.name, volType, contentType, src.Name()))
+	// Wait for other creations and deletions of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(volType, project.Instance(src.Project().Name, src.Name()))
 	if err != nil {
 		return err
 	}
 
 	defer unlock()
+
+	// Load storage volume from database.
+	srcDBVol, err := VolumeDBGet(b, src.Project().Name, src.Name(), volType)
+	if err != nil {
+		return err
+	}
 
 	// A pending block format check runs before the snapshot turns the volume's content into a layer.
 	if srcDBVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && util.IsTrue(srcDBVol.Config[drivers.BlockFormatCheckKey]) {
@@ -4871,6 +4875,14 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 	// Get the parent volume name on storage.
 	parentStorageName := project.Instance(inst.Project().Name, parentName)
 
+	// Wait for other creations and deletions of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(volType, parentStorageName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	// Delete the snapshot from the storage device.
 	// Must come before DB VolumeDBDelete so that the volume ID is still available.
 	l.Debug("Deleting instance snapshot volume", logger.Ctx{"volName": parentStorageName, "snapshotName": snapName})
@@ -4901,15 +4913,6 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 	if err != nil {
 		return err
 	}
-
-	// Lock this operation to ensure only one snapshot is deleted at a time.
-	// Other operations will wait until this one completes.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("DeleteInstanceSnapshot", b.name, vol.Type(), vol.ContentType(), parentName))
-	if err != nil {
-		return err
-	}
-
-	defer unlock()
 
 	src, err := instance.LoadByProjectAndName(b.state, inst.Project().Name, parentName)
 	if err != nil {
@@ -8419,6 +8422,19 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 		return api.StatusErrorf(http.StatusConflict, "Snapshot by that name already exists")
 	}
 
+	// Wait for other creations and deletions of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, project.StorageVolume(projectName, volName))
+	if err != nil {
+		return err
+	}
+
+	// A batched volume isn't switched until the batch is committed, keep it locked until then.
+	if batch != nil {
+		batch.unlocks = append(batch.unlocks, unlock)
+	} else {
+		defer unlock()
+	}
+
 	// Load parent volume information and check it exists.
 	parentVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
@@ -8475,20 +8491,6 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 	// Get the volume name on storage.
 	volStorageName := project.StorageVolume(projectName, fullSnapshotName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, parentVol.Config)
-
-	// Lock this operation to ensure that the only one snapshot is made at the time.
-	// Other operations will wait for this one to finish.
-	unlock, err := locking.Lock(context.TODO(), drivers.OperationLockName("CreateCustomVolumeSnapshot", b.name, vol.Type(), contentType, volName))
-	if err != nil {
-		return err
-	}
-
-	// A batched volume isn't switched until the batch is committed, keep it locked until then.
-	if batch != nil {
-		batch.unlocks = append(batch.unlocks, unlock)
-	} else {
-		defer unlock()
-	}
 
 	// Create the snapshot on the storage device.
 	err = b.driver.CreateVolumeSnapshot(vol, op)
@@ -8649,6 +8651,14 @@ func (b *backend) DeleteCustomVolumeSnapshot(projectName, volName string, op *op
 	if !isSnap {
 		return errors.New("Volume name must be a snapshot")
 	}
+
+	// Wait for other creations and deletions of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, project.StorageVolume(projectName, parentName))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
 
 	// Get the volume.
 	volume, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
@@ -10572,7 +10582,15 @@ func (b *backend) qcow2RestoreSnapshot(vol drivers.Volume, snapVol drivers.Volum
 		return nil
 	}
 
-	err := b.qcow2CanRestoreSnapshot(vol, snapVol, projectName)
+	// Keep creations and deletions of the volume's snapshots out from the check until the new head is complete.
+	unlock, err := b.lockVolumeSnapshots(vol.Type(), vol.Name())
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	err = b.qcow2CanRestoreSnapshot(vol, snapVol, projectName)
 	if err != nil {
 		return err
 	}
