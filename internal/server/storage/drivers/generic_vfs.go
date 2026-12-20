@@ -414,12 +414,22 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			toPipe = linux.NewSparseFileWrapper(to)
 		}
 
-		_, err = util.SafeCopy(toPipe, fromPipe)
+		written, err := util.SafeCopy(toPipe, fromPipe)
 		if err != nil {
 			return fmt.Errorf("Error copying from migration connection to %q: %w", path, err)
 		}
 
-		return to.Close()
+		err = to.Close()
+		if err != nil {
+			return err
+		}
+
+		// Restore the trailing zeroes of an ISO, which a sparse copy leaves out.
+		if vol.contentType == ContentTypeISO {
+			return enlargeVolumeBlockFile(path, written)
+		}
+
+		return nil
 	}
 
 	// Ensure the volume is mounted.
@@ -964,14 +974,14 @@ func genericVFSCopyVolume(d Driver, initVolume func(vol Volume) (revert.Hook, er
 
 		// Copy source to destination (mounting each volume if needed).
 		err := srcVol.MountTask(func(srcMountPath string, op *operations.Operation) error {
-			if srcVol.contentType != ContentTypeBlock || srcVol.volType != VolumeTypeCustom {
+			if !IsContentBlock(srcVol.contentType) || srcVol.volType != VolumeTypeCustom {
 				err := sendFSVol(srcMountPath, targetMountPath)
 				if err != nil {
 					return err
 				}
 			}
 
-			if srcVol.IsVMBlock() || srcVol.contentType == ContentTypeBlock && srcVol.volType == VolumeTypeCustom {
+			if srcVol.IsVMBlock() || IsContentBlock(srcVol.contentType) && srcVol.volType == VolumeTypeCustom {
 				err := sendBlockVol(srcVol, vol)
 				if err != nil {
 					return err

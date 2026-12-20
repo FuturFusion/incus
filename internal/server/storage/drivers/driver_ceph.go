@@ -532,7 +532,7 @@ func (d *ceph) MigrationTypes(contentType ContentType, refresh bool, copySnapsho
 		}
 	}
 
-	if contentType == ContentTypeBlock {
+	if IsContentBlock(contentType) {
 		return []localMigration.Type{
 			{
 				FSType: migration.MigrationFSType_RBD,

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"sync"
@@ -22,11 +23,13 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	incus "github.com/lxc/incus/v7/client"
+	"github.com/lxc/incus/v7/internal/instancewriter"
 	"github.com/lxc/incus/v7/internal/migration"
 	"github.com/lxc/incus/v7/internal/rsync"
 	"github.com/lxc/incus/v7/internal/server/cluster"
 	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/endpoints"
@@ -276,6 +279,21 @@ func issue527Pattern(size int, value byte) []byte {
 	return bytes.Repeat([]byte{value}, size)
 }
 
+// issue582ISO returns an ISO image ending in zeroes whose size isn't a multiple of the 8KiB volume files are rounded to.
+func issue582ISO() []byte {
+	return append(issue527Pattern(927744, 0xcd), make([]byte, 300*1024)...)
+}
+
+// issue582Export is a raw export of a volume kept in memory.
+type issue582Export struct {
+	bytes.Buffer
+}
+
+// Close does nothing.
+func (*issue582Export) Close() error {
+	return nil
+}
+
 // record returns the volume's record on the dir pool, or nil if it doesn't exist.
 func (s *issue527Suite) record(name string) *db.StorageVolume {
 	var vol *db.StorageVolume
@@ -386,7 +404,7 @@ func (s *issue527Suite) TestMemberMove() {
 	proxy := s.newProxy(cert)
 
 	blockData := issue527Pattern(issue527Data, 0xab)
-	isoData := issue527Pattern(2*issue527Data, 0xcd)
+	isoData := issue582ISO()
 
 	tests := []struct {
 		name        string
@@ -499,9 +517,59 @@ func (s *issue527Suite) TestMemberMove() {
 				got, err := os.ReadFile(issue527DiskPath(dstName, tt.contentType))
 				s.Require().NoError(err)
 				s.True(bytes.HasPrefix(got, tt.data), "The moved volume lost its data")
+
+				if tt.contentType == storageDrivers.ContentTypeISO {
+					s.requireSize(dst.Config, int64(len(tt.data)))
+
+					export := &issue582Export{}
+					s.Require().NoError(srcPool.BackupCustomVolume(api.ProjectDefaultName, dstName, instancewriter.NewInstanceRawWriter(export), "backup", false, false, nil))
+					s.True(bytes.Equal(tt.data, export.Bytes()), "The export of the moved volume differs from the ISO")
+				}
 			})
 		})
 	}
+}
+
+// TestISOProjectMove checks that an ISO volume moved to another project within its pool keeps its data.
+func (s *issue527Suite) TestISOProjectMove() {
+	st, _ := s.setup()
+
+	client, err := incus.ConnectIncusUnix(st.OS.GetUnixSocket(), nil)
+	s.Req.NoError(err)
+
+	defer client.Disconnect()
+
+	err = st.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := dbCluster.CreateProject(ctx, tx.Tx(), dbCluster.Project{Name: "issue582"})
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.storage.volumes": "true"})
+	})
+	s.Req.NoError(err)
+
+	data := issue582ISO()
+
+	s.realStorage(func() {
+		// On block backed pools the mount path of an ISO volume is empty, so rsync has nothing to copy.
+		rsync.RunWrapper = func(cmd *exec.Cmd, source string, destination string) (func(), error) {
+			*cmd = *exec.Command("true")
+
+			return func() {}, nil
+		}
+
+		s.createVolume("iso", storageDrivers.ContentTypeISO, nil, "", data)
+
+		op, _, err := client.RawOperation(http.MethodPost, "/storage-pools/"+issue527Pool+"/volumes/custom/iso", api.StorageVolumePost{Name: "iso", Pool: issue527Pool, Project: "issue582"}, "")
+		s.Req.NoError(err)
+		s.Req.NoError(op.Wait())
+		s.Nil(s.record("iso"))
+
+		got, err := os.ReadFile(internalUtil.VarPath("storage-pools", issue527Pool, "custom", "issue582_iso.iso", "root.img"))
+		s.Req.NoError(err)
+		s.True(bytes.HasPrefix(got, data), "The moved volume lost its data")
+	})
 }
 
 // nearLiveTransfer returns a near-live transfer of one dependent disk through the proxy.
