@@ -90,6 +90,7 @@ type MemoryDevice struct {
 type PCDimmDevice struct {
 	ID           string `json:"id"`
 	Addr         uint64 `json:"addr"`
+	Size         int64  `json:"size"`
 	Slot         int    `json:"slot"`
 	Node         int    `json:"node"`
 	Memdev       string `json:"memdev"`
@@ -815,7 +816,7 @@ func (m *Monitor) GetDimmDevices() ([]PCDimmDevice, error) {
 		var dimmData PCDimmDevice
 		err := json.Unmarshal(dev.Data, &dimmData)
 		if err != nil {
-			continue
+			return nil, err
 		}
 
 		result = append(result, dimmData)

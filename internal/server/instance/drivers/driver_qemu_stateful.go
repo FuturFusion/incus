@@ -15,6 +15,7 @@ import (
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qemudefault"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
@@ -42,7 +43,13 @@ type qemuBootState struct {
 
 	// Devices is missing when an older version started the VM or last changed its devices.
 	Devices *qemuDeviceLayout `json:"devices,omitempty"`
+
+	// Config has the value the machine was built with of each of qemuMachineConfigKeys.
+	Config map[string]string `json:"config,omitempty"`
 }
+
+// qemuMachineConfigKeys are the keys a running VM accepts for its next start, when they change its machine.
+var qemuMachineConfigKeys = []string{"image.os", "image.release", "security.csm", "security.secureboot"}
 
 // qemuDeviceLayout records the bus addresses of a running VM's devices by QEMU device ID.
 type qemuDeviceLayout struct {
@@ -217,6 +224,44 @@ func (d *qemu) deviceLayout(monitor *qmp.Monitor) (*qemuDeviceLayout, error) {
 	return layout, nil
 }
 
+// machineConfig returns the value to build the machine with of one of qemuMachineConfigKeys.
+func (d *qemu) machineConfig(key string) string {
+	value, ok := d.savedMachineConfig[key]
+	if ok {
+		return value
+	}
+
+	return d.expandedConfig[key]
+}
+
+// recordDIMMs records the memory that was added to the running VM.
+func (bs *qemuBootState) recordDIMMs(monitor *qmp.Monitor) error {
+	devices, err := monitor.GetDimmDevices()
+	if err != nil {
+		return err
+	}
+
+	slices.SortFunc(devices, func(a qmp.PCDimmDevice, b qmp.PCDimmDevice) int { return a.Slot - b.Slot })
+
+	bs.MemoryTopology.Extra = []int64{}
+	bs.MemoryTopology.DIMMs = []qemuDIMM{}
+	for _, device := range devices {
+		index, err := extractTrailingNumber(path.Base(device.Memdev), "mem")
+		if err != nil || !device.Hotplugged {
+			continue // It comes with the configuration.
+		}
+
+		bs.MemoryTopology.DIMMs = append(bs.MemoryTopology.DIMMs, qemuDIMM{Mem: index, Size: device.Size, Node: device.Node, Slot: device.Slot, Addr: device.Addr})
+
+		// Older versions would put it elsewhere on several NUMA nodes, without a size QEMU refuses the guest there.
+		if bs.CPUTopology != nil && len(bs.CPUTopology.Nodes) < 2 {
+			bs.MemoryTopology.Extra = append(bs.MemoryTopology.Extra, device.Size)
+		}
+	}
+
+	return nil
+}
+
 // saveDeviceLayout records the bus addresses of the running VM's devices in the boot state.
 func (d *qemu) saveDeviceLayout() error {
 	if !util.IsTrue(d.expandedConfig["migration.stateful"]) {
@@ -243,7 +288,14 @@ func (d *qemu) saveDeviceLayout() error {
 		return err
 	}
 
-	if reflect.DeepEqual(bs.Devices, layout) {
+	// Older versions didn't record where they added memory.
+	incomplete := bs.MemoryTopology != nil && bs.MemoryTopology.DIMMs == nil && len(bs.MemoryTopology.Extra) > 0
+	if incomplete {
+		err = bs.recordDIMMs(monitor)
+		if err != nil {
+			d.logger.Warn("Failed recording memory added by an older version", logger.Ctx{"err": err})
+		}
+	} else if reflect.DeepEqual(bs.Devices, layout) {
 		return nil
 	}
 
@@ -299,10 +351,23 @@ func (d *qemu) checkBootStateLimits(bs *qemuBootState) error {
 			return err
 		}
 
+		sizes := bs.MemoryTopology.Extra
+		if bs.MemoryTopology.DIMMs != nil {
+			sizes = []int64{}
+			for _, dimm := range bs.MemoryTopology.DIMMs {
+				sizes = append(sizes, dimm.Size)
+			}
+		}
+
 		total := bs.MemoryTopology.Base
-		for _, extra := range bs.MemoryTopology.Extra {
+		for _, extra := range sizes {
 			if extra <= 0 {
 				return errors.New("Invalid hotplugged memory size in the boot state")
+			}
+
+			// Keep the sum from overflowing.
+			if extra > limit || total > limit-extra {
+				return fmt.Errorf("Boot state memory exceeds the limit of %d bytes", limit)
 			}
 
 			total += extra

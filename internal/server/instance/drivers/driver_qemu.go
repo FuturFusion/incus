@@ -432,6 +432,9 @@ type qemu struct {
 	// Indicates whether the migration being received refreshes this instance.
 	migrationRefresh bool
 
+	// What the machine of the saved guest was built with, set while starting from saved state.
+	savedMachineConfig map[string]string
+
 	// Indicates whether the live migration being sent is a move, the source then never runs again once its state went out.
 	migrationMove bool
 
@@ -2415,6 +2418,9 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		return err
 	}
 
+	// Without a state to restore, just start as normal and not with the boot state of an earlier run.
+	stateful = stateful && d.stateful
+
 	// Setup a new operation if needed.
 	if op == nil {
 		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionStart, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
@@ -2449,6 +2455,12 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		if err != nil {
 			return err
 		}
+	}
+
+	// A guest continuing from saved state keeps its machine, changed settings are for the next full start.
+	if stateful && !d.migrationRefresh {
+		d.savedMachineConfig = bs.Config
+		defer func() { d.savedMachineConfig = nil }()
 	}
 
 	// Ensure the correct vhost_vsock kernel module is loaded before establishing the vsock.
@@ -2613,6 +2625,16 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		_, err = os.Stat(d.nvramPath())
 		dangling := fi != nil && errors.Is(err, fs.ErrNotExist)
 
+		// The guest brings its own NVRAM along, so request the one for changed firmware settings again.
+		firmwareChanged := d.machineConfig("security.csm") != d.expandedConfig["security.csm"] || d.machineConfig("security.secureboot") != d.expandedConfig["security.secureboot"]
+		if firmwareChanged && !util.IsTrue(d.localConfig["volatile.apply_nvram"]) {
+			err = d.VolatileSet(map[string]string{"volatile.apply_nvram": "true"})
+			if err != nil {
+				op.Done(err)
+				return err
+			}
+		}
+
 		// Generate new NVRAM if missing, or if requested by the user or if the NVRAM file is of an invalid format (needs to be a valid symlink).
 		if util.IsTrue(d.localConfig["volatile.apply_nvram"]) || fi == nil || fi.Mode()&os.ModeSymlink != os.ModeSymlink || dangling {
 			err = d.setupNvram()
@@ -2623,8 +2645,8 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		}
 	}
 
-	// Clear volatile.apply_nvram if set.
-	if d.localConfig["volatile.apply_nvram"] != "" {
+	// Clear volatile.apply_nvram if set, unless there still is a saved guest that would overwrite the new NVRAM with its own.
+	if d.localConfig["volatile.apply_nvram"] != "" && !d.stateful {
 		volatileSet["volatile.apply_nvram"] = ""
 	}
 
@@ -2825,6 +2847,11 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		memoryTopology.Anonymous = !d.sharedMemoryPreferred() && !d.needsSharedMemory(devConfs)
 
 		bs.MemoryTopology = memoryTopology
+	} else if bs.MemoryTopology.DIMMs == nil && len(bs.MemoryTopology.Extra) > 0 && len(bs.CPUTopology.Nodes) > 1 {
+		// The guest's memory would get mixed up if it were added in another order.
+		err = errors.New("An older version added memory to this VM without recording its place on the NUMA nodes, restart the updated daemon where the VM is running or start the VM without its saved state")
+		op.Done(err)
+		return err
 	}
 
 	// Ensure SELinux context is generated and persisted.
@@ -2876,12 +2903,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 
 	// If stateful, restore now.
 	if stateful {
-		if d.stateful {
-			qemuArgs = append(qemuArgs, "-incoming", "defer")
-		} else {
-			// No state to restore, just start as normal.
-			stateful = false
-		}
+		qemuArgs = append(qemuArgs, "-incoming", "defer")
 	} else if d.stateful {
 		// Stateless start requested but state is present, delete it.
 		err := os.Remove(d.StatePath())
@@ -2897,6 +2919,15 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		if err != nil {
 			op.Done(err)
 			return fmt.Errorf("Error updating instance stateful flag: %w", err)
+		}
+
+		// Nothing can overwrite the new NVRAM any more.
+		if d.localConfig["volatile.apply_nvram"] != "" {
+			err = d.VolatileSet(map[string]string{"volatile.apply_nvram": ""})
+			if err != nil {
+				op.Done(err)
+				return err
+			}
 		}
 	}
 
@@ -3319,11 +3350,10 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	if stateful {
 		// Add back any memory hotplug slot.
 		if bs.MemoryTopology != nil {
-			for _, memSize := range bs.MemoryTopology.Extra {
-				err := d.hotplugMemory(monitor, memSize)
-				if err != nil {
-					return err
-				}
+			err = d.restoreMemory(monitor, bs.CPUTopology, bs.MemoryTopology)
+			if err != nil {
+				op.Done(err)
+				return err
 			}
 		}
 
@@ -3418,6 +3448,11 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 
 	// Record where the devices are, a guest continuing from saved state must find them there again.
 	if util.IsTrue(d.expandedConfig["migration.stateful"]) {
+		bs.Config = map[string]string{}
+		for _, key := range qemuMachineConfigKeys {
+			bs.Config[key] = d.machineConfig(key)
+		}
+
 		layout, err := d.deviceLayout(monitor)
 		if err != nil {
 			d.logger.Warn("Failed recording device addresses", logger.Ctx{"err": err})
@@ -3692,9 +3727,9 @@ func (d *qemu) firmwarePairs() ([]edk2.FirmwarePair, error) {
 	}
 
 	switch {
-	case util.IsTrue(d.expandedConfig["security.csm"]):
+	case util.IsTrue(d.machineConfig("security.csm")):
 		return edk2.GetArchitectureFirmwarePairsForUsage(d.architecture, edk2.CSM)
-	case util.IsTrueOrEmpty(d.expandedConfig["security.secureboot"]):
+	case util.IsTrueOrEmpty(d.machineConfig("security.secureboot")):
 		return edk2.GetArchitectureFirmwarePairsForUsage(d.architecture, edk2.SECUREBOOT)
 	default:
 		return edk2.GetArchitectureFirmwarePairsForUsage(d.architecture, edk2.GENERIC)
@@ -5873,7 +5908,7 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 		conf = append(conf, qemuAudio(&audioOpts)...)
 	}
 
-	if util.IsTrue(d.expandedConfig["security.csm"]) {
+	if util.IsTrue(d.machineConfig("security.csm")) {
 		// Allocate a regular entry to keep things aligned normally (avoid NICs getting a different name).
 		_, _, _ = bus.allocate(busFunctionGroupNone)
 
@@ -5954,7 +5989,7 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 		}
 	}
 
-	if util.IsTrue(d.expandedConfig["security.csm"]) {
+	if util.IsTrue(d.machineConfig("security.csm")) {
 		// Allocate a regular entry to keep things aligned normally (avoid NICs getting a different name).
 		_, _, _ = bus.allocate(busFunctionGroupNone)
 
@@ -6310,11 +6345,11 @@ func (d *qemu) getCPUOpts(cpuInfo *qemuCPUTopology, memSizeBytes int64) (*qemuCP
 		numa := []qemuNumaEntry{}
 		numaIDs := []uint64{}
 		numaNode := uint64(0)
-		for hostNode, entry := range cpuInfo.Nodes {
+		for _, hostNode := range slices.Sorted(maps.Keys(cpuInfo.Nodes)) {
 			hostNodes = append(hostNodes, hostNode)
 
 			numaIDs = append(numaIDs, numaNode)
-			for _, vcpu := range entry {
+			for _, vcpu := range cpuInfo.Nodes[hostNode] {
 				numa = append(numa, qemuNumaEntry{
 					node:   numaNode,
 					socket: vcpuSocket[vcpu],
@@ -9568,6 +9603,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			defer logger.WarnOnError(d.unmount, "Failed to unmount instance")
 		}
 
+		// A saved guest brings its own NVRAM along, so the next full start has to generate the new one again.
+		if userRequested && d.stateful {
+			d.localConfig["volatile.apply_nvram"] = "true"
+		}
+
 		// Re-generate the NVRAM.
 		err = d.setupNvram()
 		if err != nil {
@@ -9778,60 +9818,41 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 			return fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
 		}
 
-		// Add the memory.
-		err = d.hotplugMemory(monitor, newSizeBytes-installedSizeBytes)
+		cpuInfo, err := d.cpuTopology()
 		if err != nil {
 			return err
 		}
 
-		// If migratable, update state information following hotplug.
+		// Add the memory.
+		hotplugErr := d.hotplugMemory(monitor, cpuInfo, newSizeBytes-installedSizeBytes)
+
+		// If migratable, update state information following hotplug, also after one that only added a part.
 		if d.CanLiveMigrate() {
-			// Prepare an updated memory topology struct.
-			memTopology := qemuMemoryTopology{
-				Base:  baseMem,
-				Max:   maxMem,
-				Extra: []int64{},
-			}
-
-			memDevs, err := monitor.GetMemdev()
-			if err != nil {
-				return err
-			}
-
-			memSlots := map[string]int64{}
-			memSlotsKeys := []string{}
-			for _, memDev := range memDevs {
-				// Skip base memory objects.
-				if memDev.ID == "mem0" || memDev.ID == qemuDefaultRAMObject(d.architecture) {
-					continue
-				}
-
-				memSlots[memDev.ID] = int64(memDev.Size)
-				memSlotsKeys = append(memSlotsKeys, memDev.ID)
-			}
-
-			// The list out of QEMU is in random order...
-			sort.Strings(memSlotsKeys)
-			for _, k := range memSlotsKeys {
-				memTopology.Extra = append(memTopology.Extra, memSlots[k])
-			}
-
-			// Update the boot state record.
 			bs, err := d.getBootState()
 			if err != nil {
-				return err
+				return errors.Join(hotplugErr, err)
 			}
 
-			if bs.MemoryTopology != nil {
-				memTopology.Anonymous = bs.MemoryTopology.Anonymous
+			if bs.MemoryTopology == nil {
+				bs.MemoryTopology = &qemuMemoryTopology{}
 			}
 
-			bs.MemoryTopology = &memTopology
+			bs.MemoryTopology.Base = baseMem
+			bs.MemoryTopology.Max = maxMem
+
+			err = bs.recordDIMMs(monitor)
+			if err != nil {
+				return errors.Join(hotplugErr, err)
+			}
 
 			err = d.saveBootState(*bs)
 			if err != nil {
-				return err
+				return errors.Join(hotplugErr, err)
 			}
+		}
+
+		if hotplugErr != nil {
+			return hotplugErr
 		}
 	}
 
@@ -9868,19 +9889,13 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
 }
 
-// hotplugMemory attaches a memory device to a running VM,
-// respecting NUMA node placement and hugepages.
-func (d *qemu) hotplugMemory(monitor *qmp.Monitor, sizeBytes int64) error {
-	// Get CPU information.
-	cpuInfo, err := d.cpuTopology()
-	if err != nil {
-		return err
-	}
-
+// memoryObjects returns the memory objects that add the given size to a running VM, one for each of its NUMA nodes,
+// respecting hugepages.
+func (d *qemu) memoryObjects(cpuInfo *qemuCPUTopology, sizeBytes int64) ([]map[string]any, error) {
 	// Fetch memory configuration
 	cpuOpts, err := d.getCPUOpts(cpuInfo, sizeBytes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	cpuFixedTopology := cpuInfo.VCPUs != nil || cpuInfo.Explicit
@@ -9888,17 +9903,35 @@ func (d *qemu) hotplugMemory(monitor *qmp.Monitor, sizeBytes int64) error {
 	// Get CPUs and memory configuration
 	conf := qemuCPU(cpuOpts, cpuFixedTopology)
 
-	memoryObjects := map[int]cfg.Section{}
+	// The sections are in the order of the NUMA nodes.
+	memoryObjects := []map[string]any{}
 	for _, section := range conf {
-		// Name is in the form 'object "mem0"', so the last quote needs to be removed.
-		// This allows proper parsing of the memory object index.
-		sectionName := section.Name[:len(section.Name)-1]
-		index, err := extractTrailingNumber(sectionName, "object \"mem")
-		if err != nil {
-			continue
+		if strings.HasPrefix(section.Name, `object "mem`) {
+			memoryObjects = append(memoryObjects, memoryConfigSectionToMap(&section))
 		}
+	}
 
-		memoryObjects[index] = section
+	return memoryObjects, nil
+}
+
+// addDIMM attaches a memory object to a running VM.
+func (d *qemu) addDIMM(monitor *qmp.Monitor, memObj map[string]any, memDev map[string]any) error {
+	err := monitor.AddObject(memObj)
+	if err != nil {
+		return err
+	}
+
+	memDev["driver"] = "pc-dimm"
+	memDev["memdev"] = memObj["id"]
+
+	return monitor.AddDevice(memDev)
+}
+
+// hotplugMemory adds memory to a running VM, spread evenly over its NUMA nodes.
+func (d *qemu) hotplugMemory(monitor *qmp.Monitor, cpuInfo *qemuCPUTopology, sizeBytes int64) error {
+	memoryObjects, err := d.memoryObjects(cpuInfo, sizeBytes)
+	if err != nil {
+		return err
 	}
 
 	// Find first available memory object index.
@@ -9913,26 +9946,57 @@ func (d *qemu) hotplugMemory(monitor *qmp.Monitor, sizeBytes int64) error {
 		return err
 	}
 
-	for index, memory := range memoryObjects {
-		memIndex := nextMemIndex + index
-		dimmIndex := nextDimmIndex + index
+	for node, memObj := range memoryObjects {
+		memObj["id"] = fmt.Sprintf("mem%d", nextMemIndex+node)
+		memDev := map[string]any{
+			"id":   fmt.Sprintf("dimm%d", nextDimmIndex+node),
+			"node": node,
+		}
 
-		memObj := memoryConfigSectionToMap(&memory)
-		memObj["id"] = fmt.Sprintf("mem%d", memIndex)
-
-		err = monitor.AddObject(memObj)
+		err = d.addDIMM(monitor, memObj, memDev)
 		if err != nil {
 			return err
 		}
+	}
 
-		memDev := map[string]any{
-			"driver": "pc-dimm",
-			"id":     fmt.Sprintf("dimm%d", dimmIndex),
-			"memdev": fmt.Sprintf("mem%d", memIndex),
-			"node":   index,
+	return nil
+}
+
+// restoreMemory adds the memory that the guest had when its state was saved, each part where the guest knows it.
+func (d *qemu) restoreMemory(monitor *qmp.Monitor, cpuInfo *qemuCPUTopology, topology *qemuMemoryTopology) error {
+	if topology.DIMMs == nil {
+		// Recorded by an older version, a VM without NUMA nodes got the memory in this order.
+		for _, memSize := range topology.Extra {
+			err := d.hotplugMemory(monitor, cpuInfo, memSize)
+			if err != nil {
+				return err
+			}
 		}
 
-		err = monitor.AddDevice(memDev)
+		return nil
+	}
+
+	memoryObjects, err := d.memoryObjects(cpuInfo, 0)
+	if err != nil {
+		return err
+	}
+
+	for _, dimm := range topology.DIMMs {
+		if dimm.Node < 0 || dimm.Node >= len(memoryObjects) {
+			return fmt.Errorf("No NUMA node %d for the memory added to the VM", dimm.Node)
+		}
+
+		memObj := maps.Clone(memoryObjects[dimm.Node])
+		memObj["id"] = fmt.Sprintf("mem%d", dimm.Mem)
+		memObj["size"] = dimm.Size
+		memDev := map[string]any{
+			"id":   fmt.Sprintf("dimm%d", dimm.Slot),
+			"node": dimm.Node,
+			"slot": dimm.Slot,
+			"addr": dimm.Addr,
+		}
+
+		err = d.addDIMM(monitor, memObj, memDev)
 		if err != nil {
 			return err
 		}
@@ -16067,7 +16131,7 @@ func (d *qemu) IsLiveMigration() bool {
 
 // GuestOS returns the guest OS. In this driver, we consider anything unknown to be Linux.
 func (d *qemu) GuestOS() osinfo.OSType {
-	osType, _ := osinfo.DetermineOS(strings.ToLower(d.expandedConfig["image.os"]))
+	osType, _ := osinfo.DetermineOS(strings.ToLower(d.machineConfig("image.os")))
 
 	return osType
 }

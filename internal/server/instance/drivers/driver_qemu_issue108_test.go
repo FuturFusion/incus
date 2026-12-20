@@ -67,6 +67,7 @@ func TestIssue206FailedStartCompletesLock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newIssue108Qemu(t, map[string]string{"migration.stateful": "true"}, map[string]string{"volatile.vm.boot_state": tc.bootState})
 			d.expandedDevices = deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "test"}}
+			d.stateful = true
 			if tc.restricted {
 				d.project.Config = map[string]string{"restricted": "true"}
 			}

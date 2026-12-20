@@ -446,8 +446,20 @@ func (d *qemu) cpuType(bs *qemuBootState) (string, error) {
 type qemuMemoryTopology struct {
 	Base      int64   `json:"base"`
 	Max       int64   `json:"max"`
-	Extra     []int64 `json:"extra"`
+	Extra     []int64 `json:"extra"` // Sizes of the added memory, all that older versions know about it.
 	Anonymous bool    `json:"anonymous,omitempty"`
+
+	// DIMMs is missing when an older version added the memory.
+	DIMMs []qemuDIMM `json:"dimms,omitempty"`
+}
+
+// qemuDIMM records a memory device that was added to a running VM.
+type qemuDIMM struct {
+	Mem  int    `json:"mem"` // Index of its memory object.
+	Size int64  `json:"size"`
+	Node int    `json:"node"`
+	Slot int    `json:"slot"`
+	Addr uint64 `json:"addr"`
 }
 
 func (d *qemu) memoryTopology(bs *qemuBootState) (*qemuMemoryTopology, error) {
@@ -549,8 +561,8 @@ func (d *qemu) memoryTopology(bs *qemuBootState) (*qemuMemoryTopology, error) {
 }
 
 func (d *qemu) osVersionSpecificOptions() []cfg.Section {
-	imageOS := d.expandedConfig["image.os"]
-	imageRelease := d.expandedConfig["image.release"]
+	imageOS := d.machineConfig("image.os")
+	imageRelease := d.machineConfig("image.release")
 
 	osType, distro, version := osinfo.DetermineOSDetails(imageOS, imageRelease)
 

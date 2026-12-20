@@ -1,9 +1,9 @@
 package drivers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"testing"
 
@@ -15,25 +15,43 @@ const (
 	issue629GiB = 1024 * issue629MiB
 )
 
+// issue629Object is a memory backend.
+type issue629Object struct {
+	ID   string `json:"id"`
+	Size int64  `json:"size"`
+
+	args map[string]any
+}
+
+// issue629DIMM is an added memory device.
+type issue629DIMM struct {
+	ID     string `json:"id"`
+	Memdev string `json:"memdev"`
+	Size   int64  `json:"size"`
+	Slot   int    `json:"slot"`
+	Node   int    `json:"node"`
+	Addr   int64  `json:"addr"`
+
+	Hotplugged bool `json:"hotplugged"`
+}
+
 // issue629Memory answers QMP about the memory of a VM the way QEMU does.
 type issue629Memory struct {
-	base      int64            // Memory the VM was started with.
-	max       int64            // Limit of the started and the added memory together.
-	objects   []map[string]any // Memory backends in the order they were made.
-	dimms     []map[string]any // Added memory devices by slot.
-	ballooned int64            // What the guest gave back.
-	stuck     bool             // The guest doesn't react to the balloon.
-	aborted   string           // Why QEMU ended.
+	base      int64 // Memory the VM was started with.
+	max       int64 // Limit of the started and the added memory together.
+	objects   []issue629Object
+	dimms     []issue629DIMM // In the order they were added.
+	ballooned int64          // What the guest gave back.
+	stuck     bool           // The guest doesn't react to the balloon.
+	lateError bool           // Adding a device works but reports an error.
+	aborted   string         // Why QEMU ended.
 }
 
 // installed returns the size of all memory of the VM.
 func (m *issue629Memory) installed() int64 {
 	size := m.base
 	for _, dimm := range m.dimms {
-		dimmSize, ok := dimm["size"].(int64)
-		if ok {
-			size += dimmSize
-		}
+		size += dimm.Size
 	}
 
 	return size
@@ -43,7 +61,7 @@ func (m *issue629Memory) installed() int64 {
 func (m *issue629Memory) sizes() []int64 {
 	sizes := []int64{}
 	for _, dimm := range m.dimms {
-		sizes = append(sizes, dimm["size"].(int64)/issue629MiB)
+		sizes = append(sizes, dimm.Size/issue629MiB)
 	}
 
 	return sizes
@@ -51,43 +69,51 @@ func (m *issue629Memory) sizes() []int64 {
 
 // plug attaches a memory backend, at the first free place unless told where.
 func (m *issue629Memory) plug(args map[string]any) error {
-	index := slices.IndexFunc(m.objects, func(object map[string]any) bool { return object["id"] == args["memdev"] })
-	if index < 0 || slices.ContainsFunc(m.dimms, func(dimm map[string]any) bool { return path.Base(dimm["memdev"].(string)) == args["memdev"] }) {
-		return fmt.Errorf("Memory backend %v is missing or in use", args["memdev"])
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return err
 	}
 
-	number := func(key string) (int64, bool) {
-		value, ok := args[key].(float64)
-		return int64(value), ok
+	dimm := issue629DIMM{Slot: -1, Hotplugged: true}
+	err = json.Unmarshal(encoded, &dimm)
+	if err != nil {
+		return err
 	}
 
-	size, ok := m.objects[index]["size"].(int64)
-	if !ok || m.installed()+size > m.max {
+	index := slices.IndexFunc(m.objects, func(object issue629Object) bool { return object.ID == dimm.Memdev })
+	dimm.Memdev = "/objects/" + dimm.Memdev
+	if index < 0 || slices.ContainsFunc(m.dimms, func(other issue629DIMM) bool { return other.Memdev == dimm.Memdev }) {
+		return fmt.Errorf("Memory backend %q is missing or in use", dimm.Memdev)
+	}
+
+	dimm.Size = m.objects[index].Size
+	if m.installed()+dimm.Size > m.max {
 		return errors.New("not enough space for the memory device")
 	}
 
-	slot, ok := number("slot")
-	if !ok {
-		slot = 0
-		for slices.ContainsFunc(m.dimms, func(dimm map[string]any) bool { return dimm["slot"] == slot }) {
-			slot++
+	used := func(slot int) bool {
+		return slices.ContainsFunc(m.dimms, func(other issue629DIMM) bool { return other.Slot == slot })
+	}
+
+	if dimm.Slot < 0 {
+		dimm.Slot = 0
+		for used(dimm.Slot) {
+			dimm.Slot++
 		}
 	}
 
-	if slot >= 8 || slices.ContainsFunc(m.dimms, func(dimm map[string]any) bool { return dimm["slot"] == slot }) {
+	if dimm.Slot >= 8 || used(dimm.Slot) {
 		return errors.New("no free slots available")
 	}
 
-	addr, ok := number("addr")
-	if !ok {
-		addr = 4 * issue629GiB
-		for _, dimm := range m.dimms {
-			addr = max(addr, dimm["addr"].(int64)+dimm["size"].(int64))
+	if dimm.Addr == 0 {
+		dimm.Addr = 4 * issue629GiB
+		for _, other := range m.dimms {
+			dimm.Addr = max(dimm.Addr, other.Addr+other.Size)
 		}
 	}
 
-	node, _ := number("node")
-	m.dimms = append(m.dimms, map[string]any{"id": args["id"], "memdev": fmt.Sprintf("/objects/%v", args["memdev"]), "size": size, "slot": slot, "node": node, "addr": addr})
+	m.dimms = append(m.dimms, dimm)
 
 	return nil
 }
@@ -98,6 +124,15 @@ func (m *issue629Memory) reply(command string, args map[string]any) (any, bool, 
 		return nil, true, errors.New("Monitor is disconnected")
 	}
 
+	number := func(key string) int64 {
+		value, ok := args[key].(float64)
+		if !ok {
+			return 0
+		}
+
+		return int64(value)
+	}
+
 	switch command {
 	case "query-memory-size-summary":
 		return map[string]int64{"base-memory": m.base, "plugged-memory": m.installed() - m.base}, true, nil
@@ -105,7 +140,7 @@ func (m *issue629Memory) reply(command string, args map[string]any) (any, bool, 
 		return map[string]int64{"actual": m.installed() - m.ballooned}, true, nil
 	case "balloon":
 		if !m.stuck {
-			m.ballooned = m.installed() - min(int64(args["value"].(float64)), m.installed())
+			m.ballooned = m.installed() - min(number("value"), m.installed())
 		}
 
 		return map[string]any{}, true, nil
@@ -119,20 +154,24 @@ func (m *issue629Memory) reply(command string, args map[string]any) (any, bool, 
 
 		return devices, true, nil
 	case "object-add":
-		size := int64(args["size"].(float64))
-		if size <= 0 {
-			m.aborted = fmt.Sprintf("Failed to find gap of requested size: %d", uint64(size))
+		if number("size") <= 0 {
+			m.aborted = fmt.Sprintf("Failed to find gap of requested size: %d", uint64(number("size")))
 			return nil, true, errors.New("Monitor is disconnected")
 		}
 
-		m.objects = append(m.objects, map[string]any{"id": args["id"], "size": size})
+		m.objects = append(m.objects, issue629Object{ID: issue581Arg(args, "id"), Size: number("size"), args: args})
 		return map[string]any{}, true, nil
 	case "device_add":
 		if args["driver"] != "pc-dimm" {
 			return nil, false, nil
 		}
 
-		return map[string]any{}, true, m.plug(args)
+		err := m.plug(args)
+		if err == nil && m.lateError {
+			err = errors.New("late error")
+		}
+
+		return map[string]any{}, true, err
 	case "qom-get":
 		if args["path"] != "/machine" || args["property"] != "memory" {
 			return nil, false, nil
@@ -151,7 +190,7 @@ func newIssue629VM(t *testing.T, name string, base int64) (*qemu, *issue629Memor
 	d, model := newIssue581VM(t, name, nil)
 	d.localConfig["volatile.vm.boot_state"] = issue581BootState
 
-	memory := &issue629Memory{base: base, max: 256 * issue629GiB, objects: []map[string]any{{"id": "mem0", "size": base}}}
+	memory := &issue629Memory{base: base, max: 256 * issue629GiB, objects: []issue629Object{{ID: "mem0", Size: base}}}
 	model.mu.Lock()
 	model.memory = memory.reply
 	model.mu.Unlock()
