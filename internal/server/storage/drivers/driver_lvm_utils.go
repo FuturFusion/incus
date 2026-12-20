@@ -720,6 +720,15 @@ func (d *lvm) createLogicalVolumeSnapshot(vgName string, srcVol Volume, snapVol 
 		defer release()
 	}
 
+	// LVM freezes a mounted ext4 or XFS filesystem but not btrfs, whose snapshot would miss any data not written yet.
+	srcMountPath := srcVol.MountPath()
+	if srcVol.contentType == ContentTypeFS && srcVol.ConfigBlockFilesystem() == "btrfs" && !srcVol.IsSnapshot() && linux.IsMountPoint(srcMountPath) {
+		err = linux.SyncFS(srcMountPath)
+		if err != nil {
+			return "", fmt.Errorf("Failed syncing filesystem %q: %w", srcMountPath, err)
+		}
+	}
+
 	_, err = lvmTryRunCommand("lvcreate", args...)
 	if err != nil {
 		return "", err
@@ -735,6 +744,23 @@ func (d *lvm) createLogicalVolumeSnapshot(vgName string, srcVol Volume, snapVol 
 
 	reverter.Success()
 	return targetVolPath, nil
+}
+
+// withWritableSnapshot runs a task while a read-only snapshot is writable.
+func (d *lvm) withWritableSnapshot(volPath string, task func() error) error {
+	_, err := subprocess.RunCommand("lvchange", "--permission", "rw", volPath)
+	if err != nil {
+		return fmt.Errorf("Failed making LVM snapshot volume %q writable: %w", volPath, err)
+	}
+
+	defer func() {
+		_, err := subprocess.RunCommand("lvchange", "--permission", "r", volPath)
+		if err != nil {
+			d.logger.Warn("Failed making LVM snapshot volume read-only again", logger.Ctx{"dev": volPath, "err": err})
+		}
+	}()
+
+	return task()
 }
 
 // acquireExclusive switches a volume lock to exclusive mode.

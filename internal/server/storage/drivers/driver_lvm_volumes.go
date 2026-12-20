@@ -1761,7 +1761,10 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 			// we do not want to modify a snapshot in case it is corrupted for some reason, so at mount time
 			// we take another snapshot of the snapshot, regenerate the temporary snapshot's UUID and then
 			// mount that.
-			regenerateFSUUID := renegerateFilesystemUUIDNeeded(snapVol.ConfigBlockFilesystem())
+			// Only thin pools support that. When mounting the snapshot directly, we may
+			// make the LV writable for log replay while keeping the mount read-only.
+			fsType := snapVol.ConfigBlockFilesystem()
+			regenerateFSUUID := d.usesThinpool() && renegerateFilesystemUUIDNeeded(fsType)
 			if regenerateFSUUID {
 				// Instantiate a new volume to be the temporary writable snapshot.
 				tmpVolName := fmt.Sprintf("%s%s", snapVol.name, tmpVolSuffix)
@@ -1795,27 +1798,38 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 				return err
 			}
 
-			if regenerateFSUUID {
-				tmpVolFsType := mountVol.ConfigBlockFilesystem()
-
+			if fsType == "xfs" {
 				// When mounting XFS filesystems temporarily we can use the nouuid option rather than fully
 				// regenerating the filesystem UUID.
-				if tmpVolFsType == "xfs" {
-					idx := strings.Index(mountOptions, "nouuid")
-					if idx < 0 {
-						mountOptions += ",nouuid"
-					}
-				} else {
-					d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": tmpVolFsType})
-					err = regenerateFilesystemUUID(mountVol.ConfigBlockFilesystem(), volDevPath)
-					if err != nil {
-						return err
-					}
+				idx := strings.Index(mountOptions, "nouuid")
+				if idx < 0 {
+					mountOptions += ",nouuid"
+				}
+			} else if regenerateFSUUID {
+				d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": fsType})
+				err = regenerateFilesystemUUID(fsType, volDevPath)
+				if err != nil {
+					return err
 				}
 			}
 
 			// Finally attempt to mount the volume that needs mounting.
-			err = TryMount(volDevPath, mountPath, mountVol.ConfigBlockFilesystem(), mountFlags|unix.MS_RDONLY, mountOptions)
+			mountFlags |= unix.MS_RDONLY
+			mount := func() error {
+				return TryMount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
+			}
+
+			if regenerateFSUUID {
+				err = mount()
+			} else {
+				err = unix.Mount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
+				if err != nil {
+					// Log replay may require a writable device even for a read-only mount.
+					d.logger.Debug("Retrying mount of LVM snapshot volume while writable", logger.Ctx{"dev": volPath, "err": err})
+					err = d.withWritableSnapshot(volPath, mount)
+				}
+			}
+
 			if err != nil {
 				return fmt.Errorf("Failed to mount LVM snapshot volume: %w", err)
 			}
@@ -1918,18 +1932,20 @@ func (d *lvm) UnmountVolumeSnapshot(snapVol Volume, op *operations.Operation) (b
 
 		d.logger.Debug("Unmounted logical volume snapshot", logger.Ctx{"path": mountPath})
 
-		// Check if a temporary snapshot exists, and if so remove it.
-		tmpVolName := fmt.Sprintf("%s%s", snapVol.name, tmpVolSuffix)
-		tmpVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, tmpVolName)
-		exists, err := d.logicalVolumeExists(tmpVolPath)
-		if err != nil {
-			return true, fmt.Errorf("Failed to check existence of temporary LVM snapshot volume %q: %w", tmpVolPath, err)
-		}
-
-		if exists {
-			err = d.removeLogicalVolume(tmpVolPath)
+		// Check if a temporary snapshot exists, and if so remove it. Only thin pools have them.
+		if d.usesThinpool() {
+			tmpVolName := fmt.Sprintf("%s%s", snapVol.name, tmpVolSuffix)
+			tmpVolPath := d.lvmPath(d.config["lvm.vg_name"], snapVol.volType, snapVol.contentType, tmpVolName)
+			exists, err := d.logicalVolumeExists(tmpVolPath)
 			if err != nil {
-				return true, fmt.Errorf("Failed to remove temporary LVM snapshot volume %q: %w", tmpVolPath, err)
+				return true, fmt.Errorf("Failed to check existence of temporary LVM snapshot volume %q: %w", tmpVolPath, err)
+			}
+
+			if exists {
+				err = d.removeLogicalVolume(tmpVolPath)
+				if err != nil {
+					return true, fmt.Errorf("Failed to remove temporary LVM snapshot volume %q: %w", tmpVolPath, err)
+				}
 			}
 		}
 
