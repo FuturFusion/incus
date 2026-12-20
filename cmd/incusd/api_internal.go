@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -956,6 +957,24 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		backupConf.Container.ExpandedDevices = make(map[string]map[string]string)
 	}
 
+	// Next to the instance that still has the backup's UUID, the import is another instance with the same data.
+	backupUUID := backupConf.Container.Config["volatile.uuid"]
+	if backupUUID != "" {
+		var count int
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			count, err = query.Count(ctx, tx.Tx(), "instances_config", "key = 'volatile.uuid' AND value = ?", backupUUID)
+
+			return err
+		})
+		if err != nil {
+			return err
+		}
+
+		if count > 0 {
+			maps.DeleteFunc(backupConf.Container.Config, func(key string, _ string) bool { return internalInstance.IsVolatileInstanceKey(key) })
+		}
+	}
+
 	// Add root device if needed.
 	internalImportRootDevicePopulate(instancePoolName, backupConf.Container.Devices, backupConf.Container.ExpandedDevices, profiles)
 
@@ -1000,6 +1019,12 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 	})
 	if err != nil {
 		return err
+	}
+
+	// A UUID given by the user is used or refused, never replaced.
+	requestedUUID := configMap["volatile.uuid"]
+	if requestedUUID != "" && backupConf.Container.Config["volatile.uuid"] != requestedUUID {
+		return errors.New("Project restrictions prevent setting the requested instance UUID")
 	}
 
 	instDBArgs, err := backup.ConfigToInstanceDBArgs(s, backupConf, projectName, true)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -233,6 +234,14 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		snap = name + internalInstance.SnapshotDelimiter + snap
 	}
 
+	// Lock the snapshot against its deletion, which holds the same lock.
+	snapOp, err := operationlock.Create(projectName, snap, op, operationlock.ActionRestoreSource, false, false)
+	if err != nil {
+		return fmt.Errorf("Snapshot %q can't be restored: %w", snap, err)
+	}
+
+	defer snapOp.Done(nil)
+
 	inst, err := instance.LoadByProjectAndName(s, projectName, name)
 	if err != nil {
 		return err
@@ -251,6 +260,17 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 	}
 
 	source.SetOperation(op)
+
+	// A snapshot of another instance, as a copy or an import has them, must not bring back that instance's identity.
+	if !diskOnly && source.LocalConfig()["volatile.uuid"] != inst.LocalConfig()["volatile.uuid"] {
+		maps.DeleteFunc(source.LocalConfig(), func(key string, _ string) bool { return internalInstance.IsVolatileInstanceKey(key) })
+
+		for key, value := range inst.LocalConfig() {
+			if internalInstance.IsVolatileIdentityKey(key) {
+				source.LocalConfig()[key] = value
+			}
+		}
+	}
 
 	// Ensure restoring the snapshot's config doesn't violate project restrictions, adjusting its volatile.* keys as needed.
 	profiles := make([]string, 0, len(source.Profiles()))

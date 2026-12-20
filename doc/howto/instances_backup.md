@@ -151,6 +151,16 @@ If you do not specify an instance name, the original name of the exported instan
 If an instance with that name already (or still) exists in the specified storage pool, the command returns an error.
 In that case, either delete the existing instance before importing the backup or specify a different instance name for the import.
 
+If another instance on this server or cluster has the UUID of the exported instance, the imported instance gets a new UUID, new generated MAC addresses and a new `cloud-init` instance ID, like a copy.
+Otherwise, it keeps the exported ones.
+In both cases, configuration overrides replace these values and project restrictions apply.
+
+When you import a copy from another server and keep the original, use the following command to get new ones:
+
+    incus import <file_path> [<instance_name>] -c volatile.uuid= -c volatile.cloud-init.instance-id= -c volatile.eth0.hwaddr=
+
+Repeat the MAC address override for each NIC, and change any MAC address that is configured on a NIC device separately.
+
 The export file contains the full configuration of the instance, including its devices.
 When importing on a different server, some of that configuration might not be valid anymore.
 A common example is a NIC device with a static IP address that is not part of the subnet of the local network, which fails with an error like:

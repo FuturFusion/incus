@@ -30,6 +30,9 @@ const ActionRestart Action = "restart"
 // ActionRestore for restoring an instance.
 const ActionRestore Action = "restore"
 
+// ActionRestoreSource for the snapshot an instance is being restored from; updates of the snapshot don't inherit it.
+const ActionRestoreSource Action = "restore_source"
+
 // ActionUpdate for updating an instance.
 const ActionUpdate Action = "update"
 
@@ -64,6 +67,9 @@ var ErrBackupsLocked = errors.New("Instance backups can't be created")
 // ErrRestoresLocked is returned when a restore reservation conflicts with an operation in progress.
 var ErrRestoresLocked = errors.New("Instance snapshots can't be restored")
 
+// ErrRefreshesLocked is returned when a refresh reservation conflicts with an operation in progress.
+var ErrRefreshesLocked = errors.New("Instance can't be refreshed")
+
 var (
 	instanceOperationsLock sync.Mutex
 	instanceOperations     = make(map[string]*InstanceOperation)
@@ -79,6 +85,9 @@ var (
 
 	// snapshotRestores counts the snapshot restores in progress per instance, using the keys of instanceOperations.
 	snapshotRestores = make(map[string]int)
+
+	// instanceRefreshes counts the refreshes of existing instances in progress per instance, using the keys of instanceOperations.
+	instanceRefreshes = make(map[string]int)
 
 	// migrationStops counts the moves, migrations and evacuations whose stops must keep the instance, using the keys of instanceOperations.
 	migrationStops = make(map[string]int)
@@ -225,17 +234,25 @@ func ReserveSnapshotDeletion(projectName string, instanceName string) (func(), e
 	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil, changeConflict{backupCreations, "busy creating backups"})
 }
 
-// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member, a live migration, or while backups of the instance are created.
+// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member, a live migration, a snapshot restore, or while backups of the instance are created.
 func ReserveSnapshotPrune(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil, changeConflict{backupCreations, "busy creating backups"})
+	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil,
+		changeConflict{backupCreations, "busy creating backups"},
+		changeConflict{snapshotRestores, "being restored from a snapshot"})
 }
 
-// ReserveBackupCreation registers a backup creation and returns its release; refused during a snapshot deletion or restore, move, live migration or delete.
+// ReserveBackupCreation registers a backup creation and returns its release; refused during a snapshot deletion or restore, refresh, move, live migration or delete.
 func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
 	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true, nil,
 		changeConflict{snapshotDeletions, "busy deleting snapshots"},
 		changeConflict{snapshotPrunes, "busy deleting snapshots"},
-		changeConflict{snapshotRestores, "being restored from a snapshot"})
+		changeConflict{snapshotRestores, "being restored from a snapshot"},
+		changeConflict{instanceRefreshes, "being refreshed"})
+}
+
+// ReserveRefresh registers a refresh of the existing instance and returns its release; refused while backups of the instance are created, or during a move to another member or a live migration.
+func ReserveRefresh(projectName string, instanceName string) (func(), error) {
+	return reserveChange(instanceRefreshes, ErrRefreshesLocked, projectName, instanceName, false, nil, changeConflict{backupCreations, "busy creating backups"})
 }
 
 // ReserveSnapshotRestore registers a snapshot restore of the instance and returns its release; refused while backups of the instance are created, or during a move to another member or a live migration.

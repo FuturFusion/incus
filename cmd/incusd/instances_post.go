@@ -336,6 +336,7 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 	defer reverter.Fail()
 
 	instanceOnly := req.Source.InstanceOnly
+	releaseRefresh := func() {}
 
 	if inst == nil {
 		_, err := storagePools.LoadByName(s, storagePool)
@@ -354,6 +355,16 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 
 		reverter.Add(cleanup)
 	} else {
+		// Keep backups out of the whole refresh, as the instance's own lock ends before it does.
+		if req.Source.Refresh && !sameNameMove {
+			releaseRefresh, err = operationlock.ReserveRefresh(inst.Project().Name, inst.Name())
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed getting exclusive access to instance: %w", err))
+			}
+
+			reverter.Add(releaseRefresh)
+		}
+
 		instOp, err = inst.LockExclusive()
 		if err != nil {
 			return response.SmartError(fmt.Errorf("Failed getting exclusive access to instance: %w", err))
@@ -503,6 +514,8 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		// A stop while receiving, including the cleanup of a failed start, must not delete the instance; released last.
 		releaseStop := operationlock.ReserveMigrationStop(inst.Project().Name, inst.Name())
 		defer releaseStop()
+
+		defer releaseRefresh()
 
 		defer runReverter.Fail()
 
@@ -1805,6 +1818,24 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 			targetMemberInfo, targetGroupName, err = project.CheckTarget(ctx, s.Authorizer, r, tx, targetProject, target, allMembers)
 			if err != nil {
 				return err
+			}
+
+			// An existing instance is refreshed on its own member, which knows whether it's running or being backed up.
+			if req.Source.Type == "copy" && req.Source.Refresh {
+				refreshTarget, err := dbCluster.GetInstance(ctx, tx.Tx(), targetProjectName, req.Name)
+				if err != nil && !response.IsNotFoundError(err) {
+					return err
+				}
+
+				if err == nil {
+					member, err := tx.GetNodeByName(ctx, refreshTarget.Node)
+					if err != nil {
+						return err
+					}
+
+					targetMemberInfo = &member
+					targetGroupName = ""
+				}
 			}
 		}
 

@@ -48,3 +48,27 @@ func IsSafeVolatileKey(key string) bool {
 
 	return false
 }
+
+// IsVolatileIdentityKey returns whether a volatile.* key identifies the instance to its guest or on the network.
+func IsVolatileIdentityKey(key string) bool {
+	if slices.Contains([]string{"volatile.uuid", "volatile.cloud-init.instance-id"}, key) {
+		return true
+	}
+
+	// The MAC addresses in <device>.last_state.* belong to the host's devices.
+	deviceKey, ok := strings.CutPrefix(key, ConfigVolatilePrefix)
+
+	return ok && strings.HasSuffix(deviceKey, ".hwaddr") && !strings.Contains(deviceKey, ".last_state.")
+}
+
+// IsVolatileInstanceKey returns whether a volatile.* key only holds for the instance it was recorded on, not for another one with the same data.
+func IsVolatileInstanceKey(key string) bool {
+	if IsVolatileIdentityKey(key) || slices.Contains([]string{"volatile.last_state.power", "volatile.vsock_id"}, key) {
+		return true
+	}
+
+	// The host side of the devices, unlike the instance's own volatile.last_state.* keys.
+	deviceKey, ok := strings.CutPrefix(key, ConfigVolatilePrefix)
+
+	return ok && (strings.HasSuffix(deviceKey, ".host_name") || strings.Contains(deviceKey, ".last_state."))
+}

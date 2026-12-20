@@ -423,6 +423,14 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 		reverter.Add(cleanup)
 	} else {
+		// Keep backups out of the whole refresh, as the instance's own lock can end before it does.
+		release, err := operationlock.ReserveRefresh(inst.Project().Name, inst.Name())
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting exclusive access to target instance: %w", err)
+		}
+
+		defer release()
+
 		instOp, err = inst.LockExclusive()
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting exclusive access to target instance: %w", err)

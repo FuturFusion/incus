@@ -227,3 +227,41 @@ func TestSnapshotDeletionAndBackups(t *testing.T) {
 		require.NoError(t, refused(ReserveBackupCreation("default", t.Name())))
 	})
 }
+
+// TestRefreshExclusion checks that refreshes and backups refuse each other until they end, and that a restore refuses prunes.
+func TestRefreshExclusion(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		holder   backupExclusionReservation
+		other    backupExclusionReservation
+		want     string
+		sentinel error
+	}{
+		{"backup first", ReserveBackupCreation, ReserveRefresh, "Instance can't be refreshed while the instance is busy creating backups", ErrRefreshesLocked},
+		{"refresh first", ReserveRefresh, ReserveBackupCreation, "Instance backups can't be created while the instance is being refreshed", ErrBackupsLocked},
+		{"restore and prune", ReserveSnapshotRestore, ReserveSnapshotPrune, "Instance snapshots can't be changed while the instance is being restored from a snapshot", ErrSnapshotsLocked},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := backupExclusionAcquire(t, tt.holder, "default", "c1")
+			second := backupExclusionAcquire(t, tt.holder, "default", "c1")
+			second()
+			second()
+
+			err := refused(tt.other("default", "c1"))
+			require.EqualError(t, err, tt.want)
+			require.ErrorIs(t, err, tt.sentinel)
+			require.NoError(t, refused(tt.other("default", "c2")))
+			require.NoError(t, refused(tt.other("another", "c1")))
+
+			release()
+			require.NoError(t, refused(tt.other("default", "c1")))
+		})
+	}
+
+	// The deletion of another snapshot can take long, so it doesn't refuse a restore.
+	for _, deletion := range []backupExclusionReservation{ReserveSnapshotDeletion, ReserveSnapshotPrune} {
+		release := backupExclusionAcquire(t, deletion, "default", "c1")
+		require.NoError(t, refused(ReserveSnapshotRestore("default", "c1")))
+		release()
+	}
+}
