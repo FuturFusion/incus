@@ -145,6 +145,29 @@ func Qcow2Resize(path string, newSize int64) error {
 	return nil
 }
 
+// Qcow2RebaseSafe puts a qcow2 image on another backing file, writing into it whatever the old and the new backing chain
+// show differently, so that the image's contents stay the same.
+// The old backing layers are read with shared access, as a running instance holds its layers writable.
+func Qcow2RebaseSafe(path string, backingPath string) error {
+	info, err := Qcow2Info(path)
+	if err != nil {
+		return err
+	}
+
+	// QEMU refuses options for the backing file of an image that has none.
+	imageOpts := "driver=qcow2,file.filename=" + strings.ReplaceAll(path, ",", ",,")
+	if info.BackingFilename != "" {
+		imageOpts += ",backing.driver=qcow2,backing.force-share=on"
+	}
+
+	_, err = subprocess.RunCommand("qemu-img", "rebase", "-b", backingPath, "-F", "qcow2", "--image-opts", imageOpts)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // Qcow2Rebase changes the backing file of a qcow2 image.
 func Qcow2Rebase(path string, backingPath string) error {
 	_, err := subprocess.RunCommand("qemu-img", "rebase", "-u", "-b", backingPath, "-F", "qcow2", path)

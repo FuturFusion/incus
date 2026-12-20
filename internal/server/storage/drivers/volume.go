@@ -134,6 +134,7 @@ type Volume struct {
 	mountFullFilesystem  bool   // Whether the whole volume, including snapshots data, should be mounted. It is used by the VM config filesystem.
 	hasSource            bool   // Whether the volume is created from a source volume.
 	isDeleted            bool   // Whether we're dealing with a hidden volume (kept until all references are gone).
+	snapshotsReconciled  bool   // Whether a refresh reconciled the volume's snapshots with the source's, so a same-named one is the source's copy.
 }
 
 // NewVolume instantiates a new Volume struct.
@@ -785,6 +786,16 @@ func (v *Volume) SetMountFilesystemProbe(probe bool) {
 // SetHasSource indicates whether the Volume is created from a source.
 func (v *Volume) SetHasSource(hasSource bool) {
 	v.hasSource = hasSource
+}
+
+// SetSnapshotsReconciled indicates whether a refresh reconciled the volume's snapshots with the source's.
+func (v *Volume) SetSnapshotsReconciled(reconciled bool) {
+	v.snapshotsReconciled = reconciled
+}
+
+// SnapshotsReconciled returns whether a refresh reconciled the volume's snapshots with the source's.
+func (v Volume) SnapshotsReconciled() bool {
+	return v.snapshotsReconciled
 }
 
 // Clone returns a copy of the volume.

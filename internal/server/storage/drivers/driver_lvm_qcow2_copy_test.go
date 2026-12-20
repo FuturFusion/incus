@@ -207,7 +207,7 @@ func TestLVMQcow2CopiedChainActivation(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			err := d.qcow2FixCopiedChain(vol, srcVol, nil)
+			err := d.qcow2FixCopiedChain(vol, srcVol, false, "", nil)
 			if tc.failInfo {
 				require.ErrorContains(t, err, "Injected qcow2 info failure")
 			} else {

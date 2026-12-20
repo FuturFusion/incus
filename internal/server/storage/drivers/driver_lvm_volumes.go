@@ -200,7 +200,7 @@ func (d *lvm) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 		return err
 	}
 
-	return d.qcow2FixCopiedChain(vol, srcVol, op)
+	return d.qcow2FixCopiedChain(vol, srcVol, false, "", op)
 }
 
 // CreateVolumeFromMigration creates a volume being sent via a migration.
@@ -247,16 +247,133 @@ func (d *lvm) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 	}
 
 	// Otherwise run the generic copy.
-	err := genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+	return d.qcow2Refresh(vol, srcVol, func() error {
+		return genericVFSCopyVolume(d, nil, vol, srcVol, srcSnapshots, true, allowInconsistent, op)
+	}, op)
+}
+
+// qcow2Refresh runs the copy of a refresh, then points the volume's qcow2 chain at its own snapshots.
+// Without reconciled snapshots the target's are its own, so its head goes back on the snapshot found before the copy.
+func (d *lvm) qcow2Refresh(vol Volume, srcVol Volume, copyVolume func() error, op *operations.Operation) error {
+	keepOwn := IsQcow2Block(vol) && !vol.snapshotsReconciled
+	base := ""
+	if keepOwn {
+		var err error
+
+		// A refresh from one of the volume's own snapshots copies that snapshot's header, which names an older one.
+		srcParent, _, _ := api.GetParentAndSnapshotName(srcVol.name)
+		base, err = d.qcow2RefreshBase(vol, srcVol.IsSnapshot() && srcParent == vol.name, op)
+		if err != nil {
+			return err
+		}
+	}
+
+	err := copyVolume()
 	if err != nil {
 		return err
 	}
 
-	return d.qcow2FixCopiedChain(vol, srcVol, op)
+	return d.qcow2FixCopiedChain(vol, srcVol, keepOwn, base, op)
+}
+
+// qcow2RefreshBase returns the path of the volume's own snapshot that its head sits on, or "" for a standalone head.
+// A head on none of them (after an interrupted refresh, or one of an older build) gets the only snapshot that no other is based on.
+// With onlyTip, as after an interrupted refresh from one of the volume's own snapshots, a head on a snapshot that another one is based on gets that tip too.
+func (d *lvm) qcow2RefreshBase(vol Volume, onlyTip bool, op *operations.Operation) (string, error) {
+	snapshots, err := d.VolumeSnapshots(vol, op)
+	if err != nil {
+		return "", err
+	}
+
+	if len(snapshots) == 0 {
+		return "", nil
+	}
+
+	vgName := d.config["lvm.vg_name"]
+	layers := make([]Volume, 0, len(snapshots))
+	own := make(map[string]bool, len(snapshots))
+	for _, snapName := range snapshots {
+		layer := NewVolume(d, d.name, vol.volType, vol.contentType, GetSnapshotVolumeName(vol.name, snapName), vol.config, vol.poolConfig)
+		layers = append(layers, layer)
+		own[filepath.Join("/dev", d.lvmPath(vgName, layer.volType, layer.contentType, layer.name))] = true
+	}
+
+	activated := []Volume{}
+	defer func() {
+		for _, v := range activated {
+			_, _ = d.deactivateVolume(v)
+		}
+	}()
+
+	activate := func(layer Volume) (string, error) {
+		ok, err := d.activateVolume(layer)
+		if err != nil {
+			return "", err
+		}
+
+		// A clustered snapshot is left active by its creation, so release it here too.
+		if ok || (d.clustered && layer.IsSnapshot()) {
+			activated = append(activated, layer)
+		}
+
+		return filepath.Join("/dev", d.lvmPath(vgName, layer.volType, layer.contentType, layer.name)), nil
+	}
+
+	headPath, err := activate(vol)
+	if err != nil {
+		return "", err
+	}
+
+	// An interrupted refresh can leave a head that can't be read, which the copy replaces, so the snapshots tell its place.
+	headBase := ""
+	info, err := Qcow2Info(headPath)
+	if err == nil && own[info.BackingFilename] {
+		if !onlyTip {
+			return info.BackingFilename, nil
+		}
+
+		headBase = info.BackingFilename
+	}
+
+	based := map[string]bool{}
+	for _, layer := range layers {
+		layerPath, err := activate(layer)
+		if err != nil {
+			return "", err
+		}
+
+		info, err := Qcow2Info(layerPath)
+		if err != nil {
+			return "", err
+		}
+
+		based[info.BackingFilename] = true
+	}
+
+	if headBase != "" && !based[headBase] {
+		return headBase, nil
+	}
+
+	// Several separate histories leave the head standalone.
+	tip := ""
+	for path := range own {
+		if based[path] {
+			continue
+		}
+
+		if tip != "" {
+			return "", nil
+		}
+
+		tip = path
+	}
+
+	return tip, nil
 }
 
 // qcow2FixCopiedChain points a copied qcow2 chain at the volume's own snapshots, merging in any layer that wasn't copied.
-func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, op *operations.Operation) error {
+// With keepOwn the volume's snapshots are its own rather than copies, so its head is put back on base, or stands alone.
+func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, keepOwn bool, base string, op *operations.Operation) error {
 	if !IsQcow2Block(vol) {
 		return nil
 	}
@@ -320,6 +437,28 @@ func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, op *operations.Oper
 		info, err := Qcow2Info(layerPath)
 		if err != nil {
 			return err
+		}
+
+		// A snapshot of the same name can hold other data, so the source's data is compared against the base.
+		if keepOwn && layer.name == vol.name {
+			// The copied head can only name one of the source's snapshots.
+			if info.BackingFilename != "" && !slices.ContainsFunc(srcSnapshots, func(snap Volume) bool {
+				return info.BackingFilename == filepath.Join("/dev", d.lvmPath(d.config["lvm.vg_name"], snap.volType, snap.contentType, snap.name))
+			}) {
+				return fmt.Errorf("Unexpected backing file %q for volume %q", info.BackingFilename, layer.name)
+			}
+
+			if base != "" {
+				err = Qcow2RebaseSafe(layerPath, base)
+			} else if info.BackingFilename != "" {
+				err = Qcow2Flatten(layerPath)
+			}
+
+			if err != nil {
+				return err
+			}
+
+			continue
 		}
 
 		// Layers without a backing file or already pointing at our own snapshots are fine.

@@ -1984,6 +1984,9 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 			return err
 		}
 
+		// Without the snapshots, the target's are its own even where a name matches the source's.
+		vol.SetSnapshotsReconciled(snapshots)
+
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, false, op)
 		if err != nil {
 			return err
@@ -2529,6 +2532,9 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 
 		// Until every volume is refreshed, a failure removes the snapshots this refresh adds.
 		reverter.Add(func() { b.removeRefreshedSnapshots(inst, vol, snapshotNames, op) })
+
+		// Only a refresh that brings snapshots reconciled the target's with the source's first.
+		vol.SetSnapshotsReconciled(snapshots)
 
 		err = b.driver.RefreshVolume(vol, srcVol, srcSnapVols, allowInconsistent, op)
 		if err != nil {
