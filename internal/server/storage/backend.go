@@ -11463,7 +11463,11 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 		}
 
 		for _, p := range chainPaths {
-			snapName := diskPathSnapshot[p]
+			snapName, ok := diskPathSnapshot[p]
+			if !ok {
+				return b.qcow2MissingBackingSnapshotError(vol, p, projectName, volName)
+			}
+
 			snapVolName := drivers.GetSnapshotVolumeName(vol.Name(), snapName)
 			snapVol := b.GetVolume(vol.Type(), vol.ContentType(), snapVolName, nil)
 
@@ -11482,6 +11486,37 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 	}
 
 	return backingPaths, nil
+}
+
+// qcow2MissingBackingSnapshotError returns the error for a layer of a qcow2 volume's chain that matches none of its
+// snapshot records. For a VM it names the instance snapshot the layer belongs to, so that it can be deleted.
+func (b *backend) qcow2MissingBackingSnapshotError(vol drivers.Volume, layerPath string, projectName string, volName string) error {
+	missingErr := fmt.Errorf("Layer %q of volume %q belongs to none of its recorded snapshots", layerPath, volName)
+	if vol.Type() != drivers.VolumeTypeVM {
+		return missingErr
+	}
+
+	var snapNames []string
+	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		snapNames, err = tx.GetInstanceSnapshotsNames(ctx, projectName, volName)
+		return err
+	})
+	if err != nil {
+		return missingErr
+	}
+
+	for _, snapName := range snapNames {
+		snapVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snapName, vol.Type()), nil)
+		snapPath, err := b.driver.GetQcow2BackingFilePath(snapVol)
+		if err != nil || snapPath != layerPath {
+			continue
+		}
+
+		return fmt.Errorf("Snapshot %q of volume %q has no storage volume record for its layer %q, if the snapshot is no longer needed delete it and try again", snapName, volName, layerPath)
+	}
+
+	return missingErr
 }
 
 // qcow2CheckRunningChain checks snapshot LVs and the running block-node count.
@@ -11619,6 +11654,16 @@ func (b *backend) qcow2BlockIndexes(vol drivers.Volume, projectName string, volN
 	}
 
 	return indexes, len(chain), nil
+}
+
+// qcow2TransferError adds to the error of a transfer that read a running instance's disk through its QEMU whether the
+// instance has stopped since, as the reads end with it.
+func qcow2TransferError(inst instance.Instance, running bool, err error) error {
+	if !running || inst.IsRunning() {
+		return err
+	}
+
+	return fmt.Errorf("%w (instance %q stopped during the transfer, try again)", err, inst.Name())
 }
 
 // qcow2MigrateVolume migrates QCOW2 volume.
@@ -11768,7 +11813,7 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 		_, err = util.SafeCopy(to, fromPipe)
 		if err != nil {
 			_ = to.Close()
-			return fmt.Errorf("Error copying %q to migration connection: %w", nbdPath, err)
+			return qcow2TransferError(inst, running, fmt.Errorf("Error copying %q to migration connection: %w", nbdPath, err))
 		}
 
 		err = to.Close()
@@ -12207,7 +12252,8 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 	}
 
 	// QEMU is unaware of snapshot names, so block devices are selected by their position in the chain.
-	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, dbVol.Name, inst != nil && inst.IsRunning())
+	running := inst != nil && inst.IsRunning()
+	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, dbVol.Name, running)
 	if err != nil {
 		return err
 	}
@@ -12236,7 +12282,7 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 				err = drivers.BackupVolume(b.driver, snapVol, writer, mountPath, diskPath, prefix)
 				if err != nil {
 					cleanup()
-					return err
+					return qcow2TransferError(inst, running, err)
 				}
 
 				cleanup()
@@ -12259,7 +12305,7 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 		err = drivers.BackupVolume(b.driver, vol, writer, mountPath, diskPath, filepath.Join(basePrefix, drivers.BackupPrefix(vol)))
 		if err != nil {
 			cleanup()
-			return err
+			return qcow2TransferError(inst, running, err)
 		}
 
 		cleanup()
