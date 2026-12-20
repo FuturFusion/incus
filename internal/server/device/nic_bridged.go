@@ -922,7 +922,7 @@ func (d *nicBridged) Add() error {
 	networkVethFillFromVolatile(d.config, d.volatileGet())
 
 	// Rebuild dnsmasq entry if needed and reload.
-	err := d.rebuildDnsmasqEntry()
+	err := d.rebuildDnsmasqEntry(nil)
 	if err != nil {
 		return err
 	}
@@ -1004,7 +1004,7 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 	if ok && d.network.IsManaged() && bridgeNet.UsesDNSMasq() {
 		deviceStaticFileName := dnsmasq.DHCPStaticAllocationPath(d.network.Name(), dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name()))
 		if !util.PathExists(deviceStaticFileName) {
-			err = d.rebuildDnsmasqEntry()
+			err = d.rebuildDnsmasqEntry(nil)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating DHCP static allocation: %w", err)
 			}
@@ -1244,8 +1244,14 @@ func (d *nicBridged) Update(oldDevices deviceConfig.Devices, isRunning bool) err
 		reverter.Add(r)
 	}
 
+	// A running NIC may still need the address selected during filter setup.
+	stoppedConfig := oldConfig
+	if isRunning {
+		stoppedConfig = nil
+	}
+
 	// Rebuild dnsmasq entry if needed and reload.
-	err := d.rebuildDnsmasqEntry()
+	err := d.rebuildDnsmasqEntry(stoppedConfig)
 	if err != nil {
 		return err
 	}
@@ -1396,15 +1402,21 @@ func (d *nicBridged) Remove(cleanupDependencies bool) error {
 }
 
 // rebuildDnsmasqEntry rebuilds the dnsmasq host entry if connected to a managed network and reloads dnsmasq.
-func (d *nicBridged) rebuildDnsmasqEntry() error {
+// When updating a stopped NIC, stoppedConfig is its previous config.
+func (d *nicBridged) rebuildDnsmasqEntry(stoppedConfig deviceConfig.Device) error {
 	// Rebuild dnsmasq config if parent is a managed bridge network using dnsmasq.
 	bridgeNet, ok := d.network.(bridgeNetwork)
-	if !ok || !d.network.IsManaged() || !bridgeNet.UsesDNSMasq() {
+	if !ok || !d.network.IsManaged() {
 		return nil
 	}
 
 	dnsmasq.ConfigMutex.Lock()
 	defer dnsmasq.ConfigMutex.Unlock()
+
+	// Without dnsmasq, don't leave an outdated entry behind for when the network uses it again.
+	if !bridgeNet.UsesDNSMasq() {
+		return dnsmasq.RemoveStaticEntry(d.config["parent"], d.inst.Project().Name, d.inst.Name(), d.Name())
+	}
 
 	ipv4Address := d.config["ipv4.address"]
 	ipv6Address := d.config["ipv6.address"]
@@ -1427,20 +1439,21 @@ func (d *nicBridged) rebuildDnsmasqEntry() error {
 		ipv6Address = ""
 	}
 
-	// If IP filtering is enabled, and no static IP in config, check if there is already a
-	// dynamically assigned static IP in dnsmasq config and write that back out in new config.
-	if (util.IsTrue(d.config["security.ipv4_filtering"]) && ipv4Address == "") || (util.IsTrue(d.config["security.ipv6_filtering"]) && ipv6Address == "") {
+	// Preserve automatic allocations without restoring static addresses removed from a stopped NIC.
+	keepIPv4 := util.IsTrue(d.config["security.ipv4_filtering"]) && d.config["ipv4.address"] == "" && stoppedConfig["ipv4.address"] == "" && d.network.DHCPv4Subnet() != nil
+	keepIPv6 := util.IsTrue(d.config["security.ipv6_filtering"]) && d.config["ipv6.address"] == "" && stoppedConfig["ipv6.address"] == "" && d.network.DHCPv6Subnet() != nil
+	if keepIPv4 || keepIPv6 {
 		deviceStaticFileName := dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name())
 		_, curIPv4, curIPv6, err := dnsmasq.DHCPStaticAllocation(d.config["parent"], deviceStaticFileName)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 
-		if ipv4Address == "" && curIPv4.IP != nil {
+		if keepIPv4 && curIPv4.IP != nil {
 			ipv4Address = curIPv4.IP.String()
 		}
 
-		if ipv6Address == "" && curIPv6.IP != nil {
+		if keepIPv6 && curIPv6.IP != nil {
 			ipv6Address = curIPv6.IP.String()
 		}
 	}

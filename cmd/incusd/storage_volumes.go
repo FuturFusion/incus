@@ -2578,6 +2578,20 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 
 	switch volumeType {
 	case db.StoragePoolVolumeTypeCustom:
+		// Only apply changes during a snapshot restore if a non-nil config is supplied to avoid clearing
+		// the volume's config if only restoring snapshot.
+		updateConfig := req.Config != nil || req.Restore == ""
+
+		// Possibly check if project limits are honored, before a restore changes the volume.
+		if updateConfig {
+			err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return project.AllowVolumeUpdate(tx, projectName, poolName, dbVolume.ID, req, dbVolume.Config)
+			})
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
+
 		// Restore custom volume from snapshot if requested. This should occur first
 		// before applying config changes so that changes are applied to the
 		// restored volume.
@@ -2598,17 +2612,7 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Handle custom volume update requests.
-		// Only apply changes during a snapshot restore if a non-nil config is supplied to avoid clearing
-		// the volume's config if only restoring snapshot.
-		if req.Config != nil || req.Restore == "" {
-			// Possibly check if project limits are honored.
-			err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return project.AllowVolumeUpdate(tx, projectName, poolName, volumeName, req, dbVolume.Config)
-			})
-			if err != nil {
-				return response.SmartError(err)
-			}
-
+		if updateConfig {
 			err = pool.UpdateCustomVolume(projectName, dbVolume.Name, req.Description, req.Config, op)
 			if err != nil {
 				return response.SmartError(err)
@@ -2787,6 +2791,14 @@ func storagePoolVolumePatch(d *Daemon, r *http.Request) response.Response {
 		if !ok {
 			req.Config[k] = v
 		}
+	}
+
+	// Possibly check if project limits are honored.
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowVolumeUpdate(tx, projectName, poolName, dbVolume.ID, req, dbVolume.Config)
+	})
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Use an empty operation for this sync response to pass the requestor

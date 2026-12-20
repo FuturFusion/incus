@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -421,6 +422,11 @@ func restoreRestrictedVolatileConfig(project api.Project, instanceType instancet
 	}
 }
 
+// projectLimitsDisk returns whether the project limits the disk space used on the pool.
+func projectLimitsDisk(project api.Project, poolName string) bool {
+	return project.Config["limits.disk"] != "" || project.Config[projectLimitDiskPool+poolName] != ""
+}
+
 // AllowVolumeCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new custom volume in a project.
 func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, req api.StorageVolumesPost) error {
@@ -441,6 +447,15 @@ func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, 
 	err = checkRestrictedVolumeConfig(tx, info, poolName, req.Config, nil)
 	if err != nil {
 		return err
+	}
+
+	// Reject explicit zero quotas while preserving validation of missing and invalid sizes.
+	// A refresh can apply the size to an existing volume, so it needs one too.
+	if projectLimitsDisk(info.Project, poolName) && (req.Config["size"] != "" || req.Source.Refresh) {
+		size, err := units.ParseByteSizeString(req.Config["size"])
+		if err == nil && size == 0 {
+			return fmt.Errorf("Volumes in project %q need a size because of its disk limits", projectName)
+		}
 	}
 
 	// Add the volume being created.
@@ -1372,7 +1387,7 @@ func AllowVolumeConfig(tx *db.ClusterTx, projectName string, poolName string, co
 
 // AllowVolumeUpdate returns an error if any project-specific limit or
 // restriction is violated when updating an existing custom volume.
-func AllowVolumeUpdate(tx *db.ClusterTx, projectName string, poolName string, volumeName string, req api.StorageVolumePut, currentConfig map[string]string) error {
+func AllowVolumeUpdate(tx *db.ClusterTx, projectName string, poolName string, volumeID int64, req api.StorageVolumePut, currentConfig map[string]string) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -1387,14 +1402,34 @@ func AllowVolumeUpdate(tx *db.ClusterTx, projectName string, poolName string, vo
 		return err
 	}
 
-	// If "limits.disk" is not set, there's nothing to do.
-	if info.Project.Config["limits.disk"] == "" {
+	// If the disk space on the pool isn't limited or the size stays the same, there's nothing to do.
+	if !projectLimitsDisk(info.Project, poolName) || req.Config["size"] == currentConfig["size"] {
 		return nil
 	}
 
-	// Change the volume being updated.
+	newSize, err := units.ParseByteSizeString(req.Config["size"])
+	if err != nil {
+		return err
+	}
+
+	// Without a size, the volume has no quota at all.
+	if newSize <= 0 {
+		return fmt.Errorf("Volumes in project %q need a size because of its disk limits", projectName)
+	}
+
+	currentSize, err := units.ParseByteSizeString(currentConfig["size"])
+	if err != nil {
+		return err
+	}
+
+	// Always allow shrinking, as the project may already exceed a limit.
+	if newSize <= currentSize {
+		return nil
+	}
+
+	// Change the volume being updated. Its name may also exist on other pools and cluster members.
 	for i, volume := range info.Volumes {
-		if volume.Name != volumeName {
+		if volume.ID != volumeID {
 			continue
 		}
 
@@ -1828,7 +1863,7 @@ func getTotalsAcrossProjectEntities(info *projectInfo, keys []string, skipUnset 
 					return nil, fmt.Errorf(`Parse "size" for custom volume %q in project %q: %w`, volume.Name, info.Project.Name, err)
 				}
 
-				totals[key] += limit
+				totals[key] = addLimit(totals[key], limit)
 			}
 		}
 	}
@@ -1840,11 +1875,20 @@ func getTotalsAcrossProjectEntities(info *projectInfo, keys []string, skipUnset 
 		}
 
 		for _, key := range keys {
-			totals[key] += limits[key]
+			totals[key] = addLimit(totals[key], limits[key])
 		}
 	}
 
 	return totals, nil
+}
+
+// addLimit adds an amount to a total, stopping at the highest value rather than wrapping around.
+func addLimit(total int64, amount int64) int64 {
+	if total > 0 && amount > math.MaxInt64-total {
+		return math.MaxInt64
+	}
+
+	return total + amount
 }
 
 // Return the effective instance-level values for the limits with the given keys.
@@ -1915,7 +1959,7 @@ func getInstanceLimits(inst api.Instance, keys []string, skipUnset bool) (map[st
 					return nil, fmt.Errorf("Failed parsing %q for instance %q in project %q", "size.state", inst.Name, inst.Project)
 				}
 
-				limit += sizeStateLimit
+				limit = addLimit(limit, sizeStateLimit)
 			}
 		} else {
 			// Skip processing for 'limits.processes' if the instance type is VM,
