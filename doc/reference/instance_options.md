@@ -94,7 +94,7 @@ See {ref}`instance-options-limits-kernel` for more information.
 Incus supports both increasing and decreasing the memory allocation of virtual machines.
 
 Increasing the memory is done through memory hot plug, effectively adding virtual memory sticks to the VM.
-There is a limit of 16 virtual slots for this, limiting the number of memory increases that can be done without rebooting the VM.
+There is a limit of 8 virtual slots for this, limiting the number of memory increases that can be done without rebooting the VM.
 
 ```{note}
 To avoid high resource usage and compatibility issues with guests, Incus limits memory hotplug to a maximum of 1TiB in clustered environments.

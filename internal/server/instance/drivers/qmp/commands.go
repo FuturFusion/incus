@@ -728,12 +728,13 @@ func (m *Monitor) GetIOThreads() ([]string, error) {
 	return ids, nil
 }
 
-// GetMemorySizeBytes returns the current size of the base memory in bytes.
+// GetMemorySizeBytes returns the total installed memory in bytes, including what was added while running.
 func (m *Monitor) GetMemorySizeBytes() (int64, error) {
 	// Prepare the response.
 	var resp struct {
 		Return struct {
-			BaseMemory int64 `json:"base-memory"`
+			BaseMemory    int64 `json:"base-memory"`
+			PluggedMemory int64 `json:"plugged-memory"`
 		} `json:"return"`
 	}
 
@@ -742,7 +743,7 @@ func (m *Monitor) GetMemorySizeBytes() (int64, error) {
 		return -1, err
 	}
 
-	return resp.Return.BaseMemory, nil
+	return resp.Return.BaseMemory + resp.Return.PluggedMemory, nil
 }
 
 // GetMemoryBalloonSizeBytes returns effective size of the memory in bytes (considering the current balloon size).

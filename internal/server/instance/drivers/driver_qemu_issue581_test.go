@@ -48,6 +48,9 @@ type issue581QEMU struct {
 	devices    map[string]issue581Device
 	adds       []map[string]any // Arguments of each device_add.
 	commands   []string
+
+	// memory answers the commands about the VM's memory when set.
+	memory func(command string, args map[string]any) (result any, handled bool, err error)
 }
 
 // load takes over the devices of a QEMU configuration file.
@@ -147,6 +150,13 @@ func (m *issue581QEMU) reply(command string, args map[string]any) (any, error) {
 	defer m.mu.Unlock()
 
 	m.commands = append(m.commands, command)
+
+	if m.memory != nil {
+		result, handled, err := m.memory(command, args)
+		if handled {
+			return result, err
+		}
+	}
 
 	switch command {
 	case "query-status":

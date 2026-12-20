@@ -9730,12 +9730,12 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 		return err // The VM isn't running as no monitor socket available.
 	}
 
-	baseSizeBytes, err := monitor.GetMemorySizeBytes()
+	installedSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
 		return err
 	}
 
-	baseSizeMB := baseSizeBytes / 1024 / 1024
+	installedSizeMB := installedSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
@@ -9746,7 +9746,7 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 
 	if curSizeMB == newSizeMB {
 		return nil
-	} else if baseSizeMB < newSizeMB {
+	} else if installedSizeMB < newSizeMB {
 		if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
 			return fmt.Errorf("Memory hotplug feature is disabled")
 		}
@@ -9763,7 +9763,7 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 		}
 
 		// Add the memory.
-		err = d.hotplugMemory(monitor, newSizeBytes-curSizeBytes)
+		err = d.hotplugMemory(monitor, newSizeBytes-installedSizeBytes)
 		if err != nil {
 			return err
 		}
