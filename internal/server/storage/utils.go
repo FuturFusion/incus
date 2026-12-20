@@ -1258,15 +1258,16 @@ type ComparableSnapshot struct {
 
 	// Creation date time of the snapshot.
 	CreationDate time.Time
+
+	// Missing marks a target snapshot that has a record but no volume on storage, as a transfer that stopped before
+	// its data arrived leaves it. Such a snapshot is replaced by the source's.
+	Missing bool
 }
 
-// CompareSnapshots returns a list of snapshot indexes (from the associated input slices) to sync from the source
-// and to delete from the target respectively.
-// A snapshot will be added to "to sync from source" slice if it either doesn't exist in the target or its ID or
-// creation date is different to the source. When excludeOlder is true, source snapshots earlier than
-// latest target snapshot are excluded.
-// A snapshot will be added to the "to delete from target" slice if it doesn't exist in the source or its ID or
-// creation date is different to the source.
+// CompareSnapshots returns source indexes to sync and target indexes to delete.
+// Snapshots with matching names are replaced if their IDs or creation dates differ or the target volume is missing.
+// Target-only snapshots are deleted. Source-only snapshots are synced unless excludeOlder is set
+// and they are no newer than the latest matching target snapshot.
 func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []ComparableSnapshot, excludeOlder bool) ([]int, []int) {
 	// Compare source and target.
 	sourceSnapshotsByName := make(map[string]*ComparableSnapshot, len(sourceSnapshots))
@@ -1290,7 +1291,7 @@ func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []Co
 		targetSnapshotsByName[targetSnapshots[targetSnapIndex].Name] = &targetSnapshots[targetSnapIndex]
 
 		sourceSnap, sourceSnapExists := sourceSnapshotsByName[targetSnapshots[targetSnapIndex].Name]
-		if !sourceSnapExists || sourceSnap.CreationDate.Unix() != targetSnapshots[targetSnapIndex].CreationDate.Unix() || sourceSnap.ID != targetSnapshots[targetSnapIndex].ID {
+		if !sourceSnapExists || sourceSnap.CreationDate.Unix() != targetSnapshots[targetSnapIndex].CreationDate.Unix() || sourceSnap.ID != targetSnapshots[targetSnapIndex].ID || targetSnapshots[targetSnapIndex].Missing {
 			deleteFromTarget = append(deleteFromTarget, targetSnapIndex)
 		} else if targetSnapshots[targetSnapIndex].CreationDate.After(latestTargetSnapshotTime) {
 			latestTargetSnapshotTime = targetSnapshots[targetSnapIndex].CreationDate
@@ -1301,12 +1302,100 @@ func CompareSnapshots(sourceSnapshots []ComparableSnapshot, targetSnapshots []Co
 	// then mark it for syncing to target.
 	for sourceSnapIndex := range sourceSnapshots {
 		targetSnap, targetSnapExists := targetSnapshotsByName[sourceSnapshots[sourceSnapIndex].Name]
-		if (!targetSnapExists && (!excludeOlder || sourceSnapshots[sourceSnapIndex].CreationDate.After(latestTargetSnapshotTime))) || (targetSnapExists && (targetSnap.CreationDate.Unix() != sourceSnapshots[sourceSnapIndex].CreationDate.Unix() || targetSnap.ID != sourceSnapshots[sourceSnapIndex].ID)) {
+		if (!targetSnapExists && (!excludeOlder || sourceSnapshots[sourceSnapIndex].CreationDate.After(latestTargetSnapshotTime))) || (targetSnapExists && (targetSnap.CreationDate.Unix() != sourceSnapshots[sourceSnapIndex].CreationDate.Unix() || targetSnap.ID != sourceSnapshots[sourceSnapIndex].ID || targetSnap.Missing)) {
 			syncFromSource = append(syncFromSource, sourceSnapIndex)
 		}
 	}
 
 	return syncFromSource, deleteFromTarget
+}
+
+// MarkMissingSnapshots sets Missing on each target snapshot that the source also has but whose volume isn't on
+// storage, as a transfer that stopped before the snapshot's data arrived leaves it. A target snapshot the source lacks
+// is deleted anyway and isn't checked. One listing of the volume's snapshots covers the usual case; a name the listing
+// lacks is checked on its own. A snapshot that can't be checked counts as present, so neither an incomplete listing nor
+// a failing check marks a snapshot.
+func MarkMissingSnapshots(pool Pool, vol drivers.Volume, sourceSnapshots []ComparableSnapshot, targetSnapshots []ComparableSnapshot, op *operations.Operation) {
+	sourceNames := make(map[string]bool, len(sourceSnapshots))
+	for _, sourceSnap := range sourceSnapshots {
+		sourceNames[sourceSnap.Name] = true
+	}
+
+	var listed map[string]bool
+	for i := range targetSnapshots {
+		snapName := targetSnapshots[i].Name
+		if !sourceNames[snapName] {
+			continue
+		}
+
+		if listed == nil {
+			listed = map[string]bool{}
+
+			// A listing that failed is not used, each name is then checked on its own.
+			names, err := pool.Driver().VolumeSnapshots(vol, op)
+			if err == nil {
+				for _, name := range names {
+					listed[name] = true
+				}
+			} else if !errors.Is(err, drivers.ErrNotSupported) {
+				logger.Warn("Failed listing volume snapshots on storage", logger.Ctx{"pool": pool.Name(), "volume": vol.Name(), "err": err})
+			}
+		}
+
+		if listed[snapName] {
+			continue
+		}
+
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			logger.Warn("Failed constructing snapshot volume", logger.Ctx{"pool": pool.Name(), "volume": vol.Name(), "snapshot": snapName, "err": err})
+			continue
+		}
+
+		exists, err := pool.Driver().HasVolume(snapVol)
+		if err != nil {
+			if !errors.Is(err, drivers.ErrNotSupported) {
+				logger.Warn("Failed checking snapshot volume on storage", logger.Ctx{"pool": pool.Name(), "volume": snapVol.Name(), "err": err})
+			}
+
+			continue
+		}
+
+		if !exists {
+			targetSnapshots[i].Missing = true
+		}
+	}
+}
+
+// MarkMissingInstanceSnapshots marks the target snapshots of an instance refresh whose volume isn't on storage, see MarkMissingSnapshots.
+func MarkMissingInstanceSnapshots(pool Pool, inst instance.Instance, sourceSnapshots []ComparableSnapshot, targetSnapshots []ComparableSnapshot, op *operations.Operation) error {
+	volType, err := InstanceTypeToVolumeType(inst.Type())
+	if err != nil {
+		return err
+	}
+
+	vol := pool.GetVolume(volType, InstanceContentType(inst), project.Instance(inst.Project().Name, inst.Name()), nil)
+	MarkMissingSnapshots(pool, vol, sourceSnapshots, targetSnapshots, op)
+
+	return nil
+}
+
+// MarkMissingCustomSnapshots marks the target snapshots of a custom volume refresh whose volume isn't on storage, see MarkMissingSnapshots.
+func MarkMissingCustomSnapshots(pool Pool, projectName string, volName string, sourceSnapshots []ComparableSnapshot, targetSnapshots []ComparableSnapshot, op *operations.Operation) error {
+	if len(sourceSnapshots) == 0 || len(targetSnapshots) == 0 {
+		return nil
+	}
+
+	// The target's own record names what is on storage, whatever the request says.
+	dbVol, err := VolumeDBGet(pool, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	vol := pool.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(dbVol.ContentType), project.StorageVolume(projectName, volName), dbVol.Config)
+	MarkMissingSnapshots(pool, vol, sourceSnapshots, targetSnapshots, op)
+
+	return nil
 }
 
 // CalculateVolumeSnapshotSize returns the size of a volume snapshot in bytes.

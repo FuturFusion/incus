@@ -451,6 +451,13 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 			})
 		}
 
+		// A snapshot whose data never arrived, as a receive that stopped leaves it, is received again.
+		err = storagePools.MarkMissingCustomSnapshots(pool, projectName, req.Name, sourceSnapshotComparable, targetSnapshotsComparable, op)
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
+
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, c.refreshExcludeOlder)
 

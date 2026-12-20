@@ -13341,6 +13341,15 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			})
 		}
 
+		// A snapshot whose data never arrived, as a receive that stopped leaves it, is received again. The records
+		// of a same-name cluster move are the source's.
+		if args.ClusterMoveSourceName != d.name {
+			err = storagePools.MarkMissingInstanceSnapshots(pool, d, sourceSnapshotComparable, targetSnapshotsComparable, d.op)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, args.RefreshExcludeOlder)
 

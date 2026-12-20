@@ -542,6 +542,17 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				})
 			}
 
+			// A snapshot whose data never arrived, as a refresh that stopped leaves it, is copied again.
+			targetPool, err := storagePools.LoadByInstance(s, inst)
+			if err != nil {
+				return nil, fmt.Errorf("Failed loading instance storage pool: %w", err)
+			}
+
+			err = storagePools.MarkMissingInstanceSnapshots(targetPool, inst, sourceSnapshotComparable, targetSnapshotsComparable, op)
+			if err != nil {
+				return nil, err
+			}
+
 			syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, opts.refreshExcludeOlder)
 
 			// Refuse what the dependent volume refreshes would refuse before deleting anything.

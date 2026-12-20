@@ -1913,6 +1913,12 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 			})
 		}
 
+		// A snapshot whose data never arrived, as a refresh that stopped leaves it, is copied again.
+		err = MarkMissingCustomSnapshots(b, projectName, volName, sourceSnapshotComparable, targetSnapshotsComparable, op)
+		if err != nil {
+			return err
+		}
+
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, excludeOlder)
 
 		// Delete extra snapshots first.
@@ -5029,7 +5035,17 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 		}
 
 		parentVol := b.GetVolume(volType, contentType, parentStorageName, parentDBVol.Config)
-		err = drivers.Qcow2DeleteConfigSnapshot(parentVol.NewVMBlockFilesystemVolume(), fsVol, op)
+		parentFSVol := parentVol.NewVMBlockFilesystemVolume()
+
+		// Hold the parent's config volume at its own path, so that a mount a stopped operation left there is used
+		// rather than failing the deactivation; its release is best effort, as in MountWithSnapshotsTask.
+		err = b.driver.MountVolume(parentFSVol, op)
+		if err != nil {
+			return err
+		}
+
+		err = drivers.Qcow2DeleteConfigSnapshot(parentFSVol, fsVol, op)
+		_, _ = b.driver.UnmountVolume(parentFSVol, false, op)
 		if err != nil {
 			return err
 		}
