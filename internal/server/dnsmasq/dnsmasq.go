@@ -50,7 +50,7 @@ func UpdateStaticEntry(network string, projectName string, instanceName string, 
 	}
 
 	if line == hwaddr {
-		return nil
+		return RemoveStaticEntry(network, projectName, instanceName, deviceName)
 	}
 
 	deviceStaticFileName := StaticAllocationFileName(projectName, instanceName, deviceName)

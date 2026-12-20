@@ -137,6 +137,29 @@ func UsedByInstanceDevices(s *state.State, networkProjectName string, networkNam
 	return nil
 }
 
+// UsedByDevices runs the supplied usageFunc for each of the instance's supplied NIC devices using the network.
+func UsedByDevices(inst instance.Instance, devices deviceConfig.Devices, networkProjectName string, networkName string, networkType string, usageFunc func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error) error {
+	// Skip instances who's effective network project doesn't match this Network's project.
+	p := inst.Project()
+	if project.NetworkProjectForNameFromRecord(&p, networkName) != networkProjectName {
+		return nil
+	}
+
+	args := db.InstanceArgs{ID: inst.ID(), Project: p.Name, Name: inst.Name(), Config: inst.LocalConfig()}
+	for devName, devConfig := range devices {
+		if !isInUseByDevice(networkName, networkType, devConfig) {
+			continue
+		}
+
+		err := usageFunc(args, devName, devConfig)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // UsedBy returns list of API resources using network. Accepts firstOnly argument to indicate that only the first
 // resource using network should be returned. This can help to quickly check if the network is in use.
 func UsedBy(s *state.State, networkProjectName string, networkID int64, networkName string, networkType string, firstOnly bool) ([]string, error) {

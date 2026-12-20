@@ -550,7 +550,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 		// Check there isn't another NIC with any of the same addresses specified on the same network.
 		// Can only validate this when the instance is supplied (and not doing profile validation).
-		err := d.checkAddressConflict()
+		err := d.checkAddressConflict(d.inst.ExpandedDevices())
 		if err != nil {
 			return err
 		}
@@ -727,25 +727,26 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 // checkAddressConflict checks for conflicting IP/MAC addresses on another NIC connected to same network.
 // Can only validate this when the instance is supplied (and not doing profile validation).
+// Takes our own instance's NICs from ourDevices, as an update validates its devices before storing them.
 // Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
-func (d *nicOVN) checkAddressConflict() error {
+func (d *nicOVN) checkAddressConflict(ourDevices deviceConfig.Devices) error {
 	ourNICIPs := make(map[string]net.IP, 2)
 	ourNICIPs["ipv4.address"] = net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
 	ourNICIPs["ipv6.address"] = net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
 
-	// Shortcut when no IP needs to be assigned.
-	if ourNICIPs["ipv4.address"] == nil && ourNICIPs["ipv6.address"] == nil {
-		return nil
-	}
-
 	ourNICMAC, _ := net.ParseMAC(d.configOrVolatile("hwaddr"))
+	ourNICStatic := ourNICIPs["ipv4.address"] != nil || ourNICIPs["ipv6.address"] != nil
 
-	// Check if any instance devices use this network.
-	return network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+	checkNIC := func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 		// Skip our own device. This avoids triggering duplicate device errors during
 		// updates or when making temporary copies of our instance during migrations.
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
 		if sameLogicalInstance && d.Name() == nicName {
+			return nil
+		}
+
+		// NICs can only conflict when an IP needs to be assigned to one of them.
+		if !ourNICStatic && net.ParseIP(nicAddressIP(nicConfig["ipv4.address"])) == nil && net.ParseIP(nicAddressIP(nicConfig["ipv6.address"])) == nil {
 			return nil
 		}
 
@@ -784,7 +785,23 @@ func (d *nicOVN) checkAddressConflict() error {
 		}
 
 		return nil
-	})
+	}
+
+	// Check if any other instance's devices use this network, unless no IP needs to be assigned.
+	if ourNICStatic {
+		err := network.UsedByInstanceDevices(d.state, d.network.Project(), d.network.Name(), d.network.Type(), func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+			if inst.ID == d.inst.ID() {
+				return nil
+			}
+
+			return checkNIC(inst, nicName, nicConfig)
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	return network.UsedByDevices(d.inst, ourDevices, d.network.Project(), d.network.Name(), d.network.Type(), checkNIC)
 }
 
 // portSharedWithOtherRecord checks if another record of the same logical instance, such as a temporary migration copy, uses this NIC's port.
@@ -1600,7 +1617,14 @@ func (d *nicOVN) Remove(cleanupDependencies bool) error {
 		}
 	}
 
-	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict() != nil)
+	// Of our own NICs, only one with the same IPv4 address needs the DHCP reservation to stay.
+	ourIPv4 := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	ourDevices := d.inst.ExpandedDevices().Clone()
+	maps.DeleteFunc(ourDevices, func(_ string, dev deviceConfig.Device) bool {
+		return ourIPv4 == nil || !ourIPv4.Equal(net.ParseIP(nicAddressIP(dev["ipv4.address"])))
+	})
+
+	return d.network.InstanceDevicePortRemove(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config), d.checkAddressConflict(ourDevices) != nil)
 }
 
 // State gets the state of an OVN NIC by querying the OVN Northbound logical switch port record.

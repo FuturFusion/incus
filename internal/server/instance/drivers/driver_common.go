@@ -631,18 +631,28 @@ func (d *common) deviceVolatileKeys(devName string) []string {
 	return keys
 }
 
+// deviceTypeChanged returns whether the device type or NIC type differs between the two configs.
+func (d *common) deviceTypeChanged(oldConfig, newConfig deviceConfig.Device) (bool, error) {
+	newNICType, err := nictype.NICType(d.state, d.project.Name, newConfig)
+	if err != nil {
+		return false, err
+	}
+
+	oldNICType, err := nictype.NICType(d.state, d.project.Name, oldConfig)
+	if err != nil {
+		return false, err
+	}
+
+	return newConfig["type"] != oldConfig["type"] || newNICType != oldNICType, nil
+}
+
 // deviceVolatileReset resets a device's volatile data when its removed or updated in such a way
 // that it is removed then added immediately afterwards.
 func (d *common) deviceVolatileReset(devName string, oldConfig, newConfig deviceConfig.Device) error {
 	volatileClear := make(map[string]string)
 	devicePrefix := fmt.Sprintf("volatile.%s.", devName)
 
-	newNICType, err := nictype.NICType(d.state, d.project.Name, newConfig)
-	if err != nil {
-		return err
-	}
-
-	oldNICType, err := nictype.NICType(d.state, d.project.Name, oldConfig)
+	typeChanged, err := d.deviceTypeChanged(oldConfig, newConfig)
 	if err != nil {
 		return err
 	}
@@ -650,7 +660,7 @@ func (d *common) deviceVolatileReset(devName string, oldConfig, newConfig device
 	// If the device type has changed, remove all old volatile keys.
 	// This will occur if the newConfig is empty (i.e the device is actually being removed) or
 	// if the device type is being changed but keeping the same name.
-	if newConfig["type"] != oldConfig["type"] || newNICType != oldNICType {
+	if typeChanged {
 		for _, k := range d.deviceVolatileKeys(devName) {
 			volatileClear[k] = ""
 		}
@@ -1408,6 +1418,28 @@ func (d *common) deviceLoad(inst instance.Instance, deviceName string, rawConfig
 	return dev, err
 }
 
+// deviceValidate validates the new config of a device before the old one is removed.
+// Unlike deviceLoad it doesn't generate missing NIC details. Returns a nil device if the type is unsupported.
+func (d *common) deviceValidate(inst instance.Instance, deviceName string, oldConfig, newConfig deviceConfig.Device) (device.Device, error) {
+	typeChanged, err := d.deviceTypeChanged(oldConfig, newConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	// A replaced device that changes type loses its volatile keys when it's removed.
+	volatileGet := d.deviceVolatileGetFunc(deviceName)
+	if oldConfig != nil && typeChanged {
+		volatileGet = func() map[string]string { return map[string]string{} }
+	}
+
+	dev, err := device.New(inst, d.state, deviceName, newConfig.Clone(), false, volatileGet, d.deviceVolatileSetFunc(deviceName))
+	if errors.Is(err, device.ErrUnsupportedDevType) {
+		return nil, nil
+	}
+
+	return dev, err
+}
+
 // deviceAdd loads a new device and calls its Add() function.
 func (d *common) deviceAdd(dev device.Device, instanceRunning bool) error {
 	l := d.logger.AddContext(logger.Ctx{"device": dev.Name(), "type": dev.Config()["type"]})
@@ -1542,6 +1574,27 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		}
 	}
 
+	// Validate the new config of all devices first, so that a refused update leaves the devices as they were.
+	if userRequested {
+		for _, entry := range addDevices.Sorted() {
+			dev, err := d.deviceValidate(inst, entry.Name, removeDevices[entry.Name], entry.Config)
+			if err != nil {
+				return nil, kept, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
+			}
+
+			if dev != nil && instanceRunning && !dev.CanHotPlug() {
+				return nil, kept, fmt.Errorf("Failed to add device %q: Device cannot be added when instance is running", entry.Name)
+			}
+		}
+
+		for _, entry := range updateDevices.Sorted() {
+			_, err := d.deviceValidate(inst, entry.Name, oldExpandedDevices[entry.Name], entry.Config)
+			if err != nil {
+				return nil, kept, fmt.Errorf("Failed update validation for device %q: %w", entry.Name, err)
+			}
+		}
+	}
+
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
@@ -1552,7 +1605,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			}
 
 			// Just log an error, but still allow the device to be removed if usable device returned.
-			l.Error("Failed remove validation for device", logger.Ctx{"err": err})
+			// A conflict with the NIC that replaces it is expected.
+			if !api.StatusErrorCheck(err, http.StatusConflict) {
+				l.Error("Failed remove validation for device", logger.Ctx{"err": err})
+			}
 		}
 
 		// If a device was returned from deviceLoad even if validation fails, then try to stop and remove.
@@ -1623,8 +1679,11 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			}
 
 			if userRequested {
-				// Clear any volatile key that could have been set during validation.
-				_ = d.deviceVolatileReset(entry.Name, entry.Config, nil)
+				// Clear any volatile key that could have been set during validation, but keep those of a replaced device.
+				_, replaced := removeDevices[entry.Name]
+				if !replaced {
+					_ = d.deviceVolatileReset(entry.Name, entry.Config, nil)
+				}
 
 				return nil, kept, fmt.Errorf("Failed add validation for device %q: %w", entry.Name, err)
 			}

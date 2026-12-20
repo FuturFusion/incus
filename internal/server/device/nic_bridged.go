@@ -821,17 +821,14 @@ func (d *nicBridged) checkAddressConflict() error {
 		return err
 	}
 
-	if len(candidateIDs) == 0 {
-		return nil
-	}
-
 	filters := make([]cluster.InstanceFilter, 0, len(candidateIDs))
 	for _, id := range candidateIDs {
-		filters = append(filters, cluster.InstanceFilter{ID: &id})
+		if id != d.inst.ID() {
+			filters = append(filters, cluster.InstanceFilter{ID: &id})
+		}
 	}
 
-	// Bridge networks are always in the default project.
-	return network.UsedByInstanceDevices(d.state, api.ProjectDefaultName, networkName, "bridge", func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
+	checkNIC := func(inst db.InstanceArgs, nicName string, nicConfig map[string]string) error {
 		// Skip our own device. This avoids triggering duplicate device errors during
 		// updates or when making temporary copies of our instance during migrations.
 		sameLogicalInstance := instance.IsSameLogicalInstance(d.inst, &inst)
@@ -882,7 +879,18 @@ func (d *nicBridged) checkAddressConflict() error {
 		}
 
 		return nil
-	}, filters...)
+	}
+
+	// Bridge networks are always in the default project.
+	if len(filters) > 0 {
+		err = network.UsedByInstanceDevices(d.state, api.ProjectDefaultName, networkName, "bridge", checkNIC, filters...)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Our own NICs come from memory, as an update validates its devices before storing them.
+	return network.UsedByDevices(d.inst, d.inst.ExpandedDevices(), api.ProjectDefaultName, networkName, "bridge", checkNIC)
 }
 
 // validateEnvironment checks the runtime environment for correctness.
