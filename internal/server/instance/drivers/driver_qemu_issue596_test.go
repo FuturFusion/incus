@@ -162,6 +162,10 @@ func TestIssue596DeleteSnapshotRetry(t *testing.T) {
 			reopened := bug107Commands(model.commands, "blockdev-reopen")
 			require.Len(t, reopened, reopens+1, "The merge must be written out, and nothing else is left to repair")
 			require.Equal(t, snap, reopened[reopens].Arguments.Options[0]["node-name"])
+			if tt.index > 0 {
+				require.Equal(t, nodes[tt.index-1], reopened[reopens].Arguments.Options[0]["backing"], "The flush must keep the chain below")
+			}
+
 			require.NotContains(t, model.nodes, child)
 			require.Equal(t, snap, model.nodes[above].backing)
 		})

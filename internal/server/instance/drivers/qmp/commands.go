@@ -2130,6 +2130,27 @@ func (m *Monitor) BlockDevMirror(deviceNodeName string, targetNodeName string) e
 	return nil
 }
 
+// BlockJob describes a block job, which QEMU lists until it's dismissed when it was started to be kept.
+type BlockJob struct {
+	ID     string `json:"device"`
+	Type   string `json:"type"`
+	Status string `json:"status"`
+}
+
+// QueryBlockJobs returns the current block jobs.
+func (m *Monitor) QueryBlockJobs() ([]BlockJob, error) {
+	var resp struct {
+		Return []BlockJob `json:"return"`
+	}
+
+	err := m.Run("query-block-jobs", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	return resp.Return, nil
+}
+
 // BlockJobCancel cancels an ongoing block job.
 func (m *Monitor) BlockJobCancel(deviceNodeName string) error {
 	var args struct {

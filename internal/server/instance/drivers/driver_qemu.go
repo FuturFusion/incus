@@ -1196,7 +1196,7 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 	// Save the console log from ring buffer before the instance is shutdown. Must be run prior to creating the operation lock.
 	_, err := d.ConsoleLog()
 	if err != nil {
-		return err
+		d.logger.Warn("Failed retrieving console log before shutdown", logger.Ctx{"err": err})
 	}
 
 	// Setup a new operation.
@@ -1878,6 +1878,16 @@ const (
 // startStateTransfer runs start, retrying while QEMU refuses it because the running guest has an agent 9p share mounted.
 func (d *qemu) startStateTransfer(monitor *qmp.Monitor, wait time.Duration, spacing time.Duration, start func() error) error {
 	var firstRefusal, deadline time.Time
+
+	// QEMU can't hand a disk over while a layer is being merged into the one below, and may crash trying.
+	jobs, err := monitor.QueryBlockJobs()
+	if err != nil {
+		return fmt.Errorf("Failed checking for snapshot merges before the state transfer: %w", err)
+	}
+
+	if slices.ContainsFunc(jobs, func(job qmp.BlockJob) bool { return job.Type == "commit" && job.Status != "concluded" }) {
+		return errors.New("The instance's state can't be transferred while a deleted snapshot is being merged, retry once its deletion is done")
+	}
 
 	// A guest that doesn't run can't unmount the share.
 	running := func() bool {
@@ -15873,32 +15883,30 @@ func (d *qemu) ConsoleLog() (string, error) {
 	}
 
 	// If we got data back, append it to the log file for this instance.
+	// Reading it emptied the ring buffer, so what can't be saved is at least returned.
+	path := d.ConsoleBufferLogPath()
 	if logString != "" {
-		logFile, err := os.OpenFile(d.ConsoleBufferLogPath(), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
-		if err != nil {
-			return "", err
+		logFile, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+		if err == nil {
+			defer logger.WarnOnError(logFile.Close, "Failed to close log file")
+
+			var saved int
+			saved, err = logFile.WriteString(logString)
+			logString = logString[saved:]
 		}
 
-		defer logger.WarnOnError(logFile.Close, "Failed to close log file")
-
-		_, err = logFile.WriteString(logString)
 		if err != nil {
-			return "", err
+			d.logger.Warn("Failed saving console log", logger.Ctx{"path": path, "err": err})
 		}
 	}
 
-	// Read and return the complete log for this instance.
-	fullLog, err := os.ReadFile(d.ConsoleBufferLogPath())
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			// If there's no log file yet, such as right at VM creation, return an empty string.
-			return "", nil
-		}
-
+	// Read and return the complete log for this instance, there may be no file yet, such as right at VM creation.
+	fullLog, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
 
-	return string(fullLog), nil
+	return string(fullLog) + logString, nil
 }
 
 // consoleSwapRBWithSocket swaps the qemu backend for the instance's console to a unix socket.
@@ -16075,6 +16083,15 @@ func (d *qemu) attachQcow2Overlay(monitor *qmp.Monitor, devPath string, devNode 
 	nextOverlayName := qcow2OverlayName(devNode, overlayNodeIndex+1)
 
 	currentRootNode := blockDevs[len(blockDevs)-1]
+
+	mergedInto, err := d.settleLeftMerge(monitor, devNode, blockDevs)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	if mergedInto != "" {
+		return "", "", nil, errors.New("Snapshot not created as the deletion of the newest snapshot is unfinished, retry that one first")
+	}
 
 	// Open the overlay with the same caching as the layer it goes on top of.
 	protocol, err := monitor.GetBlockNodeProtocol(currentRootNode)
@@ -16580,6 +16597,48 @@ func ephemeralSnapshotNames(nodeName string) []string {
 	return []string{ephemeralSnapshotName(nodeName), nodeName + "_snap"}
 }
 
+// completedMerge returns the layer a completed merge of the top layer moved the guest to, or nothing while the guest isn't on a lower layer.
+func (d *qemu) completedMerge(monitor *qmp.Monitor, blockDevs []string) (string, error) {
+	nodes, err := monitor.QueryBlockNodes()
+	if err != nil {
+		return "", fmt.Errorf("Failed checking which layer the disk is on: %w", err)
+	}
+
+	if slices.Contains(nodes, blockDevs[len(blockDevs)-1]) {
+		return "", nil
+	}
+
+	for _, blockDev := range blockDevs {
+		if slices.Contains(nodes, blockDev) {
+			return blockDev, nil
+		}
+	}
+
+	return "", nil
+}
+
+// settleLeftMerge ends a merge of a disk's layers that an earlier snapshot deletion gave up on, as QEMU refuses to change the disk until then.
+// It returns the layer the guest is on if that merge completed all the same, see completedMerge.
+// The caller must hold the lock on the volume's snapshots, so that nothing waits for that merge anymore.
+func (d *qemu) settleLeftMerge(monitor *qmp.Monitor, diskNode string, blockDevs []string) (string, error) {
+	topNode := blockDevs[len(blockDevs)-1]
+
+	jobs, err := monitor.QueryBlockJobs()
+	if err != nil {
+		return "", fmt.Errorf("Failed checking for an unfinished snapshot merge: %w", err)
+	}
+
+	// Legacy layer names can collide with another disk, whose merge isn't ours to end.
+	foreign := topNode != diskNode && slices.Contains(d.diskBlockNodes(), topNode)
+	if !foreign && slices.ContainsFunc(jobs, func(job qmp.BlockJob) bool { return job.ID == topNode }) {
+		// The layers keep their data, and a merge cancelled halfway reports that as its error.
+		err = monitor.BlockJobCancelWait(topNode)
+		d.logger.Warn("Ended the merge of an earlier snapshot deletion", logger.Ctx{"node": topNode, "result": err})
+	}
+
+	return d.completedMerge(monitor, blockDevs)
+}
+
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance.
 // backingFilename is the path of the next snapshot, which the merged layer takes over, or empty when there is none.
 // On error the caller must keep the next layer, which may still hold the only complete copy of its data.
@@ -16613,6 +16672,15 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		return errors.New("Snapshot not deleted as the running disk gained a newer layer, retry the deletion")
 	}
 
+	mergedInto, err := d.settleLeftMerge(monitor, devName, blockDevs)
+	if err != nil {
+		return err
+	}
+
+	if mergedInto != "" && (!active || mergedInto != snapDevName) {
+		return errors.New("Snapshot not deleted as the deletion of the newest snapshot is unfinished, retry that one first")
+	}
+
 	var backing any
 	if snapshotIndex > 0 {
 		backing = blockDevs[snapshotIndex-1]
@@ -16635,7 +16703,7 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		return errors.New("Snapshot not deleted as the deletion of the next snapshot is unfinished, retry that one first")
 	}
 
-	merged := !active && backings[snapChildDevName] == snapDevName && backings[blockDevs[snapshotIndex+2]] == snapDevName
+	merged := mergedInto != "" || (!active && backings[snapChildDevName] == snapDevName && backings[blockDevs[snapshotIndex+2]] == snapDevName)
 	if !merged {
 		// Snapshotting the disk may have left the commit base refusing writes.
 		err = d.repairBitmaps(monitor, snapDevName, backing)
@@ -16654,8 +16722,20 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 
 		err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, backingFilename)
 		if err != nil {
-			d.removeBitmaps(monitor, snapDevName, carried)
-			return err
+			// QEMU may go on with a merge that failed for Incus. It works in order, so even a silent one gets to this before anything else.
+			errCancel := monitor.BlockJobCancelWait(rootDevName)
+			if errCancel != nil {
+				d.logger.Debug("Failed cancelling snapshot merge", logger.Ctx{"node": rootDevName, "err": errCancel})
+			}
+
+			// The guest has left the top if the merge completed after all, so only the cleanup is left then.
+			mergedInto, errCompleted := d.completedMerge(monitor, blockDevs)
+			if errCompleted != nil || !active || mergedInto != snapDevName {
+				d.removeBitmaps(monitor, snapDevName, carried)
+				return err
+			}
+
+			d.logger.Warn("Snapshot merge completed although it failed for Incus, finishing the deletion", logger.Ctx{"node": snapDevName, "err": err})
 		}
 	}
 

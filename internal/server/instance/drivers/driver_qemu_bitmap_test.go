@@ -178,8 +178,25 @@ type bug107Job struct {
 	status string
 	ready  bool
 	err    string
+
+	completing bool // Told to complete, but the guest still writes faster than the job copies.
+	merged     bool // Completed, which moved whatever was on the top to the base.
+
 	backup bool   // A copy-before-write backup job, its target stays in use until it ends.
 	filter string // The node name of a backup job's copy-before-write filter.
+}
+
+// kind returns the job's type as QEMU reports it.
+func (j *bug107Job) kind() string {
+	if j.backup {
+		return "backup"
+	}
+
+	if j.top == "" {
+		return "mirror"
+	}
+
+	return "commit"
 }
 
 // bug107Monitor models the supplied QEMU measurements M1 through M7.
@@ -198,6 +215,9 @@ type bug107Monitor struct {
 	cbwErrorRefused      string // The device whose backup action QEMU 10.0 refuses for its on-cbw-error (issue 469).
 	status               string
 	fail                 map[string]error
+	lost                 map[string]error // Answered with an error instead of the result of the command, which QEMU ran.
+	console              string           // Console output nobody read yet.
+	busyGuest            bool             // The guest writes faster than a commit copies, so one told to complete does that later.
 	quit                 chan struct{}
 	noChildren           bool // QEMU before 10.1 does not report the children of a node.
 	beforeReply          func(bug107Command) bool
@@ -350,6 +370,10 @@ func (m *bug107Monitor) serve(conn net.Conn) error {
 		m.mu.Lock()
 		m.commands = append(m.commands, command)
 		result, commandErr := m.handle(command)
+		if commandErr == nil {
+			commandErr = m.lost[command.Execute]
+		}
+
 		beforeReply := m.beforeReply
 		m.mu.Unlock()
 
@@ -471,6 +495,12 @@ func (m *bug107Monitor) redirect(nodeName string, overlayName string) error {
 
 	if overlay.backing != "" || slices.Contains(slices.Collect(maps.Values(m.devices)), overlayName) {
 		return errors.New("The overlay is already in use")
+	}
+
+	// A commit keeps the top of its disk busy until it's dismissed, except once the guest left that top.
+	job := m.jobs[nodeName]
+	if job != nil && job.kind() == "commit" && (!job.merged || job.top != nodeName) {
+		return fmt.Errorf("Node '%s' is busy: block device is in use by block job: commit", nodeName)
 	}
 
 	overlay.backing = nodeName
@@ -721,6 +751,8 @@ func (m *bug107Monitor) inChain(top string, name string) bool {
 }
 
 func (m *bug107Monitor) finish(job *bug107Job) {
+	job.merged = true
+
 	for device, node := range m.devices {
 		if node == job.top {
 			m.devices[device] = job.base
@@ -962,7 +994,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		m.addDisk(args.NodeName, "file")
 		return map[string]any{}, nil
 	case "ringbuf-read":
-		return "", nil
+		if args.Device != "console" {
+			return "", nil
+		}
+
+		text := m.console
+		m.console = ""
+		return text, nil
 	case "query-chardev":
 		return []map[string]any{{"label": "console", "filename": "ringbuf"}}, nil
 	case "query-status":
@@ -1137,12 +1175,41 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		m.jobs[args.JobID] = &bug107Job{status: "ready", ready: true}
 		return map[string]any{}, nil
 	case "block-job-cancel":
-		delete(m.jobs, args.Device)
+		job := m.jobs[args.Device]
+		if job == nil {
+			return nil, &bug107QMPError{class: "DeviceNotActive", desc: fmt.Sprintf("Block job '%s' not found", args.Device)}
+		}
+
+		if job.kind() != "commit" {
+			delete(m.jobs, args.Device)
+			return map[string]any{}, nil
+		}
+
+		if job.status == "concluded" {
+			return nil, fmt.Errorf("Job '%s' in state 'concluded' cannot accept command verb 'cancel'", args.Device)
+		}
+
+		// A commit told to complete before still does that, and only one that isn't ready yet ends with an error.
+		if job.completing {
+			m.finish(job)
+		} else if !job.ready {
+			job.err = "Operation canceled"
+		}
+
+		job.status = "concluded"
+		job.ready = false
 		return map[string]any{}, nil
 	case "block-commit":
 		top := args.Top
 		if top == "" {
 			top = args.Device
+		}
+
+		job := m.jobs[args.JobID]
+		if job != nil && job.status == "concluded" {
+			return nil, fmt.Errorf("Job ID '%s' already in use", args.JobID)
+		} else if job != nil {
+			return nil, errors.New("Need a root block node")
 		}
 
 		// A merged layer is kept by name, but has left the chain of the disk.
@@ -1176,7 +1243,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			node.damaged = false
 		}
 
-		job := &bug107Job{top: top, base: base, status: "concluded"}
+		job = &bug107Job{top: top, base: base, status: "concluded"}
 		if node.damaged {
 			job.err = "Operation not permitted"
 		} else if top == args.Device {
@@ -1195,6 +1262,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		for id, job := range m.jobs {
 			result = append(result, map[string]any{
 				"device": id,
+				"type":   job.kind(),
 				"status": job.status,
 				"ready":  job.ready,
 				"error":  job.err,
@@ -1204,6 +1272,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		return result, nil
 	case "job-complete":
 		job := m.jobs[args.ID]
+		if m.busyGuest {
+			job.completing = true
+			return map[string]any{}, nil
+		}
+
 		job.status = "concluded"
 		job.ready = false
 		m.finish(job)
@@ -1221,6 +1294,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		// A running backup job keeps its target in use.
 		for _, job := range m.jobs {
 			if job.backup && job.top == args.NodeName {
+				return nil, fmt.Errorf("Node %s is in use", args.NodeName)
+			}
+
+			// So does a commit that nobody dismissed with the layer it merged.
+			if job.kind() == "commit" && job.top == args.NodeName {
 				return nil, fmt.Errorf("Node %s is in use", args.NodeName)
 			}
 		}

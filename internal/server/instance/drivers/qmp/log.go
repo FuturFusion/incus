@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"os"
 	"sync"
+
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type qmpLog struct {
 	logFile string
 	log     *os.File
+	failed  bool // Whether the last write failed, so that a full file system is reported once and not for every line.
 	mu      sync.Mutex
 }
 
@@ -59,7 +62,14 @@ func (ql *qmpLog) Write(p []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	return ql.log.Write(p)
+	n, err = ql.log.Write(p)
+	if err != nil && !ql.failed {
+		logger.Warn("Failed writing QMP log", logger.Ctx{"path": ql.logFile, "err": err})
+	}
+
+	ql.failed = err != nil
+
+	return n, err
 }
 
 // Close closes the log and wait the channel clean.

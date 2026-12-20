@@ -296,12 +296,9 @@ func (m *Monitor) RunJSON(request []byte, resp any, logCommand bool, id uint32) 
 		return ErrMonitorDisconnect
 	}
 
-	var err error
+	// The log reports its own failures, they say nothing about the command.
 	if logCommand && m.qmp.log != nil {
-		_, err = fmt.Fprintf(m.qmp.log, "[%s] QUERY: %s\n", time.Now().Format(time.RFC3339), request)
-		if err != nil {
-			return err
-		}
+		_, _ = fmt.Fprintf(m.qmp.log, "[%s] QUERY: %s\n", time.Now().Format(time.RFC3339), request)
 	}
 
 	out, err := m.qmp.run(request, id)
@@ -327,10 +324,7 @@ func (m *Monitor) RunJSON(request []byte, resp any, logCommand bool, id uint32) 
 	}
 
 	if logCommand && m.qmp.log != nil {
-		_, err = fmt.Fprintf(m.qmp.log, "[%s] REPLY: %s\n\n", time.Now().Format(time.RFC3339), out)
-		if err != nil {
-			return err
-		}
+		_, _ = fmt.Fprintf(m.qmp.log, "[%s] REPLY: %s\n\n", time.Now().Format(time.RFC3339), out)
 	}
 
 	// Decode the response if needed.
@@ -413,7 +407,8 @@ func Connect(path string, serialCharDev string, eventHandler func(name string, d
 	if logFile != "" && util.PathExists(filepath.Dir(logFile)) {
 		qlog, err := newQmpLog(logFile)
 		if err != nil {
-			return nil, err
+			// A running VM has to stay manageable without its log.
+			logger.Warn("Failed opening QMP log", logger.Ctx{"path": logFile, "err": err})
 		}
 
 		qmpConn.log = qlog
