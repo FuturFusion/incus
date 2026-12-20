@@ -136,7 +136,12 @@ func TestIssue160ExportAllDisksAfterSnapshotDelete(t *testing.T) {
 				}
 			}
 
-			err := d.DeleteQcow2Snapshot(tt.disk, 0, "")
+			backingFilename := ""
+			if tt.started && tt.running {
+				backingFilename = "backing.qcow2"
+			}
+
+			err := d.DeleteQcow2Snapshot(tt.disk, 0, backingFilename)
 			if err != nil {
 				t.Fatal(err)
 			}

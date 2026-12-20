@@ -11087,7 +11087,7 @@ func (d *qemu) commitEphemeralSnapshot(monitor *qmp.Monitor, diskName string, ov
 		}
 
 		// Without a base QEMU would merge into the deepest node, collapsing the disk's snapshot layers.
-		err = monitor.BlockCommit(overlayNode, "", baseNode)
+		err = monitor.BlockCommit(overlayNode, "", baseNode, "")
 		if err == nil {
 			break
 		}
@@ -11618,7 +11618,7 @@ func (d *qemu) sendMigrationSnapshot(ctx context.Context, diskName string, files
 		}
 
 		// Merge snapshot back to the source disk so we don't lose the writes.
-		err = monitor.BlockCommit(snapshotDiskName, "", baseNode)
+		err = monitor.BlockCommit(snapshotDiskName, "", baseNode, "")
 		if err != nil {
 			return fmt.Errorf("Failed merging migration storage snapshot: %w", err)
 		}
@@ -16024,7 +16024,7 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 		}
 
 		if err == nil {
-			err = monitor.BlockCommit(nextOverlayName, "", currentRootNode)
+			err = monitor.BlockCommit(nextOverlayName, "", currentRootNode, "")
 		}
 
 		if err != nil {
@@ -16404,6 +16404,7 @@ func ephemeralSnapshotNames(nodeName string) []string {
 }
 
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance.
+// backingFilename is the path of the next snapshot, which the merged layer takes over, or empty when there is none.
 func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
 	monitor, err := d.qmpConnect()
 	if err != nil {
@@ -16428,6 +16429,11 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 	snapChildDevName := blockDevs[snapshotIndex+1]
 	snapDevName := blockDevs[snapshotIndex]
 
+	// A snapshot created since the caller listed them adds a layer it gave no path for.
+	if snapChildDevName != rootDevName && backingFilename == "" {
+		return errors.New("Snapshot not deleted as the running disk gained a newer layer, retry the deletion")
+	}
+
 	var backing any
 	if snapshotIndex > 0 {
 		backing = blockDevs[snapshotIndex-1]
@@ -16448,7 +16454,7 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		}
 	}
 
-	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName)
+	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, backingFilename)
 	if err != nil {
 		d.removeBitmaps(monitor, snapDevName, carried)
 		return err
@@ -16477,20 +16483,6 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 	if err != nil {
 		d.logger.Error("Remove fd from fd set", logger.Ctx{"err": err})
 		return err
-	}
-
-	if backingFilename == "" {
-		return nil
-	}
-
-	if snapshotIndex+2 >= len(blockDevs) {
-		return fmt.Errorf("Incorrect snapshot index for backing file update: %d", snapshotIndex)
-	}
-
-	// Update metadata of the backing file.
-	err = monitor.ChangeBackingFile(rootDevName, blockDevs[snapshotIndex+2], backingFilename)
-	if err != nil {
-		return fmt.Errorf("Failed changing backing file: %w", err)
 	}
 
 	return nil

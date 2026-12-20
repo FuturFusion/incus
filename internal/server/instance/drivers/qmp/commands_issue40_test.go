@@ -285,7 +285,7 @@ func TestIssue40BlockJobWait(t *testing.T) {
 		server := &issue40Server{jobs: map[string]*issue40Job{}, after: issue40Step}
 		monitor := issue40Connect(t, server)
 
-		took, err := issue40Run(t, func() error { return monitor.BlockCommit("root-snap", "", "root") })
+		took, err := issue40Run(t, func() error { return monitor.BlockCommit("root-snap", "", "root", "") })
 		require.NoError(t, err)
 		require.Less(t, took, time.Second, "Both waits of an active commit must notice short steps promptly")
 

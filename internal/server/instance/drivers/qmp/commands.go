@@ -1926,12 +1926,16 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 }
 
 // BlockCommit merges a snapshot device back into its parent device.
-func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) error {
+// An intermediate commit needs backingFilename, the path the layer above top records for the merged layer. Without it
+// QEMU generates a name nesting every layer below base, and crashes if that exceeds qcow2's 1023-byte limit.
+// It must be empty for an active commit, as QEMU refuses it then.
+func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string, backingFilename string) error {
 	var args struct {
 		Device      string `json:"device"`
 		JobID       string `json:"job-id"`
 		Top         string `json:"top-node,omitempty"`
 		Base        string `json:"base-node,omitempty"`
+		BackingFile string `json:"backing-file,omitempty"`
 		AutoDismiss bool   `json:"auto-dismiss"`
 	}
 
@@ -1939,6 +1943,7 @@ func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) er
 	args.JobID = args.Device
 	args.Top = top
 	args.Base = base
+	args.BackingFile = backingFilename
 
 	// Keep failed jobs around so their actual error can be retrieved,
 	// blockJobWait takes care of dismissing them.

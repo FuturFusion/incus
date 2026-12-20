@@ -299,7 +299,7 @@ func TestIssue35BlockJobCancelWait(t *testing.T) {
 			require.Equal(t, 0, left, "The mirror job must be dismissed")
 
 			// The merge after a migration reuses the mirror's job id.
-			err = monitor.BlockCommit("root-snap", "", "root")
+			err = monitor.BlockCommit("root-snap", "", "root", "")
 			require.NoError(t, err)
 		})
 	}

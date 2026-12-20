@@ -352,7 +352,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		issue61Bitmap(top, "keep", 65536, true, true, 1)
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "")
+		err := d.DeleteQcow2Snapshot("root", 0, "backing.qcow2")
 		if err != nil {
 			t.Fatal(err)
 		}

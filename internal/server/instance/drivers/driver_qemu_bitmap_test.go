@@ -141,6 +141,9 @@ type bug107Arguments struct {
 	DataFile map[string]any   `json:"data-file"`
 	Drive    string           `json:"drive"`
 
+	// The name a commit records for the merged layer, parsed for issue 578 and nil when absent.
+	BackingFile *string `json:"backing-file"`
+
 	// Growth of temporary migration snapshots, parsed for issue 460. A file given by node name is a string.
 	File           any    `json:"file"`
 	WriteThreshold uint64 `json:"write-threshold"`
@@ -1105,6 +1108,10 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			top = args.Device
 		}
 
+		if args.BackingFile != nil && top == args.Device {
+			return nil, errors.New("'backing-file' specified, but 'top' is the active layer")
+		}
+
 		base := args.Base
 		if base == "" {
 			base = args.Device
@@ -1295,7 +1302,12 @@ func TestBug107DeleteSnapshotReopensPersistentBitmaps(t *testing.T) {
 				}
 			}
 
-			err = d.DeleteQcow2Snapshot("root", 0, "")
+			backingFilename := ""
+			if test.intermediate {
+				backingFilename = "backing.qcow2"
+			}
+
+			err = d.DeleteQcow2Snapshot("root", 0, backingFilename)
 			if err != nil {
 				t.Fatal(err)
 			}
