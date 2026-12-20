@@ -61,6 +61,9 @@ var ErrSnapshotsLocked = errors.New("Instance snapshots can't be changed")
 // ErrBackupsLocked is returned when a backup reservation conflicts with an operation in progress.
 var ErrBackupsLocked = errors.New("Instance backups can't be created")
 
+// ErrRestoresLocked is returned when a restore reservation conflicts with an operation in progress.
+var ErrRestoresLocked = errors.New("Instance snapshots can't be restored")
+
 var (
 	instanceOperationsLock sync.Mutex
 	instanceOperations     = make(map[string]*InstanceOperation)
@@ -73,6 +76,9 @@ var (
 
 	// backupCreations counts backup creations in progress per instance, using the keys of instanceOperations.
 	backupCreations = make(map[string]int)
+
+	// snapshotRestores counts the snapshot restores in progress per instance, using the keys of instanceOperations.
+	snapshotRestores = make(map[string]int)
 
 	// migrationStops counts the moves, migrations and evacuations whose stops must keep the instance, using the keys of instanceOperations.
 	migrationStops = make(map[string]int)
@@ -206,31 +212,45 @@ func reserveMigration(projectName string, instanceName string, crossMember bool,
 
 // ReserveSnapshotChange registers a snapshot change of the instance and returns its release; refused during a move, live migration or delete.
 func ReserveSnapshotChange(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, nil, "")
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, nil)
 }
 
 // ReserveSnapshotCreation registers a snapshot creation by apiOp like ReserveSnapshotChange, also allowed for the operation moving the instance to another member.
 func ReserveSnapshotCreation(projectName string, instanceName string, apiOp *operations.Operation) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp, "")
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp)
 }
 
 // ReserveSnapshotDeletion registers an API snapshot deletion and returns its release; refused during a backup, move, live migration or delete.
 func ReserveSnapshotDeletion(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil, "busy creating backups", backupCreations)
+	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil, changeConflict{backupCreations, "busy creating backups"})
 }
 
 // ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member, a live migration, or while backups of the instance are created.
 func ReserveSnapshotPrune(projectName string, instanceName string) (func(), error) {
-	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil, "busy creating backups", backupCreations)
+	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil, changeConflict{backupCreations, "busy creating backups"})
 }
 
-// ReserveBackupCreation registers a backup creation and returns its release; refused during a snapshot deletion, move, live migration or delete.
+// ReserveBackupCreation registers a backup creation and returns its release; refused during a snapshot deletion or restore, move, live migration or delete.
 func ReserveBackupCreation(projectName string, instanceName string) (func(), error) {
-	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true, nil, "busy deleting snapshots", snapshotDeletions, snapshotPrunes)
+	return reserveChange(backupCreations, ErrBackupsLocked, projectName, instanceName, true, nil,
+		changeConflict{snapshotDeletions, "busy deleting snapshots"},
+		changeConflict{snapshotPrunes, "busy deleting snapshots"},
+		changeConflict{snapshotRestores, "being restored from a snapshot"})
 }
 
-// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move to another member not owned by snapshotOp, a live migration, a move or delete when checkParentOperation is set, or while any of conflicts counts a change (conflictReason).
-func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string, checkParentOperation bool, snapshotOp *operations.Operation, conflictReason string, conflicts ...map[string]int) (func(), error) {
+// ReserveSnapshotRestore registers a snapshot restore of the instance and returns its release; refused while backups of the instance are created, or during a move to another member or a live migration.
+func ReserveSnapshotRestore(projectName string, instanceName string) (func(), error) {
+	return reserveChange(snapshotRestores, ErrRestoresLocked, projectName, instanceName, false, nil, changeConflict{backupCreations, "busy creating backups"})
+}
+
+// changeConflict is a kind of change that refuses a reservation while it's in progress, with the reason to report.
+type changeConflict struct {
+	counts map[string]int
+	reason string
+}
+
+// reserveChange registers a change of the instance in counts and returns its release; refused with lockedErr during a move to another member not owned by snapshotOp, a live migration, a move or delete when checkParentOperation is set, or while any of conflicts counts a change, with that conflict's reason.
+func reserveChange(counts map[string]int, lockedErr error, projectName string, instanceName string, checkParentOperation bool, snapshotOp *operations.Operation, conflicts ...changeConflict) (func(), error) {
 	if projectName == "" || instanceName == "" {
 		return nil, errors.New("Invalid project or instance name")
 	}
@@ -255,8 +275,8 @@ func reserveChange(counts map[string]int, lockedErr error, projectName string, i
 	}
 
 	for _, conflict := range conflicts {
-		if conflict[opKey] > 0 {
-			return nil, fmt.Errorf("%w while the instance is %s", lockedErr, conflictReason)
+		if conflict.counts[opKey] > 0 {
+			return nil, fmt.Errorf("%w while the instance is %s", lockedErr, conflict.reason)
 		}
 	}
 

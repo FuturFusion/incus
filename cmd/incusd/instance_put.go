@@ -15,6 +15,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	projecthelpers "github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -219,6 +220,14 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 }
 
 func instanceSnapRestore(s *state.State, projectName string, name string, snap string, stateful bool, diskOnly bool, op *operations.Operation) error {
+	// Keep backups out of the whole restore, as the instance's own restore lock ends before it does.
+	release, err := operationlock.ReserveSnapshotRestore(projectName, name)
+	if err != nil {
+		return err
+	}
+
+	defer release()
+
 	// normalize snapshot name
 	if !internalInstance.IsSnapshot(snap) {
 		snap = name + internalInstance.SnapshotDelimiter + snap

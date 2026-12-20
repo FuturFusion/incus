@@ -375,7 +375,7 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 	releaseDirect := func() {}
 
 	backup := func(op *operations.Operation) error {
-		// Every backup reads the instance's storage, so none is created while the instance is moved, migrated or deleted, or its snapshots are deleted.
+		// Every backup reads the instance's storage, so none is created while the instance is moved, migrated or deleted, or its snapshots are deleted or restored.
 		release := releaseDirect
 		if !direct {
 			var err error
@@ -386,6 +386,17 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		defer release()
+
+		// Load the instance again, as a restore may have changed it before the backup was admitted.
+		inst, err := instance.LoadByProjectAndName(s, projectName, name)
+		if err != nil {
+			// Fail a direct backup's stream.
+			if reader != nil {
+				_ = reader.Close()
+			}
+
+			return err
+		}
 
 		args := db.InstanceBackup{
 			Name:                 fullName,
@@ -411,7 +422,7 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Create the backup.
-		err := backupCreate(s, args, inst, op, writer)
+		err = backupCreate(s, args, inst, op, writer)
 		if err != nil {
 			// If we receive a pipe closed error, we first check for an explicit error returned by the
 			// reader.

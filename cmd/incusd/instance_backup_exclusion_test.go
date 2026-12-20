@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -20,10 +21,12 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/idmap"
 )
 
 const (
 	backupExclusionSnapshotRefusal = "Instance snapshots can't be changed while the instance is busy creating backups"
+	backupExclusionRestoreRefusal  = "Instance snapshots can't be restored while the instance is busy creating backups"
 	backupExclusionBackupRefusal   = "Instance backups can't be created while the instance is busy deleting snapshots"
 	backupExclusionProbeError      = `Unsupported backup target protocol "probe"`
 )
@@ -51,6 +54,30 @@ func (i *backupExclusionHeldDelete) Delete(deleteSnapshots bool, deleteVolumes b
 	}
 
 	return i.Instance.Delete(deleteSnapshots, deleteVolumes)
+}
+
+// backupExclusionRestored runs restore in place of the snapshot restore of the instance it wraps.
+type backupExclusionRestored struct {
+	instance.Container
+
+	restore func(restoreInstance func() error) error
+}
+
+// Restore runs the replacement, which gets the function doing the real restore.
+func (i *backupExclusionRestored) Restore(source instance.Instance, stateful bool, diskOnly bool) error {
+	return i.restore(func() error { return i.Container.Restore(source, stateful, diskOnly) })
+}
+
+// backupExclusionWrapRestore makes restores of "c1" run restore until the returned function is called.
+func backupExclusionWrapRestore(restore func(restoreInstance func() error) error) func() {
+	return liveMoveWrapLoad("c1", func(inst instance.Instance) instance.Instance {
+		c, ok := inst.(instance.Container)
+		if !ok {
+			return inst
+		}
+
+		return &backupExclusionRestored{Container: c, restore: restore}
+	})
 }
 
 // backupExclusionGated holds the first ID call of the backup run that loaded it, after the backup's admission.
@@ -81,6 +108,20 @@ func (i *backupExclusionGated) ID() int {
 	}
 
 	return i.Container.ID()
+}
+
+// backupExclusionLoaded runs used when the creation of a backup reads the idmap of the instance it wraps.
+type backupExclusionLoaded struct {
+	instance.Container
+
+	used func()
+}
+
+// DiskIdmap reports the use of the instance.
+func (i *backupExclusionLoaded) DiskIdmap() (*idmap.Set, error) {
+	i.used()
+
+	return i.Container.DiskIdmap()
 }
 
 // backupExclusionRefused returns the error of a reservation that should be refused, releasing it if it was granted.
@@ -408,8 +449,8 @@ func (s *instanceMoveTestSuite) TestPipedBackupsRefusedDuringParentOperations() 
 	}
 }
 
-// TestActiveBackupsRefuseDeletionAndMigration checks that each backup kind, once admitted and until it ends, refuses snapshot deletions, moves and migrations.
-func (s *instanceMoveTestSuite) TestActiveBackupsRefuseDeletionAndMigration() {
+// TestActiveBackupsRefuseDeletionMigrationAndRestore checks that each backup kind, once admitted and until it ends, refuses snapshot deletions, moves, migrations and restores.
+func (s *instanceMoveTestSuite) TestActiveBackupsRefuseDeletionMigrationAndRestore() {
 	client := s.setupMoveSource()
 	createBackup := s.allowStoredBackups(client)
 	defer client.Disconnect()
@@ -518,6 +559,24 @@ func (s *instanceMoveTestSuite) TestActiveBackupsRefuseDeletionAndMigration() {
 			s.EqualError(backupExclusionRefused(operationlock.ReserveLiveMigration(api.ProjectDefaultName, "c1")), "Instance is busy creating backups", "live migration")
 			s.EqualError(backupExclusionRefused(operationlock.ReserveCrossMemberMove(api.ProjectDefaultName, "c1")), "Instance is busy creating backups", "cross-member move")
 
+			// A refused restore never reaches the instance, so it can't have stopped it.
+			var restores atomic.Int32
+			unwrap := backupExclusionWrapRestore(func(restoreInstance func() error) error {
+				restores.Add(1)
+
+				return restoreInstance()
+			})
+			defer unwrap()
+
+			for _, put := range []api.InstancePut{{Restore: "s1"}, {Restore: "s1", DiskOnly: true}, {Restore: "s1", Stateful: true}} {
+				op, err := client.UpdateInstance("c1", put, "")
+				req.NoError(err)
+				s.EqualError(liveMoveWait(op, nil), backupExclusionRestoreRefusal, "disk-only=%t stateful=%t", put.DiskOnly, put.Stateful)
+			}
+
+			s.Zero(restores.Load(), "restores that reached the instance")
+			unwrap()
+
 			err = finish()
 			if kind == "target" {
 				s.EqualError(err, backupExclusionProbeError)
@@ -532,8 +591,187 @@ func (s *instanceMoveTestSuite) TestActiveBackupsRefuseDeletionAndMigration() {
 			move, err = operationlock.CreateMove(api.ProjectDefaultName, "c1", nil)
 			req.NoError(err)
 			move.Done(nil)
+
+			req.NoError(liveMoveWait(client.UpdateInstance("c1", api.InstancePut{Restore: "s1"}, "")))
 		})
 	}
+}
+
+// TestSnapshotRestoreExcludesBackups checks that a snapshot restore refuses every backup kind until it ends, also after the instance's own restore lock has ended.
+func (s *instanceMoveTestSuite) TestSnapshotRestoreExcludesBackups() {
+	client := s.setupMoveSource()
+	createBackup := s.allowStoredBackups(client)
+	defer client.Disconnect()
+
+	const refusal = "Instance backups can't be created while the instance is being restored from a snapshot"
+
+	for _, tt := range []struct {
+		name string
+		fail error
+	}{
+		{name: "success"},
+		{name: "failure", fail: errors.New("Injected snapshot restore failure")},
+	} {
+		s.Run(tt.name, func() {
+			req := s.Require()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			unwrap := backupExclusionWrapRestore(func(restoreInstance func() error) error {
+				err := tt.fail
+				if err == nil {
+					err = restoreInstance()
+				}
+
+				close(entered)
+				select {
+				case <-release:
+					return err
+				case <-time.After(30 * time.Second):
+					return errors.New("The snapshot restore hold timed out")
+				}
+			})
+			defer unwrap()
+
+			op, err := client.UpdateInstance("c1", api.InstancePut{Restore: "s1"}, "")
+			req.NoError(err)
+			finish := sync.OnceValue(func() error {
+				close(release)
+
+				return liveMoveWait(op, nil)
+			})
+			defer func() { _ = finish() }()
+
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				req.FailNow("The snapshot restore didn't reach its hold", "%v", finish())
+			}
+
+			// Competing requests must not be wrapped.
+			unwrap()
+			s.Nil(operationlock.Get(api.ProjectDefaultName, "c1"), "The instance's own lock is still held")
+			s.ErrorIs(backupExclusionRefused(operationlock.ReserveBackupCreation(api.ProjectDefaultName, "c1")), operationlock.ErrBackupsLocked)
+			s.backupExclusionRequireRefusedBackups(client, createBackup, "b-"+tt.name, refusal)
+
+			err = finish()
+			if tt.fail != nil {
+				s.EqualError(err, tt.fail.Error())
+			} else {
+				req.NoError(err)
+			}
+
+			// The ended restore released the instance.
+			req.NoError(liveMoveWait(createBackup("b-" + tt.name + "-after")))
+			size, err := s.backupExclusionDirect(client)
+			req.NoError(err)
+			s.Positive(size)
+			s.backupExclusionAwaitBackupsDone()
+		})
+	}
+}
+
+// TestSnapshotRestoreReservationScope checks which reservations refuse a snapshot restore, and that they do so before anything is loaded.
+func (s *instanceMoveTestSuite) TestSnapshotRestoreReservationScope() {
+	client := s.setupMoveSource()
+	defer client.Disconnect()
+
+	restore := func(snap string) error {
+		return instanceSnapRestore(s.d.State(), api.ProjectDefaultName, "c1", snap, false, false, nil)
+	}
+
+	holdBackup := func(projectName string, name string) func() {
+		release, err := operationlock.ReserveBackupCreation(projectName, name)
+		s.Req.NoError(err)
+
+		return release
+	}
+
+	first := holdBackup(api.ProjectDefaultName, "c1")
+	defer first()
+	second := holdBackup(api.ProjectDefaultName, "c1")
+	defer second()
+
+	first()
+	first()
+
+	var loads atomic.Int32
+	unwrap := liveMoveWrapLoad("c1", func(inst instance.Instance) instance.Instance {
+		loads.Add(1)
+
+		return inst
+	})
+	defer unwrap()
+
+	s.EqualError(restore("s1"), backupExclusionRestoreRefusal)
+	s.EqualError(restore("missing"), backupExclusionRestoreRefusal)
+	s.Zero(loads.Load(), "loads before the refusal")
+	unwrap()
+	second()
+
+	// A restore failing before it reaches the instance leaves nothing reserved.
+	s.EqualError(restore("missing"), "Snapshot c1/missing does not exist")
+	s.Req.NoError(backupExclusionRefused(operationlock.ReserveBackupCreation(api.ProjectDefaultName, "c1")))
+
+	releaseMove, err := operationlock.ReserveCrossMemberMove(api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+	defer releaseMove()
+
+	s.EqualError(restore("s1"), "Instance snapshots can't be restored while the instance is being moved to another cluster member")
+	releaseMove()
+
+	releaseMigration, err := operationlock.ReserveLiveMigration(api.ProjectDefaultName, "c1")
+	s.Req.NoError(err)
+	defer releaseMigration()
+
+	s.EqualError(restore("s1"), "Instance snapshots can't be restored while the instance is undergoing live migration")
+	releaseMigration()
+
+	otherInstance := holdBackup(api.ProjectDefaultName, "c2")
+	defer otherInstance()
+	otherProject := holdBackup("p2", "c1")
+	defer otherProject()
+
+	s.Req.NoError(restore("s1"))
+}
+
+// TestBackupsUseInstanceLoadedAfterAdmission checks that every backup kind is created from the instance as loaded after its admission, not before it.
+func (s *instanceMoveTestSuite) TestBackupsUseInstanceLoadedAfterAdmission() {
+	client := s.setupMoveSource()
+	createBackup := s.allowStoredBackups(client)
+	defer client.Disconnect()
+
+	// An admitted backup refuses snapshot deletions.
+	admitted := func() bool {
+		return backupExclusionRefused(operationlock.ReserveSnapshotDeletion(api.ProjectDefaultName, "c1")) != nil
+	}
+
+	var loadedBefore, loadedAfter atomic.Int32
+	unwrap := liveMoveWrapLoad("c1", func(inst instance.Instance) instance.Instance {
+		c, ok := inst.(instance.Container)
+		if !ok {
+			return inst
+		}
+
+		used := &loadedBefore
+		if admitted() {
+			used = &loadedAfter
+		}
+
+		return &backupExclusionLoaded{Container: c, used: func() { used.Add(1) }}
+	})
+	defer unwrap()
+
+	s.NoError(liveMoveWait(createBackup("b1")), "stored")
+	s.EqualValues(1, loadedAfter.Load(), "stored")
+
+	_, err := s.backupExclusionDirect(client)
+	s.NoError(err, "direct")
+	s.backupExclusionAwaitBackupsDone()
+	s.EqualValues(2, loadedAfter.Load(), "direct")
+
+	s.EqualError(s.backupExclusionTarget(client), backupExclusionProbeError, "target")
+	s.EqualValues(3, loadedAfter.Load(), "target")
+	s.Zero(loadedBefore.Load(), "backups of an instance loaded before their admission")
 }
 
 // TestSnapshotDeletionReservationReleased checks that failed and successful snapshot deletions and prunes refuse backups while they run and release the instance when they end.
