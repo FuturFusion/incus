@@ -1650,6 +1650,35 @@ func (m *Monitor) GetBlockNodeInfo(nodeName string) (*BlockNodeInfo, error) {
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
 }
 
+// BlockNodeBackings returns the backing node of each block node that reports one, which none does before QEMU 10.1.
+func (m *Monitor) BlockNodeBackings() (map[string]string, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Children []struct {
+				Child    string `json:"child"`
+				NodeName string `json:"node-name"`
+			} `json:"children"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	backings := map[string]string{}
+	for _, node := range resp.Return {
+		for _, child := range node.Children {
+			if child.Child == "backing" {
+				backings[node.NodeName] = child.NodeName
+			}
+		}
+	}
+
+	return backings, nil
+}
+
 // ActivateBlockNode activates a block node and its backing chain without resuming the guest.
 func (m *Monitor) ActivateBlockNode(nodeName string) error {
 	var args struct {

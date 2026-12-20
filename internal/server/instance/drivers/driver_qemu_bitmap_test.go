@@ -132,6 +132,7 @@ type bug107Arguments struct {
 	Base     string           `json:"base-node"`
 	JobID    string           `json:"job-id"`
 	ID       string           `json:"id"`
+	FDSet    int              `json:"fdset-id"`
 	Options  []map[string]any `json:"options"`
 	Actions  []bug107Action   `json:"actions"`
 	Shutdown string           `json:"shutdown"`
@@ -197,6 +198,7 @@ type bug107Monitor struct {
 	status               string
 	fail                 map[string]error
 	quit                 chan struct{}
+	noChildren           bool // QEMU before 10.1 does not report the children of a node.
 	beforeReply          func(bug107Command) bool
 	conn                 net.Conn // The served connection, a beforeReply hook may write events on it.
 
@@ -692,6 +694,17 @@ func (m *bug107Monitor) write(device string, block int) {
 	}
 }
 
+// inChain returns whether a node is part of the backing chain starting at top.
+func (m *bug107Monitor) inChain(top string, name string) bool {
+	for node := m.nodes[top]; node != nil; node = m.nodes[node.backing] {
+		if node.name == name {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (m *bug107Monitor) finish(job *bug107Job) {
 	for device, node := range m.devices {
 		if node == job.top {
@@ -787,7 +800,10 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 	args := command.Arguments
 	switch command.Execute {
-	case "qmp_capabilities", "query-version", "remove-fd", "set-action", "object-add":
+	case "qmp_capabilities", "query-version", "set-action", "object-add":
+		return map[string]any{}, nil
+	case "remove-fd":
+		m.fdsets = slices.DeleteFunc(m.fdsets, func(set qmp.FdsetInfo) bool { return set.ID == args.FDSet })
 		return map[string]any{}, nil
 	case "migrate-set-capabilities":
 		if m.capabilities == nil {
@@ -1023,7 +1039,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 				file = fmt.Sprintf("json:{\"file\":{\"filename\":%q}}", file)
 			}
 
-			result = append(result, map[string]any{
+			entry := map[string]any{
 				"node-name":     node.name,
 				"active":        !node.inactive,
 				"drv":           node.driver,
@@ -1035,7 +1051,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 					"cluster-size":    65536,
 					"format-specific": map[string]any{"data": data},
 				},
-			})
+			}
+
+			if node.backing != "" && !m.noChildren {
+				entry["children"] = []map[string]string{{"child": "backing", "node-name": node.backing}, {"child": "file", "node-name": node.protocol}}
+			}
+
+			result = append(result, entry)
 		}
 
 		return result, nil
@@ -1108,8 +1130,9 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			top = args.Device
 		}
 
-		if args.BackingFile != nil && top == args.Device {
-			return nil, errors.New("'backing-file' specified, but 'top' is the active layer")
+		// A merged layer is kept by name, but has left the chain of the disk.
+		if !m.inChain(args.Device, top) {
+			return nil, fmt.Errorf("'%s' is not in this backing file chain", top)
 		}
 
 		base := args.Base
@@ -1118,6 +1141,14 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			for m.nodes[base].backing != "" {
 				base = m.nodes[base].backing
 			}
+		}
+
+		if !m.inChain(top, base) {
+			return nil, fmt.Errorf("'%s' is not in this backing file chain", base)
+		}
+
+		if args.BackingFile != nil && top == args.Device {
+			return nil, errors.New("'backing-file' specified, but 'top' is the active layer")
 		}
 
 		node := m.nodes[base]

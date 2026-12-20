@@ -16457,6 +16457,7 @@ func ephemeralSnapshotNames(nodeName string) []string {
 
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance.
 // backingFilename is the path of the next snapshot, which the merged layer takes over, or empty when there is none.
+// On error the caller must keep the next layer, which may still hold the only complete copy of its data.
 func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
 	monitor, err := d.qmpConnect()
 	if err != nil {
@@ -16480,9 +16481,10 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 	rootDevName := blockDevs[len(blockDevs)-1]
 	snapChildDevName := blockDevs[snapshotIndex+1]
 	snapDevName := blockDevs[snapshotIndex]
+	active := snapChildDevName == rootDevName
 
 	// A snapshot created since the caller listed them adds a layer it gave no path for.
-	if snapChildDevName != rootDevName && backingFilename == "" {
+	if !active && backingFilename == "" {
 		return errors.New("Snapshot not deleted as the running disk gained a newer layer, retry the deletion")
 	}
 
@@ -16491,50 +16493,68 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		backing = blockDevs[snapshotIndex-1]
 	}
 
-	// Snapshotting the disk may have left the commit base refusing writes.
-	err = d.repairBitmaps(monitor, snapDevName, backing)
+	// Two layers sit on the same node when an earlier deletion merged one, but couldn't confirm the result as written out.
+	backings, err := monitor.BlockNodeBackings()
 	if err != nil {
 		return err
 	}
 
-	// The commit base replaces the top, so it takes over the top's dirty bitmaps.
-	var carried []string
-	if snapChildDevName == rootDevName {
-		carried, err = d.carryBitmapsBack(monitor, devName, rootDevName, snapDevName)
-		if err != nil {
-			return err
+	onChild := 0
+	for _, blockDev := range blockDevs {
+		if backings[blockDev] == snapChildDevName {
+			onChild++
 		}
 	}
 
-	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, backingFilename)
-	if err != nil {
-		d.removeBitmaps(monitor, snapDevName, carried)
-		return err
+	if onChild > 1 {
+		return errors.New("Snapshot not deleted as the deletion of the next snapshot is unfinished, retry that one first")
+	}
+
+	merged := !active && backings[snapChildDevName] == snapDevName && backings[blockDevs[snapshotIndex+2]] == snapDevName
+	if !merged {
+		// Snapshotting the disk may have left the commit base refusing writes.
+		err = d.repairBitmaps(monitor, snapDevName, backing)
+		if err != nil {
+			return err
+		}
+
+		// The commit base replaces the top, so it takes over the top's dirty bitmaps.
+		var carried []string
+		if active {
+			carried, err = d.carryBitmapsBack(monitor, devName, rootDevName, snapDevName)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, backingFilename)
+		if err != nil {
+			d.removeBitmaps(monitor, snapDevName, carried)
+			return err
+		}
 	}
 
 	// An intermediate commit base stays a snapshot layer, but QEMU keeps its metadata in memory until it's reopened.
-	if snapChildDevName != rootDevName {
+	if !active {
 		options, err := d.qcow2ReopenOptions(monitor, snapDevName, backing)
-		if err != nil {
-			return err
+		if err == nil {
+			err = monitor.BlockDevReopen([]map[string]any{options})
 		}
 
-		err = monitor.BlockDevReopen([]map[string]any{options})
 		if err != nil {
-			return fmt.Errorf("Failed flushing commit base: %w", err)
+			return fmt.Errorf("Snapshot merged but not confirmed as written out, retry the deletion: %w", err)
 		}
 	}
 
+	// The merged layer is complete and the guest may write into it, so a failed cleanup must not bring the child back.
 	err = monitor.RemoveBlockDevice(snapChildDevName)
 	if err != nil {
-		d.logger.Error("Remove block device error", logger.Ctx{"err": err})
-		return err
+		d.logger.Error("Failed removing merged block device", logger.Ctx{"node": snapChildDevName, "err": err})
 	}
 
 	err = monitor.RemoveFDFromFDSet(snapChildDevName)
 	if err != nil {
-		d.logger.Error("Remove fd from fd set", logger.Ctx{"err": err})
-		return err
+		d.logger.Error("Failed removing file descriptor of merged block device", logger.Ctx{"node": snapChildDevName, "err": err})
 	}
 
 	return nil
