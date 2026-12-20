@@ -562,12 +562,9 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		}
 
 		// Reconcile saved state after a completed non-live refresh.
-		if migrationArgs.Refresh && !migrationArgs.Live && inst.IsStateful() != args.Stateful {
-			err = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpdateInstanceStatefulFlag(ctx, inst.ID(), args.Stateful)
-			})
+		if migrationArgs.Refresh && !migrationArgs.Live {
+			_, err = instanceRefreshState(s, inst, args)
 			if err != nil {
-				err = fmt.Errorf("Failed updating refreshed instance stateful flag: %w", err)
 				instOp.Done(err)
 
 				return err

@@ -4,10 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path"
+	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
+	internalInstance "github.com/lxc/incus/v7/internal/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qemudefault"
+	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
@@ -32,9 +39,26 @@ type qemuBootState struct {
 	MemoryTopology *qemuMemoryTopology `json:"memory_topology"`
 
 	IOThreads int `json:"io_threads,omitempty"`
+
+	// Devices is missing when an older version started the VM or last changed its devices.
+	Devices *qemuDeviceLayout `json:"devices,omitempty"`
+}
+
+// qemuDeviceLayout records the bus addresses of a running VM's devices by QEMU device ID.
+type qemuDeviceLayout struct {
+	RootPorts int            `json:"root_ports"`     // Number of PCIe root ports.
+	PCIe      map[string]int `json:"pcie,omitempty"` // Index of the root port holding each device.
+	SCSI      map[string]int `json:"scsi,omitempty"` // Target ID of each disk on the virtio-scsi controller.
+	USB       map[string]int `json:"usb,omitempty"`  // Port of each USB disk.
 }
 
 var qemuBootStateVersion = 1
+
+// qemuMaxRootPorts is the highest number of PCIe root ports accepted from a recorded device layout.
+const qemuMaxRootPorts = 256
+
+// qemuSCSITargets is the number of targets of the virtio-scsi controller.
+const qemuSCSITargets = 256
 
 func (bs *qemuBootState) getSCSIQueues() int {
 	if bs.Version < 1 {
@@ -79,7 +103,153 @@ func (d *qemu) getBootState() (*qemuBootState, error) {
 		return nil, errors.New("Received VM state is newer than what this server supports")
 	}
 
+	if bs.Devices != nil {
+		if bs.Devices.RootPorts < 0 || bs.Devices.RootPorts > qemuMaxRootPorts {
+			return nil, fmt.Errorf("Invalid number of PCIe root ports %d in the boot state", bs.Devices.RootPorts)
+		}
+
+		for _, addresses := range []*map[string]int{&bs.Devices.PCIe, &bs.Devices.SCSI, &bs.Devices.USB} {
+			if *addresses == nil {
+				*addresses = map[string]int{}
+			}
+		}
+	}
+
 	return &bs, nil
+}
+
+// qemuDeviceAddress returns the recorded address of a device, or records the first one from first up to end that no other device has.
+func qemuDeviceAddress(recorded map[string]int, deviceID string, first int, end int) (int, error) {
+	address, ok := recorded[deviceID]
+	if ok {
+		return address, nil
+	}
+
+	used := slices.Collect(maps.Values(recorded))
+	for address = first; address < end; address++ {
+		if !slices.Contains(used, address) {
+			recorded[deviceID] = address
+			return address, nil
+		}
+	}
+
+	return -1, fmt.Errorf("No free address left for device %q next to the saved guest state", deviceID)
+}
+
+// qemuRootPortIndex returns the index of a PCIe root port and whether the name is that of one.
+func qemuRootPortIndex(name string) (int, bool) {
+	suffix, ok := strings.CutPrefix(name, busDevicePortPrefix)
+	if !ok {
+		return -1, false
+	}
+
+	index, err := strconv.Atoi(suffix)
+
+	return index, err == nil
+}
+
+// deviceLayout returns the bus addresses QEMU holds the instance's devices at.
+func (d *qemu) deviceLayout(monitor *qmp.Monitor) (*qemuDeviceLayout, error) {
+	layout := &qemuDeviceLayout{PCIe: map[string]int{}, SCSI: map[string]int{}, USB: map[string]int{}}
+
+	// QEMU's PCI query misses the devices behind ports the guest's firmware hasn't set up yet.
+	deviceIDs, err := monitor.GetDeviceIDs()
+	if err != nil {
+		return nil, err
+	}
+
+	var usbPorts map[string]int
+	for _, deviceID := range deviceIDs {
+		index, isRootPort := qemuRootPortIndex(deviceID)
+		if isRootPort {
+			layout.RootPorts = max(layout.RootPorts, index+1)
+			continue
+		}
+
+		if !strings.HasPrefix(deviceID, qemuDeviceIDPrefix) {
+			continue
+		}
+
+		var bus string
+		err = monitor.GetDeviceProperty(deviceID, "parent_bus", &bus)
+		if err != nil {
+			return nil, err
+		}
+
+		bus = path.Base(bus)
+		index, isRootPort = qemuRootPortIndex(bus)
+		if isRootPort {
+			var function int
+			err = monitor.GetDeviceProperty(deviceID, "addr", &function)
+			if err != nil {
+				return nil, err
+			}
+
+			// Further functions follow the first one of their port.
+			if function == 0 {
+				layout.PCIe[deviceID] = index
+			}
+		} else if bus == "qemu_scsi.0" {
+			var scsiID int
+			err = monitor.GetDeviceProperty(deviceID, "scsi-id", &scsiID)
+			if err != nil {
+				return nil, err
+			}
+
+			layout.SCSI[deviceID] = scsiID
+		} else if bus == qmp.USBDeviceID(deviceID)+".0" {
+			if usbPorts == nil {
+				usbPorts, err = monitor.GetUSBPorts()
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			port, ok := usbPorts[qmp.USBDeviceID(deviceID)]
+			if !ok {
+				return nil, fmt.Errorf("Failed finding the USB port of device %q", deviceID)
+			}
+
+			layout.USB[deviceID] = port
+		}
+	}
+
+	return layout, nil
+}
+
+// saveDeviceLayout records the bus addresses of the running VM's devices in the boot state.
+func (d *qemu) saveDeviceLayout() error {
+	if !util.IsTrue(d.expandedConfig["migration.stateful"]) {
+		return nil
+	}
+
+	bs, err := d.getBootState()
+	if err != nil {
+		return err
+	}
+
+	// Without a machine type the VM was started before migration.stateful was set, so its state can't be saved.
+	if bs.MachineType == "" {
+		return nil
+	}
+
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return err
+	}
+
+	layout, err := d.deviceLayout(monitor)
+	if err != nil {
+		return err
+	}
+
+	if reflect.DeepEqual(bs.Devices, layout) {
+		return nil
+	}
+
+	bs.Devices = layout
+
+	return d.saveBootState(*bs)
 }
 
 // checkBootStateLimits refuses a received boot state giving the VM more than its configured limits.
@@ -148,6 +318,22 @@ func (d *qemu) checkBootStateLimits(bs *qemuBootState) error {
 	}
 
 	return nil
+}
+
+// clearBootState drops the recorded boot state.
+func (d *qemu) clearBootState() error {
+	changes := map[string]string{}
+	for _, key := range internalInstance.VMBootStateKeys() {
+		if d.localConfig[key] != "" {
+			changes[key] = ""
+		}
+	}
+
+	if len(changes) == 0 {
+		return nil
+	}
+
+	return d.VolatileSet(changes)
 }
 
 func (d *qemu) saveBootState(bs qemuBootState) error {

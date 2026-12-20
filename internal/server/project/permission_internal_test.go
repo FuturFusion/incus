@@ -196,3 +196,12 @@ func TestRestoreRestrictedVolatileConfigRTC(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot restore in a restricted project keeps the boot state that the snapshot's saved state was taken with.
+func TestRestoreRestrictedVolatileConfigBootState(t *testing.T) {
+	for _, current := range []map[string]string{{"volatile.vm.boot_state": "current"}, {}} {
+		config := map[string]string{"volatile.vm.boot_state": "snapshot"}
+		restoreRestrictedVolatileConfig(restrictedVMProject, instancetype.VM, config, current)
+		assert.Equal(t, map[string]string{"volatile.vm.boot_state": "snapshot"}, config)
+	}
+}

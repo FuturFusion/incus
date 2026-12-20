@@ -406,8 +406,8 @@ func restoreRestrictedVolatileConfig(project api.Project, instanceType instancet
 			continue
 		}
 
-		// The on-disk idmap state must come from the snapshot, its allocation is replaced on restore.
-		if key == "volatile.last_state.idmap" {
+		// The on-disk idmap state and the boot state of a VM's saved state must come from the snapshot.
+		if key == "volatile.last_state.idmap" || instance.IsVMBootStateKey(key) {
 			continue
 		}
 

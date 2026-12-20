@@ -2034,9 +2034,14 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 	return nil, fmt.Errorf("Unknown configuration key: %s", key)
 }
 
+// VMBootStateKeys returns the keys recording the QEMU layout a VM was started with.
+func VMBootStateKeys() []string {
+	return []string{"volatile.vm.boot_state", "volatile.vm.definition", "volatile.vm.hotplug.memory"}
+}
+
 // IsVMBootStateKey returns whether the key records the QEMU layout a VM was started with.
 func IsVMBootStateKey(configKey string) bool {
-	return slices.Contains([]string{"volatile.vm.boot_state", "volatile.vm.definition", "volatile.vm.hotplug.memory"}, configKey)
+	return slices.Contains(VMBootStateKeys(), configKey)
 }
 
 // IsVMRTCKey returns whether the key records the RTC correction of a VM guest.

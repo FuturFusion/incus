@@ -31,6 +31,9 @@ type qemuBus struct {
 	rootPort *qemuBusEntry // Current root port.
 
 	entries map[string]*qemuBusEntry // Map of qemuBusEntry for a particular shared device.
+
+	layout    *qemuDeviceLayout // Recorded layout when continuing from a saved guest state.
+	firstPort int               // First root port for devices missing from that layout.
 }
 
 func (a *qemuBus) allocateRoot() *qemuBusEntry {
@@ -66,6 +69,49 @@ func (a *qemuBus) allocate(multiFunctionGroup string) (string, string, bool) {
 // This prevents hotplug or hotremove of the device but is sometimes required for compatibility reasons.
 func (a *qemuBus) allocateDirect() (string, string, bool) {
 	return a.allocateInternal(busFunctionGroupNone, false)
+}
+
+// restoreLayout() adds the root ports of a saved guest state for allocateDevice() to pick from.
+func (a *qemuBus) restoreLayout(layout *qemuDeviceLayout) {
+	if a.name != "pcie" {
+		return
+	}
+
+	a.layout = layout
+	a.firstPort = a.portNum
+	for a.portNum < layout.RootPorts {
+		a.allocate(busFunctionGroupNone)
+	}
+}
+
+// allocateDevice() works like allocate() but keeps a device of a saved guest state on its root port.
+func (a *qemuBus) allocateDevice(deviceID string, multiFunctionGroup string) (string, string, bool, error) {
+	needsPort := a.layout != nil
+	if needsPort {
+		// A further function of an existing port needs no port of its own.
+		_, recorded := a.layout.PCIe[deviceID]
+		group, ok := a.entries[multiFunctionGroup]
+		needsPort = recorded || !ok || group.fn == 7
+	}
+
+	if !needsPort {
+		devBus, devAddr, multi := a.allocate(multiFunctionGroup)
+		return devBus, devAddr, multi, nil
+	}
+
+	index, err := qemuDeviceAddress(a.layout.PCIe, deviceID, a.firstPort, a.portNum)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	port := fmt.Sprintf("%s%d", busDevicePortPrefix, index)
+	if multiFunctionGroup == busFunctionGroupNone {
+		return port, "00.0", false, nil
+	}
+
+	a.entries[multiFunctionGroup] = &qemuBusEntry{dev: port}
+
+	return port, "00.0", true, nil
 }
 
 func (a *qemuBus) allocateInternal(multiFunctionGroup string, hotplug bool) (string, string, bool) {

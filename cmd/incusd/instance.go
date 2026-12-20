@@ -395,6 +395,35 @@ type instanceCreateAsCopyOpts struct {
 	allowInconsistent    bool              // Ignore some copy errors
 }
 
+// instanceRefreshState records the saved state a refreshed instance received and returns whether anything changed.
+func instanceRefreshState(s *state.State, inst instance.Instance, args db.InstanceArgs) (bool, error) {
+	changes := map[string]string{}
+	if args.Stateful && inst.Type() == instancetype.VM {
+		// The saved state can only be restored with the boot state it was taken with.
+		for _, key := range internalInstance.VMBootStateKeys() {
+			changes[key] = args.Config[key]
+		}
+	}
+
+	if len(changes) == 0 && inst.IsStateful() == args.Stateful {
+		return false, nil
+	}
+
+	err := s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.UpdateInstanceConfig(inst.ID(), changes)
+		if err != nil {
+			return err
+		}
+
+		return tx.UpdateInstanceStatefulFlag(ctx, inst.ID(), args.Stateful)
+	})
+	if err != nil {
+		return false, fmt.Errorf("Failed updating saved state of refreshed instance: %w", err)
+	}
+
+	return true, nil
+}
+
 // instanceCreateAsCopy create a new instance by copying from an existing instance.
 func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *operations.Operation) (_ instance.Instance, retErr error) {
 	var inst instance.Instance
@@ -646,14 +675,12 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 		}(inst.Name())
 
 		// Reconcile saved state before later refresh work can fail.
-		if inst.IsStateful() != opts.targetInstance.Stateful {
-			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpdateInstanceStatefulFlag(ctx, inst.ID(), opts.targetInstance.Stateful)
-			})
-			if err != nil {
-				return nil, fmt.Errorf("Failed updating refreshed instance stateful flag: %w", err)
-			}
+		changed, err := instanceRefreshState(s, inst, opts.targetInstance)
+		if err != nil {
+			return nil, err
+		}
 
+		if changed {
 			// Reload so that the backup file records the new flag.
 			inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
 			if err != nil {

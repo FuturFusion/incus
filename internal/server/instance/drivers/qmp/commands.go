@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -845,12 +847,19 @@ func (m *Monitor) AddBlockDevice(blockDev map[string]any, device map[string]any,
 			return errors.New("Parent device must have an id")
 		}
 
-		usbID = "usb_" + id
+		usbID = USBDeviceID(id)
 
 		usbDev := map[string]any{
 			"driver": "usb-bot",
 			"bus":    "qemu_usb.0",
 			"id":     usbID,
+		}
+
+		// The port is a property of the USB device rather than of its disk.
+		port, ok := device["port"]
+		if ok {
+			usbDev["port"] = port
+			delete(device, "port")
 		}
 
 		err := m.AddDevice(usbDev)
@@ -985,6 +994,82 @@ func (m *Monitor) RemoveDevice(deviceID string) error {
 	}
 
 	return nil
+}
+
+// GetDeviceIDs returns the ID of every device that has one.
+func (m *Monitor) GetDeviceIDs() ([]string, error) {
+	// Prepare the response.
+	var resp struct {
+		Return []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"return"`
+	}
+
+	err := m.Run("qom-list", map[string]string{"path": "/machine/peripheral"}, &resp)
+	if err != nil {
+		return nil, fmt.Errorf("Failed listing devices: %w", err)
+	}
+
+	deviceIDs := make([]string, 0, len(resp.Return))
+	for _, entry := range resp.Return {
+		if strings.HasPrefix(entry.Type, "child<") {
+			deviceIDs = append(deviceIDs, entry.Name)
+		}
+	}
+
+	return deviceIDs, nil
+}
+
+// GetDeviceProperty reads a property of a device into the given pointer.
+func (m *Monitor) GetDeviceProperty(deviceID string, property string, value any) error {
+	// Prepare the response.
+	resp := struct {
+		Return any `json:"return"`
+	}{Return: value}
+
+	err := m.Run("qom-get", map[string]string{"path": "/machine/peripheral/" + deviceID, "property": property}, &resp)
+	if err != nil {
+		return fmt.Errorf("Failed getting property %q of device %q: %w", property, deviceID, err)
+	}
+
+	return nil
+}
+
+// usbPortRegex matches the port and the ID in a line of QEMU's USB device list.
+var usbPortRegex = regexp.MustCompile(`(?m)^ *Device [0-9.]+, Port ([0-9]+),.*, ID: (\S+)$`)
+
+// GetUSBPorts returns the port of every USB device that has an ID.
+func (m *Monitor) GetUSBPorts() (map[string]int, error) {
+	// Prepare the response.
+	var resp struct {
+		Return struct {
+			Text string `json:"human-readable-text"`
+		} `json:"return"`
+	}
+
+	// The port property of a device stays empty when QEMU picked the port itself.
+	err := m.Run("x-query-usb", nil, &resp)
+	if err != nil {
+		return nil, fmt.Errorf("Failed querying USB devices: %w", err)
+	}
+
+	ports := map[string]int{}
+	for _, match := range usbPortRegex.FindAllStringSubmatch(strings.ReplaceAll(resp.Return.Text, "\r", ""), -1) {
+		port, err := strconv.Atoi(match[1])
+		if err != nil {
+			return nil, fmt.Errorf("Failed parsing USB port of device %q: %w", match[2], err)
+		}
+
+		ports[match[2]] = port
+	}
+
+	return ports, nil
+}
+
+// USBDeviceID returns the ID of the USB device holding a disk on the USB bus.
+func USBDeviceID(deviceID string) string {
+	return "usb_" + deviceID
 }
 
 // AddNIC adds a NIC device.

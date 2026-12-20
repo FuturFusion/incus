@@ -429,6 +429,9 @@ type qemu struct {
 	// Indicates whether this is an inner-cluster or cross-cluster move.
 	migrationClusterMove bool
 
+	// Indicates whether the migration being received refreshes this instance.
+	migrationRefresh bool
+
 	// Indicates whether the live migration being sent is a move, the source then never runs again once its state went out.
 	migrationMove bool
 
@@ -2887,6 +2890,15 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		}
 	}
 
+	// The boot state of an earlier run must not outlive it, recording the new one can fail.
+	if !stateful || d.migrationRefresh {
+		err = d.clearBootState()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+	}
+
 	// SMBIOS only on x86_64 and aarch64.
 	if d.architectureSupportsUEFI(d.architecture) {
 		qemuArgs = append(qemuArgs, "-smbios", "type=2,manufacturer=LinuxContainers,product=Incus")
@@ -3393,7 +3405,16 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	// The VM started cleanly so now enable the unexpected disconnection event to ensure the onStop hook is
 	// run if QMP unexpectedly disconnects.
 	monitor.SetInitialized(true)
-	op.Done(nil)
+
+	// Record where the devices are, a guest continuing from saved state must find them there again.
+	if util.IsTrue(d.expandedConfig["migration.stateful"]) {
+		layout, err := d.deviceLayout(monitor)
+		if err != nil {
+			d.logger.Warn("Failed recording device addresses", logger.Ctx{"err": err})
+		} else {
+			bs.Devices = layout
+		}
+	}
 
 	// Record the final boot state data.
 	err = d.saveBootState(*bs)
@@ -3405,6 +3426,8 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		// A received guest already runs here, so a failed bookkeeping write must not fail its migration.
 		d.logger.Warn("Failed saving boot state after migration", logger.Ctx{"err": err})
 	}
+
+	op.Done(nil)
 
 	return nil
 }
@@ -4004,6 +4027,12 @@ func (d *qemu) RegisterDevices() {
 		err = d.startNvramMirror(false)
 		if err != nil {
 			d.logger.Error("Failed mirroring UEFI variables", logger.Ctx{"err": err})
+		}
+
+		// Older versions didn't record where they added or removed devices.
+		err = d.saveDeviceLayout()
+		if err != nil {
+			d.logger.Error("Failed recording device addresses", logger.Ctx{"err": err})
 		}
 	}
 }
@@ -5972,6 +6001,16 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 	// Size the NIC queues from the boot topology so a stateful restore matches the source.
 	cpuCount := bs.CPUTopology.Sockets * bs.CPUTopology.Cores * bs.CPUTopology.Threads
 
+	// Only a guest continuing from saved state needs its devices at the addresses they had.
+	// A refreshed instance has those of its own last run, not those of the guest it receives.
+	if !d.stateful || d.migrationRefresh {
+		bs.Devices = nil
+	}
+
+	if bs.Devices != nil {
+		bus.restoreLayout(bs.Devices)
+	}
+
 	// These devices are sorted so that NICs are added first to ensure that the first NIC can use the 5th
 	// PCIe bus port and will be consistently named enp5s0 for compatibility with network configuration in our
 	// existing VM images. Even on non-PCIe buses having NICs first means that their names won't change when
@@ -5994,20 +6033,38 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 				}
 
 				qemuDev := make(map[string]any)
+				deviceID := qemuDeviceIDPrefix + linux.PathNameEncode(drive.DevName)
 				if slices.Contains([]string{"9p", "nvme", "virtio-blk", "virtiofs"}, busName) {
 					// Allocate a PCI(e) port and write it to the config file so QMP can "hotplug" the
 					// drive into it later.
 					functionGroup := busFunctionGroupNone
 					if busName == "9p" {
 						functionGroup = busFunctionGroup9p
+						deviceID += "-9p"
 					}
 
-					devBus, devAddr, multi := bus.allocate(functionGroup)
+					devBus, devAddr, multi, err := bus.allocateDevice(deviceID, functionGroup)
+					if err != nil {
+						return nil, err
+					}
 
 					// Populate the qemu device with port info.
 					qemuDev["bus"] = devBus
 					qemuDev["addr"] = devAddr
 					qemuDev["multifunction"] = multi
+				} else if bs.Devices != nil && busName == "virtio-scsi" {
+					qemuDev["scsi-id"], err = qemuDeviceAddress(bs.Devices.SCSI, deviceID, 0, qemuSCSITargets)
+					if err != nil {
+						return nil, err
+					}
+				} else if bs.Devices != nil && busName == "usb" {
+					// Stay clear of the reserved lower half, the SPICE devices are there.
+					port, err := qemuDeviceAddress(bs.Devices.USB, deviceID, qemuSparseUSBPorts/2+1, qemuSparseUSBPorts+1)
+					if err != nil {
+						return nil, err
+					}
+
+					qemuDev["port"] = strconv.Itoa(port)
 				}
 
 				if drive.TargetPath == "/" {
@@ -6044,7 +6101,11 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 				// NIC into it later. If we have a failover NIC, it needs to be handled first.
 				if len(runConf.FailoverNetworkInterface) > 0 {
 					failoverDev := make(map[string]any)
-					failoverBus, failoverAddr, failoverMulti := bus.allocate(busFunctionGroupNone)
+					failoverBus, failoverAddr, failoverMulti, err := bus.allocateDevice(nicDeviceID(runConf.FailoverNetworkInterface), busFunctionGroupNone)
+					if err != nil {
+						return nil, err
+					}
+
 					failoverDev["bus"] = failoverBus
 					failoverDev["addr"] = failoverAddr
 					if failoverMulti {
@@ -6059,7 +6120,11 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 					monHooks = append(monHooks, monHook)
 				}
 
-				devBus, devAddr, multi := bus.allocate(busFunctionGroupNone)
+				devBus, devAddr, multi, err := bus.allocateDevice(nicDeviceID(runConf.NetworkInterface), busFunctionGroupNone)
+				if err != nil {
+					return nil, err
+				}
+
 				// Populate the qemu device with port info.
 				qemuDev["bus"] = devBus
 				qemuDev["addr"] = devAddr
@@ -6124,9 +6189,11 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 		pxe: util.IsTrue(d.localConfig["boot.pxe"]),
 	})...)
 
-	// Allocate 8 PCI slots for hotplug devices.
-	for range 8 {
-		bus.allocate(busFunctionGroupNone)
+	// Allocate 8 PCI slots for hotplug devices, a saved guest state can't take any more.
+	if bs.Devices == nil {
+		for range 8 {
+			bus.allocate(busFunctionGroupNone)
+		}
 	}
 
 	if !isWindows {
@@ -7408,6 +7475,17 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 	}
 
 	return monHook, nil
+}
+
+// nicDeviceID returns the QEMU device ID of a NIC.
+func nicDeviceID(nicConfig []deviceConfig.RunConfigItem) string {
+	for _, nicItem := range nicConfig {
+		if nicItem.Key == "devName" {
+			return qemuDeviceIDPrefix + linux.PathNameEncode(nicItem.Value)
+		}
+	}
+
+	return ""
 }
 
 // addNetDevConfig adds the qemu config required for adding a network device.
@@ -8943,6 +9021,12 @@ func (d *qemu) detachDisk(name string) error {
 		return err
 	}
 
+	// The disk is gone, so a failure here must not skip the steps below.
+	err = d.saveDeviceLayout()
+	if err != nil {
+		d.logger.Error("Failed recording device addresses", logger.Ctx{"err": err})
+	}
+
 	// Check if it's a special device or an inherited device for which we can't save state.
 	_, ok = d.localDevices[diskName]
 	if !ok || slices.Contains([]string{"agent:config", "cloud-init:config"}, config["source"]) {
@@ -9111,6 +9195,19 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		d.expiryDate = oldExpiryDate
 	})
 
+	// The boot state describes the running or saved guest, so a configuration read earlier must not replace it.
+	isRunning := d.IsRunning()
+	if isRunning || (userRequested && d.stateful) {
+		for _, key := range internalInstance.VMBootStateKeys() {
+			value, ok := d.localConfig[key]
+			if ok {
+				args.Config[key] = value
+			} else {
+				delete(args.Config, key)
+			}
+		}
+	}
+
 	// Apply the various changes to local vars.
 	d.description = args.Description
 	d.architecture = args.Architecture
@@ -9239,8 +9336,6 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		}
 	}
 
-	isRunning := d.IsRunning()
-
 	if isRunning {
 		// Only certain keys can be changed on a running VM.
 		liveUpdateKeys := []string{
@@ -9301,6 +9396,21 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		}
 	}
 
+	// A failed update can leave devices at other addresses, this runs once its device changes are undone.
+	devicesChanged := isRunning && (len(removeDevices) > 0 || len(addDevices) > 0)
+	if devicesChanged {
+		defer func() {
+			if retErr == nil {
+				return
+			}
+
+			err := d.saveDeviceLayout()
+			if err != nil {
+				d.logger.Error("Failed recording device addresses after a failed update", logger.Ctx{"err": err})
+			}
+		}()
+	}
+
 	// Use the device interface to apply update changes.
 	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
@@ -9316,6 +9426,13 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			retErr = fmt.Errorf("%w (device changes kept: %s)", retErr, strings.Join(kept, ", "))
 		}
 	}()
+
+	if devicesChanged {
+		err = d.saveDeviceLayout()
+		if err != nil {
+			return fmt.Errorf("Failed recording device addresses: %w", err)
+		}
+	}
 
 	// Drop the metadata image of removed volumes so a reused device name starts without bitmaps.
 	for name, oldConf := range removeDevices {
@@ -13013,6 +13130,8 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	d.logger.Debug("Migration receive starting")
 	defer d.logger.Debug("Migration receive stopped")
+
+	d.migrationRefresh = args.Refresh
 
 	// Wait for essential migration connections before negotiation.
 	connectionsCtx, cancel := context.WithTimeout(context.Background(), time.Second*10)
