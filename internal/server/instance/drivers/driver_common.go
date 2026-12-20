@@ -959,19 +959,18 @@ func (d *common) snapshotCommon(inst instance.Instance, name string, expiry time
 		return fmt.Errorf("Create instance snapshot: %w", err)
 	}
 
+	// The deletion removes the snapshot's record too; when it fails the record must stay, as the snapshot can't be deleted without it.
+	reverter.Success()
+
 	// The caller holds the snapshots lock, so the snapshot can't be deleted through its Delete function.
 	reverter.Add(func() {
-		_ = deleteFunc(snap)
+		err := deleteFunc(snap)
+		if err != nil {
+			d.logger.Error("Failed deleting the snapshot of a failed creation, it's kept for a later deletion", logger.Ctx{"snapshot": name, "err": err})
+		}
+
 		_ = inst.UpdateBackupFile()
 	})
-
-	// Mount volume for backup.yaml writing.
-	_, err = pool.MountInstance(inst, d.op)
-	if err != nil {
-		return fmt.Errorf("Create instance snapshot (mount source): %w", err)
-	}
-
-	defer logger.WarnOnError(func() error { return pool.UnmountInstance(inst, d.op) }, "Failed to unmount instance")
 
 	// Attempt to update backup.yaml for instance.
 	err = inst.UpdateBackupFile()

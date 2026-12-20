@@ -3479,14 +3479,46 @@ func (b *backend) DeleteInstance(inst instance.Instance, op *operations.Operatio
 		return err
 	}
 
-	// Check all snapshots are already removed.
+	contentType := InstanceContentType(inst)
+
 	if len(dbVolSnaps) > 0 {
-		return errors.New("Cannot remove an instance volume that has snapshots")
+		// Check all snapshots are already removed.
+		snapshots, err := inst.Snapshots()
+		if err != nil {
+			return err
+		}
+
+		if len(snapshots) > 0 {
+			return errors.New("Cannot remove an instance volume that has snapshots")
+		}
+
+		// Snapshots that lost their instance record can't be deleted on their own, so they go with the instance.
+		for _, dbVolSnap := range slices.Backward(dbVolSnaps) {
+			l.Warn("Deleting leftover volume snapshot", logger.Ctx{"snapshot": dbVolSnap.Name})
+
+			snapVol := b.GetVolume(volType, contentType, project.Instance(inst.Project().Name, dbVolSnap.Name), dbVolSnap.Config)
+			snapExists, err := b.driver.HasVolume(snapVol)
+			if err != nil {
+				return fmt.Errorf("Failed checking leftover volume snapshot %q: %w", dbVolSnap.Name, err)
+			}
+
+			// A qcow2 layer that is already merged can still have its mount path.
+			if snapExists || drivers.IsQcow2Block(snapVol) {
+				err = b.driver.DeleteVolumeSnapshot(snapVol, op)
+				if err != nil {
+					return fmt.Errorf("Failed deleting leftover volume snapshot %q: %w", dbVolSnap.Name, err)
+				}
+			}
+
+			err = VolumeDBDelete(b, inst.Project().Name, dbVolSnap.Name, volType)
+			if err != nil {
+				return fmt.Errorf("Failed deleting leftover volume snapshot record %q: %w", dbVolSnap.Name, err)
+			}
+		}
 	}
 
 	// Get the volume name on storage.
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
-	contentType := InstanceContentType(inst)
 
 	// There's no need to pass config as it's not needed when deleting a volume.
 	vol := b.GetVolume(volType, contentType, volStorageName, nil)
@@ -4099,62 +4131,91 @@ func (b *backend) SetInstanceQuota(inst instance.Instance, size string, vmStateS
 	return nil
 }
 
-// MountInstance mounts the instance's root volume.
-func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
-	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
-	l.Debug("MountInstance started")
-	defer l.Debug("MountInstance finished")
+// mountInstanceVolume mounts the instance's own volume and returns it.
+func (b *backend) mountInstanceVolume(inst instance.Instance, op *operations.Operation) (drivers.Volume, error) {
+	var vol drivers.Volume
 
 	err := b.isStatusReady()
 	if err != nil {
-		return nil, err
+		return vol, err
 	}
-
-	reverter := revert.New()
-	defer reverter.Fail()
 
 	// Check we can convert the instance to the volume type needed.
 	volType, err := InstanceTypeToVolumeType(inst.Type())
 	if err != nil {
-		return nil, err
+		return vol, err
 	}
 
 	contentType := InstanceContentType(inst)
 
 	// Get the volume.
-	var vol drivers.Volume
 	volStorageName := project.Instance(inst.Project().Name, inst.Name())
 
 	if inst.ID() > -1 {
 		// Load storage volume from database.
 		dbVol, err := VolumeDBGet(b, inst.Project().Name, inst.Name(), volType)
 		if err != nil {
-			return nil, err
+			return vol, err
 		}
 
 		// Generate the effective root device volume for instance.
 		vol = b.GetVolume(volType, contentType, volStorageName, dbVol.Config)
 		err = b.applyInstanceRootDiskOverrides(inst, &vol)
 		if err != nil {
-			return nil, err
+			return vol, err
 		}
 
 		// A running instance keeps using its disk as it was opened.
 		if util.IsTrue(vol.Config()[drivers.BlockFormatCheckKey]) && !inst.IsRunning() {
 			err = b.checkBlockFormat(inst.Project().Name, inst.Name(), vol, op)
 			if err != nil {
-				return nil, err
+				return vol, err
 			}
 		}
 	} else {
-		contentType := InstanceContentType(inst)
 		vol = b.GetVolume(volType, contentType, volStorageName, nil)
 	}
 
-	err = b.driver.MountVolume(vol, op)
+	return vol, b.driver.MountVolume(vol, op)
+}
+
+// MountInstanceFiles mounts only the instance's own volume, for access to its files, and returns its unmount; a running VM depends on the volumes of its snapshots.
+func (b *backend) MountInstanceFiles(inst instance.Instance, op *operations.Operation) (func() error, error) {
+	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+	l.Debug("MountInstanceFiles started")
+	defer l.Debug("MountInstanceFiles finished")
+
+	vol, err := b.mountInstanceVolume(inst, op)
 	if err != nil {
 		return nil, err
 	}
+
+	return func() error {
+		l.Debug("UnmountInstanceFiles started")
+		defer l.Debug("UnmountInstanceFiles finished")
+
+		_, err := b.driver.UnmountVolume(vol, false, op)
+		if err != nil && !errors.Is(err, drivers.ErrInUse) {
+			return err
+		}
+
+		return nil
+	}, nil
+}
+
+// MountInstance mounts the instance's root volume.
+func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
+	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+	l.Debug("MountInstance started")
+	defer l.Debug("MountInstance finished")
+
+	vol, err := b.mountInstanceVolume(inst, op)
+	if err != nil {
+		return nil, err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	reverter.Add(func() { _, _ = b.driver.UnmountVolume(vol, false, op) })
 
@@ -4251,7 +4312,7 @@ func (b *backend) UnmountInstance(inst instance.Instance, op *operations.Operati
 	// Unmount everything even if one unmount fails, and return the first error.
 	var firstErr error
 
-	if vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
+	if vol.IsVMBlock() && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Get snapshots.
 		volSnaps, err := VolumeDBSnapshotsGet(b, inst.Project().Name, inst.Name(), vol.Type())
 		if err != nil {
@@ -4560,6 +4621,11 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 	// Remove an unused snapshot symlink after storage cleanup.
 	reverter.Add(func() { _ = b.removeInstanceSnapshotSymlinkIfUnused(inst.Type(), inst.Project().Name, inst.Name()) })
 
+	releaseLayer := func() {}
+	if vol.IsVMBlock() && srcDBVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && src.IsRunning() {
+		releaseLayer = holdQcow2Layer(vol, reverter)
+	}
+
 	err = b.driver.CreateVolumeSnapshot(vol, op)
 	if err != nil {
 		return err
@@ -4593,6 +4659,9 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 				_ = b.qcow2DeleteSnapshot(parentVol, vol, src.Project().Name, src, rootDiskName, nil)
 			})
 		}
+
+		// A running VM has its own reference now.
+		releaseLayer()
 	} else {
 		reverter.Add(func() { _ = b.driver.DeleteVolumeSnapshot(vol, op) })
 	}
@@ -8324,7 +8393,7 @@ func (b *backend) UnmountCustomVolume(projectName, volName string, op *operation
 	// Unmount everything even if one unmount fails, and return the first error.
 	var firstErr error
 
-	if vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
+	if vol.IsCustomBlock() && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Get snapshots.
 		volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
 		if err != nil {
@@ -8520,6 +8589,20 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 	volStorageName := project.StorageVolume(projectName, fullSnapshotName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, parentVol.Config)
 
+	var inst instance.Instance
+	var devName string
+	releaseLayer := func() {}
+	if parentVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+		inst, devName, err = b.volumeUsedByRunningInstance(parentVol, projectName)
+		if err != nil {
+			return err
+		}
+
+		if vol.IsCustomBlock() && inst != nil {
+			releaseLayer = holdQcow2Layer(vol, reverter)
+		}
+	}
+
 	// Create the snapshot on the storage device.
 	err = b.driver.CreateVolumeSnapshot(vol, op)
 	if err != nil {
@@ -8533,11 +8616,6 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 
 		reverter.Add(func() { _ = b.driver.Qcow2DeletionCleanup(vol, volStorageParentName) })
 
-		inst, devName, err := b.volumeUsedByRunningInstance(parentVol, projectName)
-		if err != nil {
-			return err
-		}
-
 		// parentVol should already be prepared as an overlay by CreateVolumeSnapshot.
 		// vol will be used as the base.
 		undo, err := b.qcow2CreateSnapshot(parentVolume, vol, projectName, inst, devName, instanceStateful, batch, op)
@@ -8546,11 +8624,17 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 		}
 
 		if undo != nil {
-			// The batch switches the disk, until then this snapshot can only be reverted.
 			reverter.Add(undo)
-			batch.reverter.Add(reverter.Clone().Fail)
 		} else {
 			reverter.Add(func() { _ = b.qcow2DeleteSnapshot(parentVolume, vol, projectName, inst, devName, nil) })
+		}
+
+		// A running VM has its own reference now.
+		releaseLayer()
+
+		// The batch switches the disk, until then this snapshot can only be reverted.
+		if undo != nil {
+			batch.reverter.Add(reverter.Clone().Fail)
 		}
 	}
 
@@ -10484,6 +10568,17 @@ func newQcow2SnapshotBatch() (*qcow2SnapshotBatch, func()) {
 	}
 }
 
+// holdQcow2Layer keeps the disk of a running VM active under the name of its new snapshot until the returned function runs, and during a rollback until the disk has its name back.
+func holdQcow2Layer(snapVol drivers.Volume, reverter *revert.Reverter) func() {
+	snapVol.MountRefCountIncrement()
+	reverter.Add(func() { snapVol.MountRefCountDecrement() })
+
+	return func() {
+		snapVol.MountRefCountDecrement()
+		reverter.Add(func() { snapVol.MountRefCountIncrement() })
+	}
+}
+
 // qcow2CreateSnapshot creates the QCOW2 volume snapshot.
 // With a batch and a running instance, the disk is only prepared and the returned hook reverts that
 // preparation, it must be kept until the batch is committed.
@@ -10537,12 +10632,15 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 		return nil, err
 	}
 
-	parentDiskPath, err := b.driver.GetVolumeDiskPath(vol)
-	if err != nil {
-		return nil, err
-	}
-
+	var parentDiskPath string
 	err = vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, parentOp *operations.Operation) error {
+		// Only a mounted volume keeps its device, another user of a stopped VM can deactivate it until then.
+		var err error
+		parentDiskPath, err = b.driver.GetVolumeDiskPath(vol)
+		if err != nil {
+			return err
+		}
+
 		if running {
 			// Use the snapshot's virtual size as the new volume is still blank.
 			imgInfo, err := drivers.Qcow2Info(snapVolDevPath)
@@ -10558,7 +10656,7 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			return drivers.Qcow2Create(parentDiskPath, "", int64(imgInfo.VirtualSize))
 		}
 
-		err := drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
+		err = drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
 		if err != nil {
 			return err
 		}

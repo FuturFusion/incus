@@ -237,6 +237,11 @@ func (b *mockBackend) UnmountInstance(inst instance.Instance, op *operations.Ope
 	return nil
 }
 
+// MountInstanceFiles mounts an instance volume for access to its files.
+func (b *mockBackend) MountInstanceFiles(inst instance.Instance, op *operations.Operation) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
 // SetInstanceAccessMode switches the storage locks of an instance to the given access mode.
 func (b *mockBackend) SetInstanceAccessMode(inst instance.Instance, mode drivers.VolumeAccessMode, op *operations.Operation) error {
 	return nil

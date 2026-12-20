@@ -3793,12 +3793,12 @@ func (d *disk) Remove(cleanupDependencies bool) error {
 			return err
 		}
 
-		_, err = pool.MountInstance(d.inst, nil)
+		unmount, err := pool.MountInstanceFiles(d.inst, nil)
 		if err != nil {
 			return err
 		}
 
-		defer logger.WarnOnError(func() error { return pool.UnmountInstance(d.inst, nil) }, "Failed to unmount instance")
+		defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 		isoPath := filepath.Join(d.inst.Path(), "config.iso")
 		err = os.Remove(isoPath)

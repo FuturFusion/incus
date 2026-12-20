@@ -1192,52 +1192,23 @@ func FallbackMigrationType(contentType drivers.ContentType) migration.MigrationF
 	return migration.MigrationFSType_RSYNC
 }
 
-// InstanceMount mounts an instance's storage volume (if not already mounted).
-// Please call InstanceUnmount when finished.
-func InstanceMount(pool Pool, inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
-	var err error
-	var mountInfo *MountInfo
-
-	if inst.IsSnapshot() {
-		mountInfo, err = pool.MountInstanceSnapshot(inst, op)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		mountInfo, err = pool.MountInstance(inst, op)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return mountInfo, nil
-}
-
-// InstanceUnmount unmounts an instance's storage volume (if not in use).
-func InstanceUnmount(pool Pool, inst instance.Instance, op *operations.Operation) error {
-	var err error
-
-	if inst.IsSnapshot() {
-		err = pool.UnmountInstanceSnapshot(inst, op)
-	} else {
-		err = pool.UnmountInstance(inst, op)
-	}
-
-	return err
-}
-
 // InstanceDiskBlockSize returns the block device size for the instance's disk.
 // This will mount the instance if not already mounted and will unmount at the end if needed.
 func InstanceDiskBlockSize(pool Pool, inst instance.Instance, op *operations.Operation) (int64, error) {
-	mountInfo, err := InstanceMount(pool, inst, op)
-	if err != nil {
-		return -1, err
-	}
+	if inst.IsSnapshot() {
+		_, err := pool.MountInstanceSnapshot(inst, op)
+		if err != nil {
+			return -1, err
+		}
 
-	defer logger.WarnOnError(func() error { return InstanceUnmount(pool, inst, op) }, "Failed to unmount instance")
+		defer logger.WarnOnError(func() error { return pool.UnmountInstanceSnapshot(inst, op) }, "Failed to unmount instance")
+	} else {
+		unmount, err := pool.MountInstanceFiles(inst, op)
+		if err != nil {
+			return -1, err
+		}
 
-	if mountInfo.DiskPath == "" {
-		return -1, errors.New("No disk path available from mount")
+		defer logger.WarnOnError(unmount, "Failed to unmount instance")
 	}
 
 	volType, err := InstanceTypeToVolumeType(inst.Type())
@@ -1260,9 +1231,18 @@ func InstanceDiskBlockSize(pool Pool, inst instance.Instance, op *operations.Ope
 
 	vol := pool.GetVolume(volType, InstanceContentType(inst), project.Instance(inst.Project().Name, inst.Name()), dbVol.Config)
 
-	blockDiskSize, err := drivers.VolumeBlockSizeBytes(vol, mountInfo.DiskPath)
+	diskPath, err := pool.Driver().GetVolumeDiskPath(vol)
 	if err != nil {
-		return -1, fmt.Errorf("Error getting block disk size %q: %w", mountInfo.DiskPath, err)
+		return -1, fmt.Errorf("Failed getting disk path: %w", err)
+	}
+
+	if diskPath == "" {
+		return -1, errors.New("No disk path available")
+	}
+
+	blockDiskSize, err := drivers.VolumeBlockSizeBytes(vol, diskPath)
+	if err != nil {
+		return -1, fmt.Errorf("Error getting block disk size %q: %w", diskPath, err)
 	}
 
 	return blockDiskSize, nil

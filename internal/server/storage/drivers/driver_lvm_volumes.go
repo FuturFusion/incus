@@ -1277,6 +1277,18 @@ func (d *lvm) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 			return false, fmt.Errorf("Failed to unmount LVM logical volume: %w", err)
 		}
 
+		// Another user may have mounted the volume at its own path, the last one to leave unmounts it there too.
+		if vol.mountCustomPath != "" {
+			ownVol := vol
+			ownVol.mountCustomPath = ""
+			if linux.IsMountPoint(ownVol.MountPath()) {
+				err = TryUnmount(ownVol.MountPath(), 0)
+				if err != nil {
+					return false, fmt.Errorf("Failed to unmount LVM logical volume: %w", err)
+				}
+			}
+		}
+
 		d.logger.Debug("Unmounted logical volume", logger.Ctx{"volName": vol.name, "path": mountPath, "keepBlockDev": keepBlockDev})
 
 		// We only deactivate filesystem volumes if an unmount was needed to better align with our
@@ -1294,6 +1306,14 @@ func (d *lvm) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 		if vol.IsVMBlock() {
 			fsVol := vol.NewVMBlockFilesystemVolume()
 			ourUnmount, err = d.UnmountVolume(fsVol, false, op)
+			if errors.Is(err, ErrInUse) && refCount == 0 && !keepBlockDev {
+				// The config volume has users of its own, none of them deactivates the block volume.
+				_, deactivateErr := d.deactivateVolume(vol)
+				if deactivateErr != nil {
+					return false, deactivateErr
+				}
+			}
+
 			if err != nil {
 				return false, err
 			}

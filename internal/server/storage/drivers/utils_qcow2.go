@@ -369,7 +369,7 @@ func Qcow2MountConfigTask(vol Volume, op *operations.Operation, task func(mountP
 	mountVol.mountCustomPath = mountPath
 	wasMounted := linux.IsMountPoint(mountPath)
 
-	err := mountVol.MountTask(func(mountPath string, op *operations.Operation) error {
+	mountErr := mountVol.MountTask(func(mountPath string, op *operations.Operation) error {
 		taskErr := task(mountVol.MountPath())
 
 		// Return task error if failed.
@@ -379,19 +379,20 @@ func Qcow2MountConfigTask(vol Volume, op *operations.Operation, task func(mountP
 
 		return nil
 	}, op)
-	if err != nil {
-		return err
-	}
 
 	// MountTask delegates unmounting to UnmountVolume(), which calculates the
 	// refCount based on the volume name and type. Since a volume can be mounted
 	// at multiple paths, it is only unmounted when the refCount drops to zero.
 	// In this case, we unmount from customPath if the mount is no longer needed.
 	if !wasMounted && linux.IsMountPoint(mountPath) {
-		err = TryUnmount(mountPath, 0)
-		if err != nil {
+		err := TryUnmount(mountPath, 0)
+		if err != nil && mountErr == nil {
 			return fmt.Errorf("Failed to unmount logical volume: %w", err)
 		}
+	}
+
+	if mountErr != nil {
+		return mountErr
 	}
 
 	// Remove temporary mount path.

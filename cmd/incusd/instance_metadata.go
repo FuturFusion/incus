@@ -112,12 +112,12 @@ func instanceMetadataGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, c, nil)
+	unmount, err := pool.MountInstanceFiles(c, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, c, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine metadata access to the instance directory.
 	root, err := os.OpenRoot(c.Path())
@@ -234,12 +234,12 @@ func instanceMetadataPatch(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, inst, nil)
+	unmount, err := pool.MountInstanceFiles(inst, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, inst, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine metadata access to the instance directory.
 	root, err := os.OpenRoot(inst.Path())
@@ -372,12 +372,12 @@ func instanceMetadataPut(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, inst, nil)
+	unmount, err := pool.MountInstanceFiles(inst, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, inst, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	return doInstanceMetadataUpdate(s, inst, metadata, r)
 }
@@ -495,12 +495,12 @@ func instanceMetadataTemplatesGet(d *Daemon, r *http.Request) response.Response 
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, c, nil)
+	unmount, err := pool.MountInstanceFiles(c, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, c, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine all template access to the instance directory.
 	root, err := os.OpenRoot(c.Path())
@@ -659,12 +659,12 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, c, nil)
+	unmount, err := pool.MountInstanceFiles(c, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, c, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine all template access to the instance directory.
 	root, err := os.OpenRoot(c.Path())
@@ -786,12 +786,12 @@ func instanceMetadataTemplatesDelete(d *Daemon, r *http.Request) response.Respon
 		return response.SmartError(err)
 	}
 
-	_, err = storagePools.InstanceMount(pool, c, nil)
+	unmount, err := pool.MountInstanceFiles(c, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return storagePools.InstanceUnmount(pool, c, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine all template access to the instance directory.
 	root, err := os.OpenRoot(c.Path())

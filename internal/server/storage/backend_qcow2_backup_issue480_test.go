@@ -97,12 +97,13 @@ func (d *issue480Driver) CreateVolumeSnapshot(vol drivers.Volume, _ *operations.
 	return nil
 }
 
-// GetVolumeDiskPath arms final-release faults when both snapshots are mounted.
+// GetVolumeDiskPath arms final-release faults when both snapshots are mounted below a complete head, which the creation of a snapshot doesn't have yet.
 func (d *issue480Driver) GetVolumeDiskPath(vol drivers.Volume) (string, error) {
 	if vol.Name() == d.head && (d.fault == "snapshot_unmount_error" || d.fault == "head_unmount_error") {
 		s0, haveS0 := d.volumes[d.head+"/s0"]
 		s1, haveS1 := d.volumes[d.head+"/s1"]
-		if haveS0 && haveS1 && s0.MountInUse() && s1.MountInUse() {
+		_, err := os.Stat(d.imagePath(d.head))
+		if err == nil && haveS0 && haveS1 && s0.MountInUse() && s1.MountInUse() {
 			d.armed = true
 		}
 	}

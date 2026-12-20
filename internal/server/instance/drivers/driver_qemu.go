@@ -6607,12 +6607,17 @@ func (d *qemu) isDependentDisk(devName string) bool {
 
 // removeImageMetadata deletes a device's metadata image and its persistent bitmaps.
 func (d *qemu) removeImageMetadata(devName string) error {
-	_, err := d.mount()
+	pool, err := d.getStoragePool()
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = d.unmount() }()
+	unmount, err := pool.MountInstanceFiles(d, nil)
+	if err != nil {
+		return err
+	}
+
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	err = os.Remove(d.savedImageMetadataPath(devName))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

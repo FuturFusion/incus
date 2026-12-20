@@ -84,6 +84,7 @@ type Pool interface {
 
 	MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error)
 	UnmountInstance(inst instance.Instance, op *operations.Operation) error
+	MountInstanceFiles(inst instance.Instance, op *operations.Operation) (func() error, error)
 	SetInstanceAccessMode(inst instance.Instance, mode drivers.VolumeAccessMode, op *operations.Operation) error
 	IsInstanceLocked(inst instance.Instance, op *operations.Operation) (bool, error)
 

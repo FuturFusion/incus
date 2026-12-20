@@ -429,12 +429,12 @@ func instanceExecOutputsGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = pool.MountInstance(inst, nil)
+	unmount, err := pool.MountInstanceFiles(inst, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return pool.UnmountInstance(inst, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine access to the exec output directory to avoid following symlinks.
 	root, err := os.OpenRoot(inst.ExecOutputPath())
@@ -553,12 +553,12 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = pool.MountInstance(inst, nil)
+	unmount, err := pool.MountInstanceFiles(inst, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	reverter.Add(func() { _ = pool.UnmountInstance(inst, nil) })
+	reverter.Add(func() { _ = unmount() })
 
 	// Confine access to the exec output directory to avoid following symlinks.
 	root, err := os.OpenRoot(inst.ExecOutputPath())
@@ -682,12 +682,12 @@ func instanceExecOutputDelete(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	_, err = pool.MountInstance(inst, nil)
+	unmount, err := pool.MountInstanceFiles(inst, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
 
-	defer logger.WarnOnError(func() error { return pool.UnmountInstance(inst, nil) }, "Failed to unmount instance")
+	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
 	// Confine access to the exec output directory to avoid following symlinks.
 	root, err := os.OpenRoot(inst.ExecOutputPath())
