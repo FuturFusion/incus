@@ -19,18 +19,18 @@ var (
 	// customVolumeBackups counts the backups in progress per custom volume.
 	customVolumeBackups = map[customVolumeSnapshotKey]int{}
 
-	// customVolumeChanges counts the snapshot restores and deletions in progress per custom volume.
+	// customVolumeChanges counts the restores, refreshes, snapshot deletions and snapshot renames in progress per custom volume.
 	customVolumeChanges = map[customVolumeSnapshotKey]int{}
 )
 
-// reserveCustomVolumeBackup reserves the volumes against snapshot restores and deletions and returns the release.
+// reserveCustomVolumeBackup reserves the volumes against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
 func reserveCustomVolumeBackup(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeBackups, customVolumeChanges, "Custom volume %q on pool %q can't be backed up while it's being restored or its snapshots are being deleted", keys)
+	return reserveCustomVolumes(customVolumeBackups, customVolumeChanges, "Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed", keys)
 }
 
 // reserveCustomVolumeChange reserves the volumes against backups and returns the release.
 func reserveCustomVolumeChange(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeChanges, customVolumeBackups, "Custom volume %q on pool %q is being backed up, it can't be restored and its snapshots can't be deleted", keys)
+	return reserveCustomVolumes(customVolumeChanges, customVolumeBackups, "Custom volume %q on pool %q is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed", keys)
 }
 
 // reserveCustomVolumes counts all of the volumes in counts, or none of them if one is in conflicts, and returns the release.

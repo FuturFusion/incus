@@ -736,6 +736,13 @@ func storagePoolVolumeSnapshotTypePost(d *Daemon, r *http.Request) response.Resp
 
 	// Rename the snapshot.
 	snapshotRename := func(op *operations.Operation) error {
+		release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: volumeName})
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		return pool.RenameCustomVolumeSnapshot(projectName, fullSnapshotName, req.Name, op)
 	}
 

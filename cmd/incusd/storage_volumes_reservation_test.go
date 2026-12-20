@@ -27,8 +27,8 @@ func TestReserveCustomVolumes(t *testing.T) {
 		second  reserve
 		refusal string
 	}{
-		{name: "backup", first: reserveCustomVolumeBackup, second: reserveCustomVolumeChange, refusal: `Custom volume "v2" on pool "pool" is being backed up, it can't be restored and its snapshots can't be deleted`},
-		{name: "change", first: reserveCustomVolumeChange, second: reserveCustomVolumeBackup, refusal: `Custom volume "v2" on pool "pool" can't be backed up while it's being restored or its snapshots are being deleted`},
+		{name: "backup", first: reserveCustomVolumeBackup, second: reserveCustomVolumeChange, refusal: `Custom volume "v2" on pool "pool" is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed`},
+		{name: "change", first: reserveCustomVolumeChange, second: reserveCustomVolumeBackup, refusal: `Custom volume "v2" on pool "pool" can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			release, err := tt.first(v2)

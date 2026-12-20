@@ -394,6 +394,15 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 	createsVolume := !c.refresh
 
 	if c.refresh {
+		// Keep backups out until the transfer has ended.
+		release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
+		if err != nil {
+			c.sendControl(err)
+			return err
+		}
+
+		defer release()
+
 		// A refresh of a missing volume creates it.
 		_, err = storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
 		if err != nil && !response.IsNotFoundError(err) {

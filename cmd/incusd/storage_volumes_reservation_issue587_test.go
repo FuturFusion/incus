@@ -32,8 +32,8 @@ import (
 
 // issue587Refusals returns the refusals of a change and of a backup of the volume.
 func issue587Refusals(pool string, volume string) (string, string) {
-	return fmt.Sprintf("Custom volume %q on pool %q is being backed up, it can't be restored and its snapshots can't be deleted", volume, pool),
-		fmt.Sprintf("Custom volume %q on pool %q can't be backed up while it's being restored or its snapshots are being deleted", volume, pool)
+	return fmt.Sprintf("Custom volume %q on pool %q is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed", volume, pool),
+		fmt.Sprintf("Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed", volume, pool)
 }
 
 // issue587Within returns the result of f, or an error if it takes too long.
