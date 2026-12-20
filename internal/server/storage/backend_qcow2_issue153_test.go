@@ -59,6 +59,10 @@ printf '%s %s\n' "${0##*/}" "$*" >> "$state/trace"
 case "${0##*/}" in
 	lvm) printf 'LVM version: 2.03.22\n' ;;
 	modprobe) ;;
+	qemu-img)
+		[ -s "$state/lv-${last##*/}" ] || missing "$last"
+		printf '{}\n'
+		;;
 	lvdisplay) printf '%s:vg:3:1:-1:0:0:-1:0:0:-1:-1:-1\n' "$last" ;;
 	lvs)
 		[ -s "$file" ] || missing "$last"
@@ -292,7 +296,7 @@ func newIssue153Fixture(t *testing.T, vm bool) *issue153Fixture {
 	t.Setenv("INCUS_DIR", t.TempDir())
 	t.Setenv("INCUS_153_DIR", base.d.dir)
 	binDir := t.TempDir()
-	for _, command := range []string{"lvm", "dmsetup", "lvmlockctl", "sanlock", "modprobe", "btrfs", "lvdisplay", "lvs", "lvchange", "lvrename", "lvremove"} {
+	for _, command := range []string{"lvm", "dmsetup", "lvmlockctl", "sanlock", "modprobe", "btrfs", "lvdisplay", "lvs", "lvchange", "lvrename", "lvremove", "qemu-img"} {
 		err := os.WriteFile(filepath.Join(binDir, command), []byte(issue153Commands), 0o700)
 		require.NoError(t, err)
 	}

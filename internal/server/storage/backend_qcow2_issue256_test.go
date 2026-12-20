@@ -150,7 +150,7 @@ func issue256NewFixture(t *testing.T, vm bool, extraSnapshots ...string) *issue2
 	t.Setenv("INCUS_DIR", t.TempDir())
 	t.Setenv("INCUS_153_DIR", base.d.dir)
 	binDir := t.TempDir()
-	for _, command := range []string{"lvm", "dmsetup", "lvmlockctl", "sanlock", "modprobe", "btrfs", "lvdisplay", "lvs", "lvchange", "lvrename", "lvremove"} {
+	for _, command := range []string{"lvm", "dmsetup", "lvmlockctl", "sanlock", "modprobe", "btrfs", "lvdisplay", "lvs", "lvchange", "lvrename", "lvremove", "qemu-img"} {
 		err := os.WriteFile(filepath.Join(binDir, command), []byte(issue153Commands), 0o700)
 		require.NoError(t, err)
 	}

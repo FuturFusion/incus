@@ -10878,6 +10878,19 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			backingFilename = diskPath
 		}
 
+		childPath := backingFilename
+		if childPath == "" {
+			childPath, err = b.driver.GetQcow2BackingFilePath(vol)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = b.qcow2GrowForCommit(vol, snapVol, childPath, op)
+		if err != nil {
+			return err
+		}
+
 		// The child is moved aside before the commit and replaced by the merged snapshot after it, so a refusal changes nothing and no name keeps an outdated image.
 		err = b.driver.Qcow2CommitHead(snapVol, childName, func() error {
 			return inst.DeleteQcow2Snapshot(devName, snapIndex, backingFilename)
@@ -10955,6 +10968,12 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 				return fmt.Errorf("Cannot find child of qcow2 snapshot %q", snapVol.Name())
 			}
 
+			// Growing the snapshot's volume takes and releases its lock, so it comes before the locks of the commit.
+			err = b.qcow2GrowForCommit(vol, snapVol, destinationVol, op)
+			if err != nil {
+				return err
+			}
+
 			// Lock the images the commit changes, so that a chain still held by another member is left untouched.
 			releaseSnap, err := b.driver.AcquireVolumeExclusive(snapVol)
 			if err != nil {
@@ -11008,6 +11027,23 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	err = b.driver.Qcow2DeletionCleanup(snapVol, childName)
 	if err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// qcow2GrowForCommit makes room in a snapshot's volume for its child's layer, as the disk may have been grown since the snapshot.
+func (b *backend) qcow2GrowForCommit(vol drivers.Volume, snapVol drivers.Volume, childPath string, op *operations.Operation) error {
+	imgInfo, err := drivers.Qcow2Info(childPath)
+	if err != nil {
+		return fmt.Errorf("Failed growing the volume of snapshot %q to take over newer data from %q: %w", snapVol.Name(), childPath, err)
+	}
+
+	// The snapshot may have lost its record, so its volume is described by the parent's config.
+	targetVol := b.GetVolume(vol.Type(), vol.ContentType(), snapVol.Name(), vol.Config())
+	err = b.driver.SetVolumeQuota(targetVol, strconv.Itoa(imgInfo.VirtualSize), false, op)
+	if err != nil && !errors.Is(err, drivers.ErrCannotBeShrunk) {
+		return fmt.Errorf("Failed growing the volume of snapshot %q to take over newer data: %w", snapVol.Name(), err)
 	}
 
 	return nil
