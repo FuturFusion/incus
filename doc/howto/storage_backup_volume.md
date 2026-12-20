@@ -88,6 +88,10 @@ To configure taking a snapshot every day at 6 am, use the following command:
 
     incus storage volume set <pool_name> <volume_name> snapshots.schedule="0 6 * * *"
 
+If other snapshot work delays a scheduled snapshot, the server can take it later.
+When catching up, it takes one snapshot for several missed times and skips those already covered by another snapshot.
+Scheduled times that pass while the server is down are skipped.
+
 When scheduling regular snapshots, consider setting an automatic expiry (`snapshots.expiry`) and a naming pattern for snapshots (`snapshots.pattern`).
 See the {ref}`storage-drivers` documentation for more information about those configuration options.
 

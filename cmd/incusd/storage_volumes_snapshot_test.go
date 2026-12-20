@@ -16,8 +16,12 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/locking"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/response"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
+	"github.com/lxc/incus/v7/internal/server/task"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -202,8 +206,8 @@ func (s *storageVolumesSnapshotTestSuite) runSnapshotTask(opType operationtype.T
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	task, _ := pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(s.d)
-	task(ctx)
+	run, _ := pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(s.d)
+	run(ctx)
 	s.Require().NoError(ctx.Err())
 
 	count := 0
@@ -639,6 +643,128 @@ func (s *storageVolumesSnapshotTestSuite) TestPruneExpiredCustomVolumeSnapshotsI
 		_, running := customVolSnapshotsPruneRunning.Load(snapshot.ID)
 		s.False(running, snapshot.Name)
 	}
+}
+
+// TestCustomVolumeSnapshotTaskMissedMinutes checks that the scheduled times of shared volumes which pass while the task is busy aren't lost.
+func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskMissedMinutes() {
+	type test struct {
+		name     string
+		schedule string
+		other    bool     // Gets snapshots from another member at 00:00 and 05:30.
+		expected []string // Minutes and seconds of the snapshots.
+	}
+
+	tests := []test{
+		{name: "failed", schedule: "2 * * * *", expected: []string{"12:00"}},
+		{name: "covered", schedule: "6 * * * *", other: true, expected: []string{"00:00", "05:30"}},
+		{name: "missed", schedule: "7 * * * *", expected: []string{"12:00"}},
+		{name: "reopened", schedule: "4,9 * * * *", other: true, expected: []string{"00:00", "05:30", "12:00"}},
+	}
+
+	remoteDriverNames := db.StorageRemoteDriverNames
+	db.StorageRemoteDriverNames = func() []string { return []string{"dir"} }
+	defer func() { db.StorageRemoteDriverNames = remoteDriverNames }()
+
+	snapshotTaskFakeClock(s.T(), s.d, func() {
+		s.setupSnapshotItemFailures(true)
+
+		// inPool runs f in a transaction with the ID of the dir pool.
+		inPool := func(f func(ctx context.Context, tx *db.ClusterTx, poolID int64) error) {
+			s.Require().NoError(s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				poolID, err := tx.GetStoragePoolID(ctx, "dirpool")
+				if err != nil {
+					return err
+				}
+
+				return f(ctx, tx, poolID)
+			}))
+		}
+
+		// add creates the volumes, without a member as on a shared pool.
+		add := func(tests ...test) {
+			inPool(func(ctx context.Context, tx *db.ClusterTx, poolID int64) error {
+				for _, tt := range tests {
+					volumePath := filepath.Join(os.Getenv("INCUS_DIR"), "storage-pools", "dirpool", "custom", "default_"+tt.name)
+					s.Require().NoError(os.MkdirAll(volumePath, 0o711))
+					s.Require().NoError(os.WriteFile(filepath.Join(volumePath, "root.img"), make([]byte, 8192), 0o600))
+
+					_, err := tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, tt.name, "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{"snapshots.schedule": tt.schedule}, db.StoragePoolVolumeContentTypeBlock, time.Now())
+					if err != nil {
+						return err
+					}
+				}
+
+				_, err := tx.Tx().ExecContext(ctx, "UPDATE storage_volumes SET node_id = NULL WHERE storage_pool_id = ?", poolID)
+
+				return err
+			})
+		}
+
+		add(tests...)
+
+		// The list of a first run at 01:00 fails, then the prune of the second run waits for the snapshots of volb from 02:00 to 12:00.
+		unlock, err := locking.Lock(context.Background(), storageDrivers.OperationLockName("VolumeSnapshots", "dirpool", storageDrivers.VolumeTypeCustom, "", project.StorageVolume(api.ProjectDefaultName, "volb")))
+		s.Require().NoError(err)
+
+		run, schedule := pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(s.d)
+		err = s.withoutMockMode(func() error {
+			cancelled, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			time.Sleep(time.Minute)
+			run(cancelled)
+
+			stop, _ := task.Start(context.Background(), run, schedule)
+			time.Sleep(4*time.Minute + 30*time.Second)
+			inPool(func(ctx context.Context, tx *db.ClusterTx, poolID int64) error {
+				for _, tt := range tests {
+					if !tt.other {
+						continue
+					}
+
+					for name, age := range map[string]time.Duration{"old": 5*time.Minute + 30*time.Second, "other": 0} {
+						_, err := tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, tt.name+"/"+name, "", db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, time.Now().UTC().Add(-age), time.Time{})
+						if err != nil {
+							return err
+						}
+					}
+				}
+
+				return nil
+			})
+
+			time.Sleep(6*time.Minute + 30*time.Second)
+			unlock()
+
+			// A schedule set at 12:30 doesn't count for the minutes that the run at 12:00 handled.
+			time.Sleep(30 * time.Second)
+			tests = append(tests, test{name: "new", schedule: "7 * * * *"})
+			add(tests[len(tests)-1])
+
+			time.Sleep(time.Minute) // Stop at 13:30, between two runs.
+
+			return stop(time.Minute)
+		})
+		s.Require().NoError(err)
+
+		inPool(func(ctx context.Context, tx *db.ClusterTx, poolID int64) error {
+			for _, tt := range tests {
+				snapshots, err := tx.GetLocalStoragePoolVolumeSnapshotsWithType(ctx, api.ProjectDefaultName, tt.name, db.StoragePoolVolumeTypeCustom, poolID)
+				if err != nil {
+					return err
+				}
+
+				var created []string
+				for _, snapshot := range snapshots {
+					created = append(created, snapshot.CreationDate.Local().Format("04:05"))
+				}
+
+				s.Equal(tt.expected, created, tt.name)
+			}
+
+			return nil
+		})
+	})
 }
 
 func (s *storageVolumesSnapshotTestSuite) TestStoragePoolVolumeSnapshotsContentType() {

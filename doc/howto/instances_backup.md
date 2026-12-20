@@ -93,6 +93,10 @@ To configure taking a snapshot every day at 6 am, use the following command:
 
     incus config set <instance_name> snapshots.schedule="0 6 * * *"
 
+If other snapshot work delays a scheduled snapshot, the server can take it later.
+When catching up, it takes one snapshot for several missed times and skips those already covered by another snapshot.
+Scheduled times that pass while the server is down are skipped.
+
 When scheduling regular snapshots, consider setting an automatic expiry ({config:option}`instance-snapshots:snapshots.expiry`) and a naming pattern for snapshots ({config:option}`instance-snapshots:snapshots.pattern`).
 You should also configure whether you want to take snapshots of instances that are not running ({config:option}`instance-snapshots:snapshots.schedule.stopped`).
 

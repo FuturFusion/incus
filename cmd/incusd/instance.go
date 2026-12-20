@@ -758,11 +758,13 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 var instSnapshotsPruneRunning = sync.Map{}
 
 func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Instance) error {
-	// Find snapshots to delete
+	var failures []error
+
+	// Delete the snapshots sequentially, a failing snapshot doesn't stop the others.
 	for _, snapshot := range snapshots {
 		err := ctx.Err()
 		if err != nil {
-			return err
+			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
 		_, loaded := instSnapshotsPruneRunning.LoadOrStore(snapshot.ID(), struct{}{})
@@ -780,26 +782,38 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 				continue
 			}
 
-			return fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err)
+			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
+			continue
 		}
 
 		err = snapshot.Delete(true, true)
 		release()
 		instSnapshotsPruneRunning.Delete(snapshot.ID())
 		if err != nil {
-			return fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err)
+			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
+			continue
 		}
 
 		logger.Debug("Deleted instance snapshot", logger.Ctx{"project": snapshot.Project().Name, "snapshot": snapshot.Name()})
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.Schedule) {
-	// `f` creates new scheduled instance snapshots and then, prune the expired ones
+	var checked time.Time // Start of the last run that read the schedules.
+
+	// `f` prunes the expired instance snapshots and then creates the scheduled ones
 	f := func(ctx context.Context) {
 		s := d.State()
+		now := time.Now()
+
+		// The first run only looks at its own minute, so that a restart doesn't cause a burst of snapshots.
+		if checked.IsZero() {
+			checked = now.Add(-time.Minute)
+		}
+
+		period := newSnapshotPeriod(now, now.Sub(checked))
 		var instances, expiredSnapshotInstances []instance.Instance
 
 		// Get list of expired instance snapshots for this local member.
@@ -895,7 +909,26 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 				}
 
 				// Check if snapshot is scheduled.
-				if !snapshotIsScheduledNow(schedule, int64(inst.ID())) {
+				due, err := period.isDue(schedule, int64(inst.ID()), func() (time.Time, error) {
+					snapshots, err := dbCluster.GetInstanceSnapshots(ctx, tx.Tx(), dbCluster.InstanceSnapshotFilter{Project: &dbInst.Project, Instance: &dbInst.Name})
+					if err != nil {
+						return time.Time{}, fmt.Errorf("Failed loading snapshots of instance %q (project %q): %w", dbInst.Name, dbInst.Project, err)
+					}
+
+					var last time.Time
+					for _, snapshot := range snapshots {
+						if snapshot.CreationDate.After(last) {
+							last = snapshot.CreationDate
+						}
+					}
+
+					return last, nil
+				})
+				if err != nil {
+					return err
+				}
+
+				if !due {
 					return nil
 				}
 
@@ -914,6 +947,8 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 			logger.Error("Failed getting instance snapshot schedule info", logger.Ctx{"err": err})
 			return
 		}
+
+		checked = now
 
 		// Handle snapshot expiry first before creating new ones to reduce the chances of running out of
 		// disk space.

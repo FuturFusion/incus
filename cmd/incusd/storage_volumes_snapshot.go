@@ -19,6 +19,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/db/query"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
@@ -1491,8 +1492,18 @@ func customVolumeSnapshotTaskMember(seed int64, instanceMembers map[string]struc
 }
 
 func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, task.Schedule) {
+	var checked time.Time // Start of the last run that read the schedules.
+
 	f := func(ctx context.Context) {
 		s := d.State()
+		now := time.Now()
+
+		// The first run only looks at its own minute, so that a restart doesn't cause a burst of snapshots.
+		if checked.IsZero() {
+			checked = now.Add(-time.Minute)
+		}
+
+		period := newSnapshotPeriod(now, now.Sub(checked))
 		var volumes, remoteVolumes, expiredSnapshots, expiredRemoteSnapshots []db.StorageVolumeArgs
 		var memberCount int
 		var onlineMemberIDs []int64
@@ -1566,7 +1577,32 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 				}
 
 				// Check if snapshot is scheduled.
-				if !snapshotIsScheduledNow(schedule, v.ID) {
+				due, err := period.isDue(schedule, v.ID, func() (time.Time, error) {
+					var last time.Time
+
+					// Only read the dates, as there can be many missed volumes to look at in this transaction.
+					err := query.Scan(ctx, tx.Tx(), "SELECT creation_date FROM storage_volumes_snapshots WHERE storage_volume_id=?", func(scan func(dest ...any) error) error {
+						var created time.Time
+
+						err := scan(&created)
+						if err != nil {
+							return err
+						}
+
+						if created.After(last) {
+							last = created
+						}
+
+						return nil
+					}, v.ID)
+
+					return last, err
+				})
+				if err != nil {
+					return fmt.Errorf("Failed getting last snapshot of custom volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
+				}
+
+				if !due {
 					continue
 				}
 
@@ -1619,6 +1655,8 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 			logger.Error("Failed getting custom volume info", logger.Ctx{"err": err})
 			return
 		}
+
+		checked = now
 
 		localMemberID := s.DB.Cluster.GetNodeID()
 

@@ -25,18 +25,53 @@ var SnapshotScheduleAliases = map[string]string{
 	"@never":    "",
 }
 
-func snapshotIsScheduledNow(spec string, subjectID int64) bool {
-	result := false
+// snapshotPeriod holds the scheduled times that a run of a snapshot task looks at.
+type snapshotPeriod struct {
+	after   time.Time // End of the period of the last run.
+	through time.Time // End of the current minute, as a snapshot is taken in the minute before its scheduled time.
+}
 
-	specs := buildCronSpecs(spec, subjectID)
-	for _, curSpec := range specs {
-		isNow, err := cronSpecIsNow(curSpec)
-		if err == nil && isNow {
-			result = true
+// newSnapshotPeriod returns the period of a run starting now. It relies on the elapsed time since the last run because the clock may have been changed.
+func newSnapshotPeriod(now time.Time, elapsed time.Duration) snapshotPeriod {
+	return snapshotPeriod{after: endOfMinute(now.Add(-elapsed)), through: endOfMinute(now)}
+}
+
+// isDue returns whether the schedule has a time in the current minute, or else one missed by the last run that no snapshot was taken for since.
+func (p snapshotPeriod) isDue(spec string, subjectID int64, lastSnapshot func() (time.Time, error)) (bool, error) {
+	current := p.through.Add(-time.Minute)
+	if !p.after.After(current) && snapshotIsScheduled(spec, subjectID, current, p.through) {
+		return true, nil
+	}
+
+	if !p.after.Before(current) || !snapshotIsScheduled(spec, subjectID, p.after, current) {
+		return false, nil
+	}
+
+	last, err := lastSnapshot()
+	if err != nil {
+		return false, err
+	}
+
+	// The schedule is in local time, unlike the dates of the database.
+	covered := endOfMinute(last.In(current.Location()))
+
+	return snapshotIsScheduled(spec, subjectID, covered, current), nil
+}
+
+func endOfMinute(t time.Time) time.Time {
+	return t.Truncate(time.Minute).Add(time.Minute)
+}
+
+// snapshotIsScheduled returns whether the schedule has a time later than after, up to and including through.
+func snapshotIsScheduled(spec string, subjectID int64, after time.Time, through time.Time) bool {
+	for _, curSpec := range buildCronSpecs(spec, subjectID) {
+		next, err := gronx.NextTickAfter(curSpec, after, false)
+		if err == nil && !next.After(through) {
+			return true
 		}
 	}
 
-	return result
+	return false
 }
 
 func buildCronSpecs(spec string, subjectID int64) []string {
@@ -95,28 +130,4 @@ func getObfuscatedTimeValuesForSubject(subjectID int64) (string, string) {
 	}
 
 	return minuteResult, hourResult
-}
-
-func cronSpecIsNow(spec string) (bool, error) {
-	// Check if it's time to snapshot
-	now := time.Now()
-
-	// Truncate the time now back to the start of the minute.
-	// This is needed because the cron scheduler will add a minute to the scheduled time
-	// and we don't want the next scheduled time to roll over to the next minute and break
-	// the time comparison below.
-	now = now.Truncate(time.Minute)
-
-	// Calculate the next scheduled time based on the snapshots.schedule
-	// pattern and the time now.
-	next, err := gronx.NextTickAfter(spec, now, false)
-	if err != nil {
-		return false, fmt.Errorf("Could not parse cron '%s': %w", spec, err)
-	}
-
-	if !now.Add(time.Minute).Equal(next) {
-		return false, nil
-	}
-
-	return true, nil
 }
