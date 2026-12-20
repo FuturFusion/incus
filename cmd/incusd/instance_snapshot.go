@@ -361,6 +361,11 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 
 		defer release()
 
+		inst, err := loadReservedInstance(s, projectName, name)
+		if err != nil {
+			return err
+		}
+
 		inst.SetOperation(op)
 		return inst.Snapshot(req.Name, expiry, req.Stateful)
 	}
@@ -565,7 +570,7 @@ func snapshotPut(s *state.State, r *http.Request, snapInst instance.Instance) re
 
 		// Update instance configuration
 		do = func(op *operations.Operation) error {
-			release, err := reserveSnapshotChange(snapInst)
+			snapInst, release, err := reserveSnapshotChange(s, snapInst)
 			if err != nil {
 				return err
 			}
@@ -837,7 +842,7 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 	}
 
 	rename := func(op *operations.Operation) error {
-		release, err := reserveSnapshotChange(snapInst)
+		snapInst, release, err := reserveSnapshotChange(s, snapInst)
 		if err != nil {
 			return err
 		}
@@ -927,6 +932,11 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 
 		defer release()
 
+		snapInst, err := loadReservedInstance(s, snapInst.Project().Name, snapInst.Name())
+		if err != nil {
+			return err
+		}
+
 		releaseVolumes, err := reserveDependentVolumesChange(s, snapInst.Project().Name, parentName)
 		if err != nil {
 			return err
@@ -952,9 +962,20 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 	return operations.OperationResponse(op)
 }
 
-// reserveSnapshotChange registers a snapshot change on the parent instance; refused while it's moved or deleted.
-func reserveSnapshotChange(snapInst instance.Instance) (func(), error) {
+// reserveSnapshotChange registers a snapshot change on the parent instance and returns the snapshot as it is by then, with the release; refused while the instance is moved or deleted, or on another member.
+func reserveSnapshotChange(s *state.State, snapInst instance.Instance) (instance.Instance, func(), error) {
 	parentName, _, _ := api.GetParentAndSnapshotName(snapInst.Name())
 
-	return operationlock.ReserveSnapshotChange(snapInst.Project().Name, parentName)
+	release, err := operationlock.ReserveSnapshotChange(snapInst.Project().Name, parentName)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	current, err := loadReservedInstance(s, snapInst.Project().Name, snapInst.Name())
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+
+	return current, release, nil
 }

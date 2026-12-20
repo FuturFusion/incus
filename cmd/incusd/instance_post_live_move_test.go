@@ -224,6 +224,7 @@ func (s *instanceMoveTestSuite) liveMoveRequireRefused(result liveMoveAttempts, 
 // TestLiveMoveClusterRefusesChanges checks live cluster moves from their first snapshot capture through the destination request.
 func (s *instanceMoveTestSuite) TestLiveMoveClusterRefusesChanges() {
 	client := s.setupMoveSource()
+	s.issue616Expire("s1")
 	createBackup := s.allowStoredBackups(client)
 	s.liveMoveFakeCriu()
 	s.Require().NoError(client.CreateProject(api.ProjectsPost{Name: "p2"}))
@@ -272,7 +273,7 @@ func (s *instanceMoveTestSuite) TestLiveMoveClusterRefusesChanges() {
 		s.Require().NotEmpty(captures)
 		s.ErrorIs(captures[0], operationlock.ErrSnapshotsLocked)
 		s.EqualError(captures[0], crossMemberSnapshotRefusal)
-		s.requireSnapshotsUnchanged("c1")
+		s.requireMoveSnapshots("c1", issue616Past)
 		s.requireNoBackups("c1")
 		s.crossMemberRequireReleased("c1")
 	}
@@ -281,6 +282,7 @@ func (s *instanceMoveTestSuite) TestLiveMoveClusterRefusesChanges() {
 // TestLiveMoveNearLiveProtectsEveryRound checks owned snapshot creation, every copy round and source deletion.
 func (s *instanceMoveTestSuite) TestLiveMoveNearLiveProtectsEveryRound() {
 	client := s.setupMoveSource()
+	s.issue616Expire("s1")
 	createBackup := s.allowStoredBackups(client)
 	st := s.d.State()
 	source, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
@@ -436,6 +438,7 @@ func (s *instanceMoveTestSuite) TestLiveMoveRefusedWhileChangesRun() {
 // TestLiveMigrationRefusesChanges checks live sends with snapshots, instance-only sends and move intent in both outcomes.
 func (s *instanceMoveTestSuite) TestLiveMigrationRefusesChanges() {
 	client := s.setupMoveSource()
+	s.issue616Expire("s1")
 	createBackup := s.allowStoredBackups(client)
 	s.liveMoveFakeCriu()
 
@@ -487,7 +490,7 @@ func (s *instanceMoveTestSuite) TestLiveMigrationRefusesChanges() {
 					s.Require().FailNow("The migration made no probes")
 				}
 
-				s.requireSnapshotsUnchanged("c1")
+				s.requireMoveSnapshots("c1", issue616Past)
 				s.requireNoBackups("c1")
 				s.crossMemberRequireReleased("c1")
 			}()
@@ -631,11 +634,11 @@ func (s *instanceMoveTestSuite) TestLiveMoveNearLiveRollbackStartupSnapshot() {
 
 // TestLiveMoveScheduledSnapshotsContinue checks that a reserved instance doesn't end the scheduled batch.
 func (s *instanceMoveTestSuite) TestLiveMoveScheduledSnapshotsContinue() {
-	s.setupMoveSource()
 	st := s.d.State()
-	first, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
-	s.Require().NoError(err)
-	second, createOp, _, err := instance.CreateInternal(st, db.InstanceArgs{Type: instancetype.Container, Name: "c2"}, nil, true, true, false)
+	first := s.issue616Create("c1", issue616Schedule())
+	s.Require().NoError(first.Snapshot("s1", time.Time{}, false))
+	s.Require().NoError(first.Snapshot("s2", time.Time{}, false))
+	second, createOp, _, err := instance.CreateInternal(st, db.InstanceArgs{Type: instancetype.Container, Name: "c2", Config: issue616Schedule()}, nil, true, true, false)
 	s.Require().NoError(err)
 	createOp.Done(nil)
 	s.createVolumeRecord("c2", daemonTestSuiteDefaultStoragePool)

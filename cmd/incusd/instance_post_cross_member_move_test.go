@@ -414,6 +414,7 @@ func (s *instanceMoveTestSuite) TestCrossMemberProjectMoveKeepsSnapshots() {
 // TestCrossMemberMoveSkipsPrune checks that the expiry prune leaves the snapshots of an instance moved to another member to a later run.
 func (s *instanceMoveTestSuite) TestCrossMemberMoveSkipsPrune() {
 	client := s.setupMoveSource()
+	s.issue616Expire("s1")
 	s.Req.NoError(client.CreateProject(api.ProjectsPost{Name: "p2"}))
 	st := s.d.State()
 
@@ -422,7 +423,7 @@ func (s *instanceMoveTestSuite) TestCrossMemberMoveSkipsPrune() {
 	op.Done(nil)
 
 	s.createVolumeRecord("c9", daemonTestSuiteDefaultStoragePool)
-	s.Req.NoError(other.Snapshot("s1", time.Time{}, false))
+	s.Req.NoError(other.Snapshot("s1", issue616Past, false))
 
 	expired := make([]instance.Instance, 0, 2)
 	for _, name := range []string{"c1/s1", "c9/s1"} {
@@ -451,7 +452,7 @@ func (s *instanceMoveTestSuite) TestCrossMemberMoveSkipsPrune() {
 	}
 
 	// The moved instance kept its snapshot, the other one lost its own.
-	s.requireSnapshotsUnchanged("c1")
+	s.requireMoveSnapshots("c1", issue616Past)
 
 	snaps, err := other.Snapshots()
 	s.Req.NoError(err)

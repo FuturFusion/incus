@@ -59,11 +59,18 @@ func (s *containerTestSuite) TestAutoCreateInstanceSnapshotsItemFailures() {
 		return names
 	}
 
+	scheduled := func(name string, pattern string, volumeRecord bool) instance.Instance {
+		config := issue616Schedule()
+		config["snapshots.pattern"] = pattern
+
+		return s.snapshotScheduleInstance(name, config, volumeRecord)
+	}
+
 	// c1 fails in storage (no volume record), c2 has no usable snapshot name, c4 renders a snapshot name with a space.
-	c1 := s.snapshotScheduleInstance("c1", nil, false)
-	c2 := s.snapshotScheduleInstance("c2", map[string]string{"snapshots.pattern": "snap%d-%d"}, true)
-	c3 := s.snapshotScheduleInstance("c3", nil, true)
-	c4 := s.snapshotScheduleInstance("c4", map[string]string{"snapshots.pattern": "daily 1"}, true)
+	c1 := scheduled("c1", "", false)
+	c2 := scheduled("c2", "snap%d-%d", true)
+	c3 := scheduled("c3", "", true)
+	c4 := scheduled("c4", "daily 1", true)
 
 	err := autoCreateInstanceSnapshots(context.Background(), st, []instance.Instance{c1, c2, c3, c4})
 	s.EqualError(err, `Error creating snapshot "snap0" for instance "c1" (project "default"): Failed getting instance pool: Instance storage pool not found`+"\n"+
@@ -217,9 +224,14 @@ func (s *containerTestSuite) TestPruneExpiredInstanceSnapshotsItemFailures() {
 		return len(snaps) > 0
 	}
 
-	for _, i := range []int{0, 2} {
-		expired[i] = &snapshotScheduleDelete{Instance: expired[i], fail: errors.New("No space left on device")}
+	full := func(inst instance.Instance) instance.Instance {
+		return &snapshotScheduleDelete{Instance: inst, fail: errors.New("No space left on device")}
 	}
+
+	restoreFirst := liveMoveWrapLoad("c1/old", full)
+	defer restoreFirst()
+	restoreLast := liveMoveWrapLoad("c3/old", full)
+	defer restoreLast()
 
 	// A cancelled prune stops before the next snapshot.
 	ctx, cancel := context.WithCancel(context.Background())

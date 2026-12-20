@@ -805,7 +805,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		defer moveOp.Done(nil)
 
 		// Load the source again, as it may have changed before the move took its lock.
-		inst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+		inst, err = loadReservedInstance(s, inst.Project().Name, inst.Name())
 		if err != nil {
 			return err
 		}
@@ -827,7 +827,7 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 		defer releaseMove()
 
 		// Load the source again, as it may have changed before the move reserved it.
-		inst, err = instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+		inst, err = loadReservedInstance(s, inst.Project().Name, inst.Name())
 		if err != nil {
 			return err
 		}

@@ -132,6 +132,11 @@ func issue349EvacuationFixture(t *testing.T, withTarget bool) (*state.State, map
 	})
 	require.NoError(t, err)
 
+	// The evacuation loads an instance again before it moves it.
+	for name, inst := range byName {
+		t.Cleanup(liveMoveWrapLoad(name, func(_ instance.Instance) instance.Instance { return inst }))
+	}
+
 	return s, byName
 }
 

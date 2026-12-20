@@ -382,8 +382,8 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		// Load the instance again, as a restore may have changed it before the backup was admitted.
-		inst, err = instance.LoadByProjectAndName(s, projectName, name)
+		// Load the instance again, as a restore or move may have changed it before the backup was admitted.
+		inst, err = loadReservedInstance(s, projectName, name)
 		if err != nil {
 			releaseInstance()
 			return err

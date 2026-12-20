@@ -748,6 +748,23 @@ func instanceLoadNodeProjectAll(ctx context.Context, s *state.State, projectName
 	return instances, nil
 }
 
+// errInstanceMoved is returned when an instance isn't on this member any more.
+var errInstanceMoved = errors.New("Instance is on another cluster member")
+
+// loadReservedInstance loads an instance or snapshot again once its change is admitted, as a move that ended before may have changed it or taken it to another member.
+func loadReservedInstance(s *state.State, projectName string, name string) (instance.Instance, error) {
+	inst, err := instance.LoadByProjectAndName(s, projectName, name)
+	if err != nil {
+		return nil, err
+	}
+
+	if inst.Location() != s.ServerName {
+		return nil, fmt.Errorf("%w: %q in project %q is located on %q", errInstanceMoved, name, projectName, inst.Location())
+	}
+
+	return inst, nil
+}
+
 func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances []instance.Instance) error {
 	var failures []error
 
@@ -758,36 +775,75 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
-		l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
-
-		snapshotName, err := instance.NextSnapshotName(s, inst, "snap%d")
+		err = autoCreateInstanceSnapshot(s, inst.Project().Name, inst.Name())
 		if err != nil {
-			l.Error("Error retrieving next snapshot name", logger.Ctx{"err": err})
-			failures = append(failures, fmt.Errorf("Error retrieving next snapshot name for instance %q (project %q): %w", inst.Name(), inst.Project().Name, err))
-			continue
-		}
-
-		expiry, err := internalInstance.GetExpiry(time.Now(), inst.ExpandedConfig()["snapshots.expiry"])
-		if err != nil {
-			l.Error("Error getting snapshots.expiry date", logger.Ctx{"err": err})
-			failures = append(failures, fmt.Errorf("Error getting snapshot expiry for instance %q (project %q): %w", inst.Name(), inst.Project().Name, err))
-			continue
-		}
-
-		err = inst.Snapshot(snapshotName, expiry, false)
-		if err != nil {
-			// The instance is being moved, migrated or deleted, so leave it to a later run and go on with the others, as the prune does.
-			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
-				l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"snapshot": snapshotName, "err": err})
-				continue
-			}
-
-			l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
-			failures = append(failures, fmt.Errorf("Error creating snapshot %q for instance %q (project %q): %w", snapshotName, inst.Name(), inst.Project().Name, err))
+			failures = append(failures, err)
 		}
 	}
 
 	return errors.Join(failures...)
+}
+
+// autoCreateInstanceSnapshot creates the scheduled snapshot of an instance, unless the instance left this member or lost its schedule since the listing.
+func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName string) error {
+	l := logger.AddContext(logger.Ctx{"project": projectName, "instance": instanceName})
+
+	release, err := operationlock.ReserveSnapshotChange(projectName, instanceName)
+	if err != nil {
+		// The instance is being moved, migrated or deleted, so leave it to a later run and go on with the others, as the prune does.
+		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+			l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"err": err})
+			return nil
+		}
+
+		l.Error("Error reserving instance for its scheduled snapshot", logger.Ctx{"err": err})
+		return fmt.Errorf("Error reserving instance %q (project %q) for its scheduled snapshot: %w", instanceName, projectName, err)
+	}
+
+	defer release()
+
+	inst, err := loadReservedInstance(s, projectName, instanceName)
+	if err != nil {
+		if errors.Is(err, errInstanceMoved) || api.StatusErrorCheck(err, http.StatusNotFound) {
+			l.Debug("Skipped scheduled snapshot of an instance that isn't on this member any more", logger.Ctx{"err": err})
+			return nil
+		}
+
+		l.Error("Error loading instance for its scheduled snapshot", logger.Ctx{"err": err})
+		return fmt.Errorf("Error loading instance %q (project %q) for its scheduled snapshot: %w", instanceName, projectName, err)
+	}
+
+	config := inst.ExpandedConfig()
+	if config["snapshots.schedule"] == "" || (util.IsFalseOrEmpty(config["snapshots.schedule.stopped"]) && !inst.IsRunning()) {
+		l.Debug("Skipped scheduled snapshot that the instance doesn't want any more")
+		return nil
+	}
+
+	snapshotName, err := instance.NextSnapshotName(s, inst, "snap%d")
+	if err != nil {
+		l.Error("Error retrieving next snapshot name", logger.Ctx{"err": err})
+		return fmt.Errorf("Error retrieving next snapshot name for instance %q (project %q): %w", instanceName, projectName, err)
+	}
+
+	expiry, err := internalInstance.GetExpiry(time.Now(), config["snapshots.expiry"])
+	if err != nil {
+		l.Error("Error getting snapshots.expiry date", logger.Ctx{"err": err})
+		return fmt.Errorf("Error getting snapshot expiry for instance %q (project %q): %w", instanceName, projectName, err)
+	}
+
+	err = inst.Snapshot(snapshotName, expiry, false)
+	if err != nil {
+		// A delete of the instance isn't refused by the reservation, so it may have started since.
+		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+			l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"snapshot": snapshotName, "err": err})
+			return nil
+		}
+
+		l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
+		return fmt.Errorf("Error creating snapshot %q for instance %q (project %q): %w", snapshotName, instanceName, projectName, err)
+	}
+
+	return nil
 }
 
 var instSnapshotsPruneRunning = sync.Map{}
@@ -802,52 +858,76 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, s *state.State, snapshot
 			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
 
-		_, loaded := instSnapshotsPruneRunning.LoadOrStore(snapshot.ID(), struct{}{})
-		if loaded {
-			continue // Deletion of this snapshot is already running, skip.
-		}
-
-		parentName, _, _ := api.GetParentAndSnapshotName(snapshot.Name())
-		release, err := operationlock.ReserveSnapshotPrune(snapshot.Project().Name, parentName)
-		if err != nil {
-			instSnapshotsPruneRunning.Delete(snapshot.ID())
-
-			// A backup, cross-member move or live migration is in progress, a later run prunes the snapshot if it's still there.
-			if errors.Is(err, operationlock.ErrSnapshotsLocked) {
-				continue
-			}
-
-			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
-			continue
-		}
-
-		releaseVolumes, err := reserveDependentVolumesChange(s, snapshot.Project().Name, parentName)
-		if err != nil {
-			release()
-			instSnapshotsPruneRunning.Delete(snapshot.ID())
-
-			// A dependent volume is being backed up, a later run prunes the snapshot if it's still there.
-			if api.StatusErrorCheck(err, http.StatusConflict) {
-				continue
-			}
-
-			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
-			continue
-		}
-
-		err = snapshot.Delete(true, true)
-		releaseVolumes()
-		release()
-		instSnapshotsPruneRunning.Delete(snapshot.ID())
+		err = pruneExpiredInstanceSnapshot(s, snapshot)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
-			continue
 		}
-
-		logger.Debug("Deleted instance snapshot", logger.Ctx{"project": snapshot.Project().Name, "snapshot": snapshot.Name()})
 	}
 
 	return errors.Join(failures...)
+}
+
+// pruneExpiredInstanceSnapshot deletes an expired snapshot, unless its instance is busy or left this member, or the snapshot is gone or not expired any more.
+func pruneExpiredInstanceSnapshot(s *state.State, snapshot instance.Instance) error {
+	_, loaded := instSnapshotsPruneRunning.LoadOrStore(snapshot.ID(), struct{}{})
+	if loaded {
+		return nil // Deletion of this snapshot is already running, skip.
+	}
+
+	defer instSnapshotsPruneRunning.Delete(snapshot.ID())
+
+	l := logger.AddContext(logger.Ctx{"project": snapshot.Project().Name, "snapshot": snapshot.Name()})
+
+	parentName, _, _ := api.GetParentAndSnapshotName(snapshot.Name())
+	release, err := operationlock.ReserveSnapshotPrune(snapshot.Project().Name, parentName)
+	if err != nil {
+		// A backup, cross-member move or live migration is in progress, a later run prunes the snapshot if it's still there.
+		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer release()
+
+	current, err := loadReservedInstance(s, snapshot.Project().Name, snapshot.Name())
+	if err != nil {
+		if errors.Is(err, errInstanceMoved) || api.StatusErrorCheck(err, http.StatusNotFound) {
+			l.Debug("Skipped expired instance snapshot that isn't on this member any more", logger.Ctx{"err": err})
+			return nil
+		}
+
+		return err
+	}
+
+	// This is the rule of the query for expired snapshots.
+	expiry := current.ExpiryDate()
+	if expiry.Unix() <= 0 || time.Now().Before(expiry) {
+		l.Debug("Skipped instance snapshot that isn't expired any more")
+		return nil
+	}
+
+	releaseVolumes, err := reserveDependentVolumesChange(s, snapshot.Project().Name, parentName)
+	if err != nil {
+		// A dependent volume is being backed up, a later run prunes the snapshot if it's still there.
+		if api.StatusErrorCheck(err, http.StatusConflict) {
+			return nil
+		}
+
+		return err
+	}
+
+	defer releaseVolumes()
+
+	err = current.Delete(true, true)
+	if err != nil {
+		return err
+	}
+
+	l.Debug("Deleted instance snapshot")
+
+	return nil
 }
 
 func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.Schedule) {

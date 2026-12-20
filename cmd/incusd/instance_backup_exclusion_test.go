@@ -274,6 +274,7 @@ func (s *instanceMoveTestSuite) backupExclusionDeleteSnapshot(client incus.Insta
 
 // backupExclusionPrune runs the expiry prune of the snapshot name of "c1" and returns its error.
 func (s *instanceMoveTestSuite) backupExclusionPrune(name string) error {
+	s.issue616Expire(name)
 	snap, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1/"+name)
 	s.Require().NoError(err)
 
@@ -341,23 +342,28 @@ func (s *instanceMoveTestSuite) backupExclusionHoldDeletion(client incus.Instanc
 	release := sync.OnceFunc(func() { close(held.release) })
 	done := make(chan error, 1)
 
+	name := "c1/s1"
+	if holder == "prune" {
+		s.issue616Expire("s2")
+		name = "c1/s2"
+	}
+
+	restore := liveMoveWrapLoad(name, func(inst instance.Instance) instance.Instance {
+		held.Instance = inst
+
+		return held
+	})
+	defer restore()
+
 	if holder == "delete" {
-		restore := liveMoveWrapLoad("c1/s1", func(inst instance.Instance) instance.Instance {
-			held.Instance = inst
-
-			return held
-		})
-		defer restore()
-
 		op, err := client.DeleteInstanceSnapshot("c1", "s1")
 		req.NoError(err)
 		go func() { done <- liveMoveWait(op, nil) }()
 	} else {
-		snap, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1/s2")
+		snap, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, name)
 		req.NoError(err)
-		held.Instance = snap
 		go func() {
-			done <- pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), []instance.Instance{held})
+			done <- pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), []instance.Instance{snap})
 		}()
 	}
 

@@ -257,7 +257,7 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 
 	defer snapOp.Done(nil)
 
-	inst, err := instance.LoadByProjectAndName(s, projectName, name)
+	inst, err := loadReservedInstance(s, projectName, name)
 	if err != nil {
 		return err
 	}

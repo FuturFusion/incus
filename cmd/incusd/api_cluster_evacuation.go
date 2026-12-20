@@ -522,15 +522,26 @@ func evacuateActionStays(action string) bool {
 	return action == "stop" || action == "stateful-stop" || action == "force-stop"
 }
 
-// evacuateReloadInstance reloads the instance, returning nil if it was deleted since the evacuation started.
-func evacuateReloadInstance(s *state.State, inst instance.Instance) (instance.Instance, error) {
+// evacuateReloadInstance reloads the instance, returning nil if it was deleted or moved off the evacuated member since the evacuation started.
+func evacuateReloadInstance(s *state.State, inst instance.Instance, srcMemberName string) (instance.Instance, error) {
+	l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+
 	current, err := instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
 	if api.StatusErrorCheck(err, http.StatusNotFound) {
-		logger.Info("Instance was deleted during its evacuation", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+		l.Info("Instance was deleted during its evacuation")
 		return nil, nil
 	}
 
-	return current, err
+	if err != nil {
+		return nil, err
+	}
+
+	if current.Location() != srcMemberName {
+		l.Info("Instance was moved away during its evacuation", logger.Ctx{"location": current.Location()})
+		return nil, nil
+	}
+
+	return current, nil
 }
 
 // evacuateStopInstanceStep stops the instance if its action requires it.
@@ -546,7 +557,7 @@ func evacuateStopInstanceStep(inst instance.Instance, plan evacuateInstancePlan,
 		return nil
 	}
 
-	current, loadErr := evacuateReloadInstance(opts.s, inst)
+	current, loadErr := evacuateReloadInstance(opts.s, inst, opts.srcMemberName)
 	if loadErr == nil && current == nil {
 		return nil
 	}
@@ -562,24 +573,27 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 	action := plan.action
 	isRunning := plan.isRunning
 	if action == "live-migrate" || action == "refresh-migrate" {
-		// Not stopped by us, so it may have stopped on its own or been deleted since the plan was made.
+		// Not stopped by us, so it may have stopped on its own since the plan was made.
 		isRunning = inst.IsRunning()
 		if !isRunning {
 			action = "migrate"
-
-			var err error
-			inst, err = evacuateReloadInstance(opts.s, inst)
-			if err != nil {
-				return false, err
-			}
-
-			if inst == nil {
-				return false, nil
-			}
 		}
 	} else if action != "migrate" {
 		// Done with this instance.
 		return false, nil
+	}
+
+	// A stopped instance may have been deleted or moved since the plan was made.
+	if action == "migrate" {
+		var err error
+		inst, err = evacuateReloadInstance(opts.s, inst, opts.srcMemberName)
+		if err != nil {
+			return false, err
+		}
+
+		if inst == nil {
+			return false, nil
+		}
 	}
 
 	// Find a new location for the instance.
@@ -624,6 +638,12 @@ func evacuateMoveInstanceStep(ctx context.Context, inst instance.Instance, plan 
 
 	// After a failed move, return the instance to move again, or nil with the result once it was deleted, reported or started where the move left it.
 	handleFailure := func(moved instance.Instance, failedAction string, moveErr error) (instance.Instance, error) {
+		// Another request moved the instance away before this move was admitted.
+		if errors.Is(moveErr, errInstanceMoved) {
+			l.Info("Instance was moved away during its evacuation")
+			return nil, nil
+		}
+
 		// A move that kept its copy on the target deleted the source or tried to, so the instance is neither gone nor to be moved again.
 		keptCopy := errors.As(moveErr, new(nearLiveKeptCopyError))
 		if keptCopy {

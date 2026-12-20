@@ -166,6 +166,11 @@ func (s *instanceMoveTestSuite) changeSnapshots(client incus.InstanceServer) map
 
 // requireSnapshotsUnchanged checks that the instance still has exactly the snapshots "s1" and "s2", without expiry.
 func (s *instanceMoveTestSuite) requireSnapshotsUnchanged(name string) {
+	s.requireMoveSnapshots(name, time.Time{})
+}
+
+// requireMoveSnapshots checks that the instance still has exactly the snapshots "s1", with the given expiry, and "s2", without one.
+func (s *instanceMoveTestSuite) requireMoveSnapshots(name string, s1Expiry time.Time) {
 	inst, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, name)
 	s.Req.NoError(err)
 
@@ -175,7 +180,12 @@ func (s *instanceMoveTestSuite) requireSnapshotsUnchanged(name string) {
 	names := make([]string, 0, len(snaps))
 	for _, snap := range snaps {
 		names = append(names, snap.Name())
-		s.True(snap.ExpiryDate().IsZero(), snap.Name())
+		expiry := time.Time{}
+		if snap.Name() == name+"/s1" {
+			expiry = s1Expiry
+		}
+
+		s.True(snap.ExpiryDate().Equal(expiry), snap.Name())
 	}
 
 	s.Equal([]string{name + "/s1", name + "/s2"}, names)
