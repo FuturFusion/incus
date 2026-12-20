@@ -109,6 +109,7 @@ Incus resizes the restored volume to its configured size where possible and logs
 
 On the same cluster member, Incus refuses to restore or refresh a volume, or to delete or rename its snapshots, while the volume is being backed up.
 It also refuses to start a backup while any of these operations is in progress.
+The same holds while a volume of a `qcow2` pool (`lvmcluster`) is copied, moved or refreshed: its snapshots can't be deleted, renamed or restored until the copy ends, and an expired snapshot is deleted by a later run of the expiry.
 
 You can also restore a snapshot into a new custom storage volume, either in the same storage pool or in a different one (even a remote storage pool).
 To do so, use the following command:

@@ -80,6 +80,8 @@ To delete a snapshot, use the following command:
 
     incus snapshot delete <instance_name> <snapshot_name>
 
+While an instance on a `qcow2` pool (`lvmcluster`) is backed up, copied, moved or refreshed, its snapshots can't be deleted or restored on that cluster member; an expired snapshot is deleted by a later run of the expiry.
+
 ### Schedule instance snapshots
 
 You can configure an instance to automatically create snapshots at specific times (at most once every minute).

@@ -1207,6 +1207,19 @@ func doCustomVolumeRefresh(s *state.State, r *http.Request, requestProjectName s
 
 		defer release()
 
+		srcVolProjectName := srcProjectName
+		if srcVolProjectName == "" {
+			srcVolProjectName = projectName
+		}
+
+		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
+		releaseSource, err := reserveCustomVolumeCopySource(s, srcVolProjectName, req.Source.Pool, req.Source.Name)
+		if err != nil {
+			return err
+		}
+
+		defer releaseSource()
+
 		err = pool.RefreshCustomVolume(projectName, srcProjectName, req.Name, req.Description, req.Config, req.Source.Pool, req.Source.Name, !req.Source.VolumeOnly, req.Source.RefreshExcludeOlder, op)
 		if err != nil {
 			return err
@@ -1256,17 +1269,25 @@ func doVolumeCreateOrCopy(s *state.State, r *http.Request, requestProjectName st
 			return pool.CreateCustomVolume(projectName, req.Name, req.Description, req.Config, contentType, op)
 		}
 
+		srcVolProjectName := srcProjectName
+		if srcVolProjectName == "" {
+			srcVolProjectName = projectName
+		}
+
+		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
+		releaseSource, err := reserveCustomVolumeCopySource(s, srcVolProjectName, req.Source.Pool, req.Source.Name)
+		if err != nil {
+			return err
+		}
+
+		defer releaseSource()
+
 		// Without a config the copy would take its source's, including the dependent flag.
 		config := req.Config
 		if config == nil {
 			srcPool, err := storagePools.LoadByName(s, req.Source.Pool)
 			if err != nil {
 				return err
-			}
-
-			srcVolProjectName := srcProjectName
-			if srcVolProjectName == "" {
-				srcVolProjectName = projectName
 			}
 
 			srcVol, err := storagePools.VolumeDBGet(srcPool, srcVolProjectName, req.Source.Name, storageDrivers.VolumeTypeCustom)
@@ -2075,6 +2096,14 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 	run := func(op *operations.Operation) error {
 		reverter := revert.New()
 		defer reverter.Fail()
+
+		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
+		releaseSource, err := reserveCustomVolumeCopySource(s, requestProjectName, pool.Name(), vol.Name)
+		if err != nil {
+			return err
+		}
+
+		defer releaseSource()
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
 		// from source volume.

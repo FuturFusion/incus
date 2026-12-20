@@ -88,6 +88,15 @@ func (s *migrationSourceWs) DoStorage(st *state.State, projectName string, poolN
 	defer l.Info("Migration channels disconnected on source")
 	defer s.disconnect()
 
+	// Keep the snapshots unchanged while the qcow2 layers are sent, as a backup does.
+	release, err := reserveCustomVolumeCopySource(st, projectName, poolName, volName)
+	if err != nil {
+		s.sendControl(err)
+		return err
+	}
+
+	defer release()
+
 	var poolMigrationTypes []localMigration.Type
 
 	pool, err := storagePools.LoadByName(st, poolName)

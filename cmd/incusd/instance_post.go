@@ -611,6 +611,15 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			}
 
 			defer release()
+		} else {
+			// Keep the snapshots unchanged while the qcow2 layers are sent, as a backup does.
+			release, err := reserveInstanceCopySource(s, inst)
+			if err != nil {
+				_ = ws.Cancel(op)
+				return err
+			}
+
+			defer release()
 		}
 
 		return ws.do(op)

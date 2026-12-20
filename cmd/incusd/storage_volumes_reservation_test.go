@@ -29,6 +29,8 @@ func TestReserveCustomVolumes(t *testing.T) {
 	}{
 		{name: "backup", first: reserveCustomVolumeBackup, second: reserveCustomVolumeChange, refusal: `Custom volume "v2" on pool "pool" is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed`},
 		{name: "change", first: reserveCustomVolumeChange, second: reserveCustomVolumeBackup, refusal: `Custom volume "v2" on pool "pool" can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed`},
+		{name: "copy", first: reserveCustomVolumeCopy, second: reserveCustomVolumeChange, refusal: `Custom volume "v2" on pool "pool" is being copied, it can't be restored or refreshed and its snapshots can't be deleted or renamed`},
+		{name: "change_copy", first: reserveCustomVolumeChange, second: reserveCustomVolumeCopy, refusal: `Custom volume "v2" on pool "pool" can't be copied while it's being restored or refreshed, or its snapshots are being deleted or renamed`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			release, err := tt.first(v2)
@@ -62,4 +64,5 @@ func TestReserveCustomVolumes(t *testing.T) {
 
 	require.Empty(t, customVolumeBackups)
 	require.Empty(t, customVolumeChanges)
+	require.Empty(t, customVolumeCopies)
 }

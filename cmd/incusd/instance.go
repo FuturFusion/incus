@@ -434,6 +434,14 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 	reverter := revert.New()
 	defer reverter.Fail()
 
+	// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
+	releaseSource, err := reserveInstanceCopySource(s, opts.sourceInstance)
+	if err != nil {
+		return nil, err
+	}
+
+	defer releaseSource()
+
 	if opts.refresh {
 		// Load the target instance.
 		inst, err = instance.LoadByProjectAndName(s, opts.targetInstance.Project, opts.targetInstance.Name)
@@ -459,6 +467,14 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 		}
 
 		defer release()
+
+		// The refresh also writes the target's dependent volumes, so none of them may be backed up meanwhile.
+		releaseVolumes, err := reserveDependentVolumesChange(s, inst.Project().Name, inst.Name())
+		if err != nil {
+			return nil, fmt.Errorf("Failed getting exclusive access to target instance: %w", err)
+		}
+
+		defer releaseVolumes()
 
 		instOp, err = inst.LockExclusive()
 		if err != nil {
