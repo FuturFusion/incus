@@ -212,6 +212,11 @@ func createFromNone(s *state.State, r *http.Request, projectName string, profile
 }
 
 func createFromMigration(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
+	return createFromMigrationSource(ctx, s, r, projectName, profiles, req, nil)
+}
+
+// createFromMigrationSource receives an instance, localSource is the identity of a refresh's source known to be on this server or cluster.
+func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Request, projectName string, profiles []api.Profile, req *api.InstancesPost, localSource map[string]string) response.Response {
 	if s.ServerClustered && r != nil && r.Context().Value(request.CtxProtocol) != "cluster" && s.DB.Cluster.LocalNodeIsEvacuated() {
 		return response.Forbidden(errors.New("Cluster member is evacuated"))
 	}
@@ -263,6 +268,22 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 
 	// A same-name cluster move keeps the instance's records, its snapshots included.
 	sameNameMove := clusterMoveSourceName != "" && clusterMoveSourceName == req.Name
+
+	// A missing target turns the refresh into a creation below.
+	clientRefresh := req.Source.Refresh && clusterMoveSourceName == ""
+
+	// A client that has this server or cluster as two remotes lets it pull from its own operation.
+	if clientRefresh && r != nil && req.Source.Mode == "pull" {
+		local, err := isOwnOperation(ctx, s, req.Source.Operation)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if local {
+			localSource = instanceIdentity(req.Config)
+			dropSourceIdentity(req.Config, localSource)
+		}
+	}
 
 	// Early check for refresh and cluster same name move to check instance exists.
 	if req.Source.Refresh || sameNameMove {
@@ -731,7 +752,16 @@ func createFromMigration(ctx context.Context, s *state.State, r *http.Request, p
 		runReverter.Success()
 		stopOnFailure = false
 
-		return instanceCreateFinish(s, req, args, op)
+		err = instanceCreateFinish(s, req, args, op)
+		if err != nil {
+			return err
+		}
+
+		if clientRefresh {
+			recordRefresh(inst, localSource)
+		}
+
+		return nil
 	}
 
 	resources := map[string][]api.URL{}
@@ -1058,6 +1088,10 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		}
 	}
 
+	// Next to its source, a replica is another instance with the same data.
+	localSource := localRefreshSource(source, targetProject, req)
+	dropSourceIdentity(req.Config, localSource)
+
 	// When clustered, use the node name, otherwise use the hostname.
 	if s.ServerClustered {
 		serverName := s.ServerName
@@ -1152,7 +1186,7 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 
 	run := func(op *operations.Operation) error {
 		// Actually create the instance.
-		_, err := instanceCreateAsCopy(s, instanceCreateAsCopyOpts{
+		inst, err := instanceCreateAsCopy(s, instanceCreateAsCopyOpts{
 			sourceInstance:       source,
 			targetInstance:       args,
 			instanceOnly:         req.Source.InstanceOnly,
@@ -1165,7 +1199,16 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 			return err
 		}
 
-		return instanceCreateFinish(s, req, args, op)
+		err = instanceCreateFinish(s, req, args, op)
+		if err != nil {
+			return err
+		}
+
+		if req.Source.Refresh {
+			recordRefresh(inst, localSource)
+		}
+
+		return nil
 	}
 
 	resources := map[string][]api.URL{}
@@ -2298,7 +2341,7 @@ func clusterCopyContainerInternal(ctx context.Context, s *state.State, r *http.R
 	req.Source.Project = ""
 
 	// Run the migration
-	return createFromMigration(ctx, s, nil, projectName, profiles, req)
+	return createFromMigrationSource(ctx, s, nil, projectName, profiles, req, localRefreshSource(source, projectName, req))
 }
 
 func instanceCreateFinish(s *state.State, req *api.InstancesPost, args db.InstanceArgs, op *operations.Operation) error {

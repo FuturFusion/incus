@@ -17,6 +17,7 @@ import (
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/network"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	projecthelpers "github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -169,6 +170,13 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
+		if configRaw.Config == nil {
+			configRaw.Config = map[string]string{}
+		}
+
+		// Users of a restricted project can't change these keys themselves, so this comes after the check.
+		newMAC := keepIdentityAfterRefresh(inst, configRaw.Config)
+
 		// Update container configuration
 		do = func(op *operations.Operation) error {
 			inst.SetOperation(op)
@@ -187,6 +195,13 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 			err = inst.Update(args, true)
 			if err != nil {
 				return err
+			}
+
+			localRefreshes.Delete(inst.ID())
+
+			// Replace the DHCP entries with the source's MAC addresses, as after a snapshot restore.
+			if newMAC {
+				return network.UpdateDNSMasqStatic(s, "")
 			}
 
 			return nil

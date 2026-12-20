@@ -185,4 +185,16 @@ If those volumes already exist, for example when importing next to the original 
 
 You can copy an instance to a secondary backup server to back it up.
 
+Use `incus copy --refresh` to update the copy.
+On another server, the copy then takes over the UUID, the generated MAC addresses and the `cloud-init` instance ID of the original instance, as far as the restrictions of its project allow, so that it can replace it.
+Don't run both on the same network at the same time.
+
+On the same server or cluster, a copy has its own UUID, generated MAC addresses and `cloud-init` instance ID, and a refresh keeps them.
+A copy that still shares them with the original instance, because an earlier version refreshed it, gets its own with the next refresh.
+To let such a copy take over the MAC address of an original instance that is gone, set it on the NIC device:
+
+    incus config device override <copy_name> eth0 hwaddr=<MAC_address>
+
+If the copy has its own NIC device, use `incus config device set` instead.
+
 See {ref}`move-instances` for instructions.
