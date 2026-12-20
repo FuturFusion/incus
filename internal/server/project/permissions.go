@@ -180,7 +180,21 @@ func allowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 		return fmt.Errorf("Failed checking if instance creation allowed: %w", err)
 	}
 
-	return nil
+	// A refresh keeps the root disk of the recorded instance, whatever the request says.
+	if replaced >= 0 && !imported {
+		return nil
+	}
+
+	// A pool that is missing or unknown here is replaced later by the one of the profiles or the only pool, so any pool limit applies.
+	inst := info.Instances[len(info.Instances)-1]
+	_, root, _ := instance.GetRootDiskDevice(inst.Devices)
+	unresolved := false
+	if len(zeroRootDiskSizes(info.Project, inst, true)) > 0 {
+		_, err = tx.GetStoragePoolID(context.Background(), root["pool"])
+		unresolved = err != nil
+	}
+
+	return checkRootDiskSizes(info.Project, []api.Instance{inst}, nil, nil, unresolved)
 }
 
 // CheckLimits returns an error if the project's current instances and volumes exceed its limits.
@@ -427,6 +441,65 @@ func projectLimitsDisk(project api.Project, poolName string) bool {
 	return project.Config["limits.disk"] != "" || project.Config[projectLimitDiskPool+poolName] != ""
 }
 
+// zeroRootDiskSizes returns the sizes of an expanded instance's root disk that are 0, so without a quota, where the project limits the disk space.
+// With anyPool, a limit on any pool applies.
+func zeroRootDiskSizes(project api.Project, inst api.Instance, anyPool bool) []string {
+	_, root, err := instance.GetRootDiskDevice(inst.Devices)
+	if err != nil {
+		return nil
+	}
+
+	limited := projectLimitsDisk(project, root["pool"])
+	for key := range project.Config {
+		limited = limited || (anyPool && strings.HasPrefix(key, projectLimitDiskPool))
+	}
+
+	if !limited {
+		return nil
+	}
+
+	var keys []string
+	for _, key := range []string{"size", "size.state"} {
+		// Missing and invalid sizes are refused with the totals, and only a VM has a state volume.
+		if root[key] == "" || (key == "size.state" && inst.Type != instancetype.VM.String()) {
+			continue
+		}
+
+		size, err := units.ParseByteSizeString(root[key])
+		if err == nil && size == 0 {
+			keys = append(keys, key)
+		}
+	}
+
+	return keys
+}
+
+// checkRootDiskSizes returns an error if an expanded instance has a root disk without a quota where the project limits the disk space.
+// For an update, the instances and profiles from before it are passed too, as an instance that had no quota already stays usable.
+func checkRootDiskSizes(project api.Project, instances []api.Instance, oldInstances []api.Instance, oldProfiles []api.Profile, anyPool bool) error {
+	for i, inst := range instances {
+		keys := zeroRootDiskSizes(project, inst, anyPool)
+
+		var oldKeys []string
+		if len(keys) > 0 && oldInstances != nil {
+			old, err := expandInstancesConfigAndDevices(oldInstances[i:i+1], oldProfiles)
+			if err != nil {
+				return err
+			}
+
+			oldKeys = zeroRootDiskSizes(project, old[0], anyPool)
+		}
+
+		for _, key := range keys {
+			if !slices.Contains(oldKeys, key) {
+				return fmt.Errorf("Root disks in project %q need a %s because of its disk limits", project.Name, key)
+			}
+		}
+	}
+
+	return nil
+}
+
 // AllowVolumeCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new custom volume in a project.
 func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, req api.StorageVolumesPost) error {
@@ -501,6 +574,14 @@ func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, srcPoolName string
 
 	if info == nil {
 		return nil
+	}
+
+	// Reject explicit zero quotas, as for a new volume.
+	if projectLimitsDisk(info.Project, poolName) && vol.Config["size"] != "" {
+		size, err := units.ParseByteSizeString(vol.Config["size"])
+		if err == nil && size == 0 {
+			return fmt.Errorf("Volumes in project %q need a size because of its disk limits", projectName)
+		}
 	}
 
 	// Drop the source volume from the totals when moving within the same project.
@@ -1294,6 +1375,7 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 	}
 
 	// Change the instance being updated.
+	oldInstances := slices.Clone(info.Instances)
 	for i, inst := range info.Instances {
 		if inst.Name != instanceName {
 			continue
@@ -1342,7 +1424,7 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 		return fmt.Errorf("Failed checking if instance update allowed: %w", err)
 	}
 
-	return nil
+	return checkRootDiskSizes(info.Project, info.Instances, oldInstances, info.Profiles, false)
 }
 
 // checkRestrictedVolumeConfig returns an error if a restricted project attempts to set
@@ -1483,6 +1565,8 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 	}
 
 	// Change the profile being updated.
+	oldInstances := info.Instances
+	oldProfiles := slices.Clone(info.Profiles)
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
 			continue
@@ -1497,7 +1581,7 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 		return fmt.Errorf("Failed checking if profile update allowed: %w", err)
 	}
 
-	return nil
+	return checkRootDiskSizes(info.Project, info.Instances, oldInstances, oldProfiles, false)
 }
 
 // AllowProjectUpdate checks the new config to be set on a project is valid.
