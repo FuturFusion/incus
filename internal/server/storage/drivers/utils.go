@@ -669,9 +669,8 @@ func regenerateFilesystemUUID(fsType string, devPath string) error {
 
 // regenerateFilesystemBTRFSUUID changes the BTRFS filesystem UUID to a new randomly generated one.
 func regenerateFilesystemBTRFSUUID(devPath string) error {
-	// If the snapshot was taken whilst instance was running there may be outstanding transactions that will
-	// cause btrfstune to corrupt superblock, so ensure these are cleared out first.
-	_, err := subprocess.RunCommand("btrfs", "rescue", "zero-log", devPath)
+	// A log that wasn't replayed would cause btrfstune to corrupt the filesystem, so ensure it is replayed first.
+	err := replayFilesystemLog("btrfs", devPath, "", "btrfs", "rescue", "zero-log", devPath)
 	if err != nil {
 		return err
 	}
@@ -687,14 +686,15 @@ func regenerateFilesystemBTRFSUUID(devPath string) error {
 // regenerateFilesystemXFSUUID changes the XFS filesystem UUID to a new randomly generated one.
 func regenerateFilesystemXFSUUID(devPath string) error {
 	// Attempt to generate a new UUID.
-	msg, err := subprocess.RunCommand("xfs_admin", "-U", "generate", devPath)
+	msg, err := subprocess.RunCommandCLocale("xfs_admin", "-U", "generate", devPath)
 	if err != nil {
 		return err
 	}
 
-	if msg != "" {
-		// Exit 0 with a msg usually means some log entry getting in the way.
-		_, err = subprocess.RunCommand("xfs_repair", "-o", "force_geometry", "-L", devPath)
+	if !strings.Contains(msg, "new UUID") {
+		// Exit 0 without a new UUID usually means that the log needs to be replayed first. Use nouuid as the
+		// original filesystem may be mounted.
+		err = replayFilesystemLog("xfs", devPath, "nouuid", "xfs_repair", "-o", "force_geometry", "-L", devPath)
 		if err != nil {
 			return err
 		}
@@ -707,6 +707,37 @@ func regenerateFilesystemXFSUUID(devPath string) error {
 	}
 
 	return nil
+}
+
+// replayFilesystemLog mounts and unmounts a filesystem to have the kernel replay its log.
+// If the filesystem can't be mounted, its log is thrown away using discardCmd.
+func replayFilesystemLog(fsType string, devPath string, mountOptions string, discardCmd ...string) error {
+	tmpPath, err := os.MkdirTemp("", "incus_replay_")
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	// Mount below the private directory as the root of the filesystem may be accessible to everyone.
+	mountPath := filepath.Join(tmpPath, "mount")
+	err = os.Mkdir(mountPath, 0o700)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = os.Remove(mountPath) }()
+
+	err = unix.Mount(devPath, mountPath, fsType, unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, mountOptions)
+	if err == nil {
+		return TryUnmount(mountPath, 0)
+	}
+
+	logger.Warn("Failed to mount filesystem to replay its log, discarding the log (data may be lost)", logger.Ctx{"dev": devPath, "fs": fsType, "err": err})
+
+	_, err = subprocess.RunCommand(discardCmd[0], discardCmd[1:]...)
+
+	return err
 }
 
 // copyDevice copies one device path to another using dd running at low priority.

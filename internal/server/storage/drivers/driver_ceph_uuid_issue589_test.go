@@ -56,6 +56,10 @@ func TestCephMigrationReceiveUUID(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "rbd"), []byte(fakeRbd), 0o700))
 			for _, tool := range []string{"xfs_admin", "xfs_repair", "btrfs", "btrfstune"} {
 				script := "#!/bin/sh\necho \"" + tool + " $*\" >> \"$ISSUE528_DIR/tools\"\n"
+				if tool == "xfs_admin" {
+					script += "echo 'Clearing log and setting UUID\nwriting all SBs\nnew UUID = 27f9a382-f469-45b4-af75-a49b4a52615e'\n"
+				}
+
 				require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700))
 			}
 
