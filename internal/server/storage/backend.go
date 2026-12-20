@@ -3324,6 +3324,17 @@ func (b *backend) RenameInstance(inst instance.Instance, newName string, op *ope
 		return err
 	}
 
+	volStorageName := project.Instance(inst.Project().Name, inst.Name())
+	newVolStorageName := project.Instance(inst.Project().Name, newName)
+
+	// Wait for creations and deletions of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(volType, volStorageName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -3345,21 +3356,17 @@ func (b *backend) RenameInstance(inst instance.Instance, newName string, op *ope
 		})
 	}
 
-	volStorageName := project.Instance(inst.Project().Name, inst.Name())
-	newVolStorageName := project.Instance(inst.Project().Name, newName)
 	contentType := InstanceContentType(inst)
 
 	vol := b.GetVolume(volType, contentType, volStorageName, volume.Config)
 
 	// Perform qcow2 renaming before renaming database volumes.
-	if volume.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
-		err = b.qcow2Rename(vol, newName, inst.Project().Name, op)
-		if err != nil {
-			return err
-		}
-
-		reverter.Add(func() { _ = b.qcow2Rename(vol, inst.Name(), inst.Project().Name, nil) })
+	cleanup, err := b.qcow2Rename(vol, snapshots, newName, inst.Project().Name, op)
+	if err != nil {
+		return err
 	}
+
+	reverter.Add(cleanup)
 
 	// Rename each snapshot DB record to have the new parent volume prefix.
 	for _, snapshot := range snapshots {
@@ -4434,7 +4441,7 @@ func (b *backend) getInstanceDisk(inst instance.Instance) (string, error) {
 	return diskPath, nil
 }
 
-// lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots, as each can replace its head and relies on the order of its snapshots.
+// lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots and renames of the volume, as each can replace its head and relies on the order of its snapshots.
 func (b *backend) lockVolumeSnapshots(volType drivers.VolumeType, volStorageName string) (locking.UnlockFunc, error) {
 	return locking.Lock(context.TODO(), drivers.OperationLockName("VolumeSnapshots", b.name, volType, "", volStorageName))
 }
@@ -7437,6 +7444,18 @@ func (b *backend) RenameCustomVolume(projectName string, volName string, newVolN
 		return errors.New("New volume name cannot be a snapshot")
 	}
 
+	// Get the volume name on storage.
+	volStorageName := project.StorageVolume(projectName, volName)
+	newVolStorageName := project.StorageVolume(projectName, newVolName)
+
+	// Wait for creations, deletions and restores of the volume's snapshots before reading its state.
+	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, volStorageName)
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -7449,6 +7468,13 @@ func (b *backend) RenameCustomVolume(projectName string, volName string, newVolN
 	snapshots, err := VolumeDBSnapshotsGet(b, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
 		return err
+	}
+
+	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config)
+
+	// The driver refuses to rename a volume that is read on this member, such as by a copy, only after a long wait.
+	if drivers.IsQcow2Block(vol) && len(snapshots) > 0 && vol.MountInUse() {
+		return api.StatusErrorf(http.StatusConflict, "Volume %q in project %q is in use", volName, projectName)
 	}
 
 	for _, srcSnapshot := range snapshots {
@@ -7525,6 +7551,14 @@ func (b *backend) RenameCustomVolume(projectName string, volName string, newVolN
 		})
 	}
 
+	// Perform qcow2 renaming before renaming the volume's record.
+	cleanup, err := b.qcow2Rename(vol, snapshots, newVolName, projectName, op)
+	if err != nil {
+		return err
+	}
+
+	reverter.Add(cleanup)
+
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return tx.RenameStoragePoolVolume(ctx, projectName, volName, newVolName, db.StoragePoolVolumeTypeCustom, b.ID())
 	})
@@ -7537,12 +7571,6 @@ func (b *backend) RenameCustomVolume(projectName string, volName string, newVolN
 			return tx.RenameStoragePoolVolume(ctx, projectName, newVolName, volName, db.StoragePoolVolumeTypeCustom, b.ID())
 		})
 	})
-
-	// Get the volume name on storage.
-	volStorageName := project.StorageVolume(projectName, volName)
-	newVolStorageName := project.StorageVolume(projectName, newVolName)
-
-	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(volume.ContentType), volStorageName, volume.Config)
 
 	err = b.driver.RenameVolume(vol, newVolStorageName, op)
 	if err != nil {
@@ -10296,62 +10324,140 @@ func (b *backend) getFirstAdminStorageBucketPoolKey(projectName string, bucketNa
 	return bucketKey, nil
 }
 
-// qcow2Rename renames the QCOW2 volume.
-func (b *backend) qcow2Rename(vol drivers.Volume, newVolName string, projectName string, op *operations.Operation) error {
-	// Get snapshots.
-	_, volName := project.StorageVolumeParts(vol.Name())
-	volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
-	if err != nil {
-		return err
+// qcow2Rename points the layers of a QCOW2 volume at the paths that its snapshots get with the new volume name.
+// The returned hook restores them, it must run while the volume has its current name.
+func (b *backend) qcow2Rename(vol drivers.Volume, volSnaps []db.StorageVolumeArgs, newVolName string, projectName string, op *operations.Operation) (revert.Hook, error) {
+	// Return if this is not a qcow2 image or if it has a single layer.
+	if !drivers.IsQcow2Block(vol) || len(volSnaps) == 0 {
+		return func() {}, nil
 	}
 
-	err = vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, parentOp *operations.Operation) error {
-		backingPath := ""
-		// Update the metadata of the snapshot which points to a renamed volume.
-		for _, snap := range volSnaps {
-			currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(projectName, snap.Name), nil)
-			currentSnapVolDiskPath, err := b.driver.GetVolumeDiskPath(currentSnapVol)
+	volPath, err := b.driver.GetQcow2BackingFilePath(vol)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshotPath := func(snapVolName string) (string, error) {
+		return b.driver.GetQcow2BackingFilePath(b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snapVolName, vol.Type()), nil))
+	}
+
+	type layer struct {
+		path    string
+		suffix  string
+		newPath string
+	}
+
+	layers := make([]layer, 0, len(volSnaps)+1)
+	for _, snap := range volSnaps {
+		path, err := snapshotPath(snap.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
+		newPath, err := snapshotPath(drivers.GetSnapshotVolumeName(newVolName, snapName))
+		if err != nil {
+			return nil, err
+		}
+
+		// What a snapshot adds to the path of its volume is the same with any volume name.
+		common := 0
+		for common < min(len(volPath), len(path)) && volPath[common] == path[common] {
+			common++
+		}
+
+		layers = append(layers, layer{path: path, suffix: path[common:], newPath: newPath})
+	}
+
+	layers = append(layers, layer{path: volPath})
+
+	// Lock the head before the first change, so that a chain held by another member is left untouched.
+	lockedTask := func(task func() error, op *operations.Operation) error {
+		return vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, _ *operations.Operation) error {
+			release, err := b.driver.AcquireVolumeExclusive(vol)
 			if err != nil {
 				return err
 			}
 
-			if backingPath != "" {
-				err = drivers.Qcow2Rebase(currentSnapVolDiskPath, backingPath)
-				if err != nil {
-					return err
+			defer release()
+
+			return task()
+		}, op)
+	}
+
+	type change struct {
+		path        string
+		backingPath string
+	}
+
+	var changes []change
+
+	rewrite := func() error {
+		for i, current := range layers {
+			imgInfo, err := drivers.Qcow2Info(current.path)
+			if err != nil {
+				return err
+			}
+
+			// A layer without a backing file holds all of its data.
+			if imgInfo.BackingFilename == "" {
+				continue
+			}
+
+			// Follow the layer's own link, as a refresh can leave links that differ from the order of the snapshots.
+			// Only a link that names no snapshot of the volume follows that order.
+			newPath, suffix := "", ""
+			if i > 0 {
+				newPath = layers[i-1].newPath
+			}
+
+			for _, snap := range layers {
+				if len(snap.suffix) > len(suffix) && strings.HasSuffix(imgInfo.BackingFilename, snap.suffix) {
+					newPath, suffix = snap.newPath, snap.suffix
 				}
 			}
 
-			_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
-			newSnapVolName := drivers.GetSnapshotVolumeName(newVolName, snapName)
-			newSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(projectName, newSnapVolName), nil)
+			if newPath == "" || newPath == imgInfo.BackingFilename {
+				continue
+			}
 
-			backingPath, err = b.driver.GetQcow2BackingFilePath(newSnapVol)
+			err = drivers.Qcow2Rebase(current.path, newPath)
 			if err != nil {
 				return err
 			}
-		}
 
-		// Update the metadata of the main volume if needed.
-		parentDiskPath, err := b.driver.GetVolumeDiskPath(vol)
-		if err != nil {
-			return err
-		}
-
-		if backingPath != "" {
-			err = drivers.Qcow2Rebase(parentDiskPath, backingPath)
-			if err != nil {
-				return err
-			}
+			changes = append(changes, change{path: current.path, backingPath: imgInfo.BackingFilename})
 		}
 
 		return nil
-	}, op)
-	if err != nil {
-		return err
 	}
 
-	return nil
+	restore := func() error {
+		var errs []error
+		for _, c := range slices.Backward(changes) {
+			errs = append(errs, drivers.Qcow2Rebase(c.path, c.backingPath))
+		}
+
+		return errors.Join(errs...)
+	}
+
+	warnOnError := func(f func() error) {
+		logger.WarnOnError(f, "Failed restoring the backing files of a volume, rename it to repair them", logger.Ctx{"pool": b.name, "volume": vol.Name()})
+	}
+
+	err = lockedTask(func() error {
+		err := rewrite()
+		if err != nil {
+			warnOnError(restore)
+		}
+
+		return err
+	}, op)
+	if err != nil {
+		return nil, err
+	}
+
+	return func() { warnOnError(func() error { return lockedTask(restore, nil) }) }, nil
 }
 
 // qcow2SnapshotBatch collects the disks of a running VM so they all switch to their new overlay at once.
