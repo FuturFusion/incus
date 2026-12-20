@@ -191,10 +191,14 @@ Don't run both on the same network at the same time.
 
 On the same server or cluster, a copy has its own UUID, generated MAC addresses and `cloud-init` instance ID, and a refresh keeps them.
 A copy that still shares them with the original instance, because an earlier version refreshed it, gets its own with the next refresh.
-To let such a copy take over the MAC address of an original instance that is gone, set it on the NIC device:
+To let such a copy replace an original instance that is gone, for example with its cluster member, give the copy the MAC address of the original and start it:
 
+    incus admin sql global "SELECT instances_config.value FROM instances_config JOIN instances ON instances.id = instances_config.instance_id JOIN projects ON projects.id = instances.project_id WHERE projects.name = '<project>' AND instances.name = '<original_name>' AND instances_config.key = 'volatile.eth0.hwaddr'"
     incus config device override <copy_name> eth0 hwaddr=<MAC_address>
+    incus start <copy_name>
 
-If the copy has its own NIC device, use `incus config device set` instead.
+The first command reads the MAC address from the database, as the original's cluster member can't be asked.
+If the copy has its own NIC device, use `incus config device set` instead of `incus config device override`.
+Don't start the original again while the copy uses its MAC address.
 
 See {ref}`move-instances` for instructions.
