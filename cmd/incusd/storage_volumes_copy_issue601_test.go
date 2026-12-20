@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -67,4 +68,22 @@ func (s *issue525Suite) issue601CopySource() {
 	releaseChange, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: api.ProjectDefaultName, poolName: issue525Pool, volumeName: "v"})
 	req.NoError(err)
 	releaseChange()
+}
+
+// TestIssue601SnapshotRenameDuringCopy checks that an instance snapshot isn't renamed while a copy reads the instance's qcow2 layers.
+func (s *issue190Suite) TestIssue601SnapshotRenameDuringCopy() {
+	const pool = "rcpool"
+	req := s.Require()
+	poolID := s.dirPool(pool, nil)
+	s.container(api.ProjectDefaultName, "c1", pool, poolID, nil, nil, true)
+	s.snapshot("c1", "s0", pool, poolID, nil)
+	client := s.issue587Client()
+
+	release, err := operationlock.ReserveCopySource(api.ProjectDefaultName, "c1")
+	req.NoError(err)
+	s.T().Cleanup(release)
+
+	req.EqualError(liveMoveWait(client.RenameInstanceSnapshot("c1", "s0", api.InstanceSnapshotPost{Name: "s1"})), "Instance snapshots can't be changed while the instance is being copied")
+	release()
+	req.NoError(liveMoveWait(client.RenameInstanceSnapshot("c1", "s0", api.InstanceSnapshotPost{Name: "s1"})))
 }

@@ -783,6 +783,15 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 		resources["instances_snapshots"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", parentName, "snapshots", snapName)}
 
 		run := func(op *operations.Operation) error {
+			// Keep the snapshots unchanged while the qcow2 layers are sent, as a backup does.
+			release, err := reserveInstanceCopySource(s, snapInst)
+			if err != nil {
+				_ = ws.Cancel(op)
+				return err
+			}
+
+			defer release()
+
 			ws.instance.SetOperation(op)
 			return ws.do(op)
 		}
@@ -842,12 +851,26 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 	}
 
 	rename := func(op *operations.Operation) error {
-		snapInst, release, err := reserveSnapshotChange(s, snapInst)
+		// A rename changes what a backup or a copy of the instance reads, so it is refused during either, as a deletion is.
+		release, err := operationlock.ReserveSnapshotDeletion(snapInst.Project().Name, parentName)
 		if err != nil {
 			return err
 		}
 
 		defer release()
+
+		snapInst, err := loadReservedInstance(s, snapInst.Project().Name, snapInst.Name())
+		if err != nil {
+			return err
+		}
+
+		// The rename also renames the snapshots of the dependent volumes.
+		releaseVolumes, err := reserveDependentVolumesChange(s, snapInst.Project().Name, parentName)
+		if err != nil {
+			return err
+		}
+
+		defer releaseVolumes()
 
 		// The parent's backup file lists its snapshots: refresh it after the rename, as a snapshot delete does.
 		parent, err := instance.LoadByProjectAndName(s, snapInst.Project().Name, parentName)

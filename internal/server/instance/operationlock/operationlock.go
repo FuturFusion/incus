@@ -235,7 +235,7 @@ func ReserveSnapshotCreation(projectName string, instanceName string, apiOp *ope
 	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp)
 }
 
-// ReserveSnapshotDeletion registers an API snapshot deletion and returns its release; refused during a backup, copy, move, live migration or delete.
+// ReserveSnapshotDeletion registers an API snapshot deletion or rename and returns its release; refused during a backup, copy, move, live migration or delete.
 func ReserveSnapshotDeletion(projectName string, instanceName string) (func(), error) {
 	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil,
 		changeConflict{backupCreations, "busy creating backups"},
