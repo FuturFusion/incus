@@ -11491,6 +11491,12 @@ func (b *backend) qcow2CheckRunningChain(inst instance.Instance, vol drivers.Vol
 		}
 	}
 
+	// QEMU selects the layers by position, so each one must be a snapshot.
+	_, _, err = b.qcow2BlockIndexes(vol, projectName, volName, true)
+	if err != nil {
+		return err
+	}
+
 	// A VM volume is the instance's root disk.
 	if devName == "" && vol.IsVMBlock() {
 		devName, _, err = internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
@@ -11528,20 +11534,75 @@ func qcow2CheckBlockCount(inst instance.Instance, devName string, volName string
 }
 
 // qcow2BlockIndexes returns the position of each snapshot of a qcow2 volume in its block chain, oldest first,
-// along with the position of the volume itself.
-func (b *backend) qcow2BlockIndexes(vol drivers.Volume, projectName string, volName string) (map[string]int, int, error) {
+// along with the position of the volume itself. For a running disk they come from the chain of its images, as the
+// records can have another order, such as after a refresh brought back a deleted snapshot. Otherwise only the names count.
+func (b *backend) qcow2BlockIndexes(vol drivers.Volume, projectName string, volName string, running bool) (map[string]int, int, error) {
+	if running {
+		// Creations and deletions move the images around, so take the chain between them.
+		unlock, err := b.lockVolumeSnapshots(vol.Type(), ProjectVolume(projectName, volName, vol.Type()))
+		if err != nil {
+			return nil, 0, err
+		}
+
+		defer unlock()
+	}
+
 	volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
 	if err != nil {
 		return nil, 0, err
 	}
 
 	indexes := make(map[string]int, len(volSnaps))
-	for i, snap := range volSnaps {
-		_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
-		indexes[snapName] = i
+	if !running {
+		for i, snap := range volSnaps {
+			_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
+			indexes[snapName] = i
+		}
+
+		return indexes, len(volSnaps), nil
 	}
 
-	return indexes, len(volSnaps), nil
+	layerPath := func(name string) (string, error) {
+		return b.driver.GetQcow2BackingFilePath(b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, name, vol.Type()), nil))
+	}
+
+	snapNames := make(map[string]string, len(volSnaps))
+	for _, snap := range volSnaps {
+		path, err := layerPath(snap.Name)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		_, snapNames[path], _ = api.GetParentAndSnapshotName(snap.Name)
+	}
+
+	headPath, err := layerPath(volName)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	chain, err := drivers.Qcow2BackingChain(headPath)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// The chain lists the layers below the disk from the newest to the oldest, each of them one snapshot.
+	errMismatch := fmt.Errorf("Cannot use live qcow2 volume %q as its layers don't match its snapshots", volName)
+	if len(chain) != len(volSnaps) {
+		return nil, 0, errMismatch
+	}
+
+	for i, path := range chain {
+		snapName, ok := snapNames[path]
+		if !ok {
+			return nil, 0, errMismatch
+		}
+
+		delete(snapNames, path)
+		indexes[snapName] = len(chain) - 1 - i
+	}
+
+	return indexes, len(chain), nil
 }
 
 // qcow2MigrateVolume migrates QCOW2 volume.
@@ -11588,8 +11649,21 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 		defer unlock()
 	}
 
+	// QEMU is unaware of snapshot names, so block devices are selected by their position in the chain,
+	// which a refresh can't derive from the snapshots it sends. The positions hold for the disk as it runs now.
+	running := inst != nil && inst.IsRunning()
+	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, parentVolName, running)
+	if err != nil {
+		return err
+	}
+
 	// Define function to send a filesystem volume.
 	sendFSVol := func(vol drivers.Volume, conn io.ReadWriteCloser, mountPath string) error {
+		// A snapshot that is gone since the transfer started has no mount path.
+		if mountPath == "" {
+			return fmt.Errorf("Volume %q isn't mounted, it was deleted or renamed during the transfer", vol.Name())
+		}
+
 		var wrapper *ioprogress.ProgressTracker
 		if volSrcArgs.TrackProgress {
 			wrapper = localMigration.ProgressTracker(op, "fs_progress", vol.Name())
@@ -11622,7 +11696,7 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 		}
 
 		var nbdPath string
-		if inst != nil && inst.IsRunning() {
+		if running {
 			cleanupExport, path, err := inst.ExportQcow2Block(diskName, blockIndex)
 			if err != nil {
 				return err
@@ -11699,13 +11773,9 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 		parentName, _, _ := api.GetParentAndSnapshotName(vol.Name())
 		parentVol := b.GetVolume(vol.Type(), vol.ContentType(), parentName, vol.Config())
 
-		volSnaps, err := VolumeDBSnapshotsGet(b, projectName, parentVolName, vol.Type())
-		if err != nil {
-			return err
-		}
-
-		snapIndex := slices.IndexFunc(volSnaps, func(snap db.StorageVolumeArgs) bool { return snap.Name == volName })
-		if snapIndex < 0 {
+		_, snapName, _ := api.GetParentAndSnapshotName(volName)
+		snapIndex, ok := blockIndexes[snapName]
+		if !ok {
 			return fmt.Errorf("Snapshot %q not found", volName)
 		}
 
@@ -11726,19 +11796,6 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 
 			return nil
 		}, op)
-	}
-
-	// QEMU is unaware of snapshot names, so block devices are selected by their position in the chain,
-	// which a refresh can't derive from the snapshots it sends.
-	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, parentVolName)
-	if err != nil {
-		return err
-	}
-
-	// A snapshot being sent as the volume sits at its own position in the chain.
-	if vol.IsSnapshot() {
-		_, snapName, _ := api.GetParentAndSnapshotName(volName)
-		volBlockIndex = blockIndexes[snapName]
 	}
 
 	// Send all snapshots to target.
@@ -12134,7 +12191,7 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 	}
 
 	// QEMU is unaware of snapshot names, so block devices are selected by their position in the chain.
-	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, dbVol.Name)
+	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, dbVol.Name, inst != nil && inst.IsRunning())
 	if err != nil {
 		return err
 	}
