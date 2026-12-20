@@ -10216,7 +10216,7 @@ func (d *lxc) CreateQcow2Snapshot(devPath string, devName string, snapName strin
 }
 
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance. Not supported by containers.
-func (d *lxc) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+func (d *lxc) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string, beforeSwitch func() error) error {
 	return instance.ErrNotImplemented
 }
 

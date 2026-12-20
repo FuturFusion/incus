@@ -23,9 +23,12 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 		volType           VolumeType
 		flags             []string
 		existingTemporary bool
+		copyErr           error
 		commitErr         error
+		ignoreAside       bool
 		wantErr           string
-		wantCommits       []string
+		wantCopies        []string // The names while the data is copied.
+		wantCommits       []string // The names at the switch.
 		wantMarkers       [3]string
 		wantModes         [3][]string
 		wantWarning       string
@@ -34,6 +37,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 	}{
 		{
 			name:        "success",
+			wantCopies:  []string{"head=head temporary="},
 			wantCommits: []string{"head= temporary=head"},
 			wantMarkers: [3]string{"", "snapshot", ""},
 			wantModes:   [3][]string{{"ey"}, {"ey", "ey"}, nil},
@@ -41,6 +45,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 		{
 			name:        "custom_head",
 			volType:     VolumeTypeCustom,
+			wantCopies:  []string{"head=head temporary="},
 			wantCommits: []string{"head= temporary=head"},
 			wantMarkers: [3]string{"", "snapshot", ""},
 			wantModes:   [3][]string{{"ey"}, {"sy", "ey", "sy"}, nil},
@@ -58,6 +63,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 			name:        "aside_refused",
 			flags:       []string{"fail-aside"},
 			wantErr:     "injected aside failure",
+			wantCopies:  []string{"head=head temporary="},
 			wantMarkers: [3]string{"snapshot", "head", ""},
 			wantModes:   [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
 			wantWarning: "Failed qcow2 live commit",
@@ -66,6 +72,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 		{
 			name:              "leftover_temporary",
 			existingTemporary: true,
+			wantCopies:        []string{"head=head temporary="},
 			wantCommits:       []string{"head= temporary=head"},
 			wantMarkers:       [3]string{"", "snapshot", ""},
 			wantModes:         [3][]string{{"ey"}, {"ey", "ey"}, nil},
@@ -79,21 +86,40 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 			wantMarkers:       [3]string{"snapshot", "head", "leftover"},
 			wantModes:         [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
 			wantWarning:       "Failed qcow2 live commit",
-			wantStage:         "move head aside",
+			wantStage:         "remove leftover",
 		},
 		{
 			name:        "commit_refused",
 			commitErr:   errCommit,
 			wantErr:     errCommit.Error(),
+			wantCopies:  []string{"head=head temporary="},
 			wantCommits: []string{"head= temporary=head"},
 			wantMarkers: [3]string{"snapshot", "head", ""},
 			wantModes:   [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
+		},
+		{
+			name:        "copy_failed",
+			copyErr:     errCommit,
+			flags:       []string{"fail-putback"},
+			wantErr:     errCommit.Error(),
+			wantCopies:  []string{"head=head temporary="},
+			wantMarkers: [3]string{"snapshot", "head", ""},
+			wantModes:   [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
+		},
+		{
+			name:        "aside_not_asked_for",
+			ignoreAside: true,
+			wantCopies:  []string{"head=head temporary="},
+			wantCommits: []string{"head=head temporary="},
+			wantMarkers: [3]string{"", "snapshot", ""},
+			wantModes:   [3][]string{{"ey"}, {"ey", "ey"}, nil},
 		},
 		{
 			name:         "put_back_refused",
 			commitErr:    errCommit,
 			flags:        []string{"fail-putback"},
 			wantErr:      errCommit.Error(),
+			wantCopies:   []string{"head=head temporary="},
 			wantCommits:  []string{"head= temporary=head"},
 			wantMarkers:  [3]string{"snapshot", "", "head"},
 			wantModes:    [3][]string{{"ey", "sy"}, {"ey", "ey"}, nil},
@@ -103,6 +129,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 			name:         "rename_refused",
 			flags:        []string{"fail-replace"},
 			wantErr:      "injected replacement failure",
+			wantCopies:   []string{"head=head temporary="},
 			wantCommits:  []string{"head= temporary=head"},
 			wantMarkers:  [3]string{"snapshot", "", "head"},
 			wantModes:    [3][]string{{"ey", "sy"}, {"ey", "ey"}, {"n"}},
@@ -111,6 +138,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 		{
 			name:        "remove_refused",
 			flags:       []string{"fail-remove"},
+			wantCopies:  []string{"head=head temporary="},
 			wantCommits: []string{"head= temporary=head"},
 			wantMarkers: [3]string{"", "snapshot", "head"},
 			wantModes:   [3][]string{{"ey"}, {"ey", "ey"}, {"n"}},
@@ -170,9 +198,27 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			var commits []string
-			err := d.Qcow2CommitHead(snapVol, "vol", func() error {
-				commits = append(commits, fmt.Sprintf("head=%s temporary=%s", marker(headPath), marker(tmpPath)))
+			var copies, commits []string
+			names := func() string { return fmt.Sprintf("head=%s temporary=%s", marker(headPath), marker(tmpPath)) }
+			err := d.Qcow2CommitHead(snapVol, "vol", func(moveAside func() error) error {
+				copies = append(copies, names())
+				if tt.copyErr != nil {
+					return tt.copyErr
+				}
+
+				// Only the first call moves anything.
+				for range 2 {
+					if tt.ignoreAside {
+						break
+					}
+
+					err := moveAside()
+					if err != nil {
+						return err
+					}
+				}
+
+				commits = append(commits, names())
 				return tt.commitErr
 			})
 			if tt.wantErr != "" {
@@ -181,6 +227,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 				require.NoError(t, err)
 			}
 
+			require.Equal(t, tt.wantCopies, copies)
 			require.Equal(t, tt.wantCommits, commits)
 
 			requestData, err := os.ReadFile(filepath.Join(dir, "requests"))
@@ -208,8 +255,8 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 				require.Len(t, recorder.warnings, 1)
 				entry := recorder.warnings[0]
 				require.Contains(t, entry.msg, tt.wantWarning)
-				require.NotNil(t, entry.ctx["err"])
 				if tt.wantStage != "" {
+					require.NotNil(t, entry.ctx["err"])
 					require.Equal(t, tt.wantStage, entry.ctx["stage"])
 					require.Equal(t, snapPath, entry.ctx["snapshot"])
 					require.Equal(t, headPath, entry.ctx["head"])

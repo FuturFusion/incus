@@ -237,7 +237,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		issue61Bitmap(top, "dropped", 65536, true, false).inconsistent = true
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "")
+		err := d.DeleteQcow2Snapshot("root", 0, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -279,7 +279,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		issue61Bitmap(top, "same", 65536, true, true, 1)
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "")
+		err := d.DeleteQcow2Snapshot("root", 0, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,7 +314,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		model.fail = map[string]error{"block-commit": errors.New("Injected commit failure")}
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "")
+		err := d.DeleteQcow2Snapshot("root", 0, "", nil)
 		if err == nil || !strings.Contains(err.Error(), "Injected commit failure") {
 			t.Fatalf("Delete error = %v, want the injected commit failure", err)
 		}
@@ -336,7 +336,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		model.fail = map[string]error{"transaction": errors.New("Injected transaction failure")}
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "")
+		err := d.DeleteQcow2Snapshot("root", 0, "", nil)
 		if err == nil || !strings.Contains(err.Error(), "Injected transaction failure") {
 			t.Fatalf("Delete error = %v, want the injected transaction failure", err)
 		}
@@ -362,7 +362,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 			issue61Bitmap(top, "exported", 65536, true, true, 1).busy = !busyBase
 			model.mu.Unlock()
 
-			err := d.DeleteQcow2Snapshot("root", 0, "")
+			err := d.DeleteQcow2Snapshot("root", 0, "", nil)
 			if err == nil || !strings.Contains(err.Error(), "in use") {
 				t.Fatalf("Delete error = %v, want a busy bitmap error", err)
 			}
@@ -392,7 +392,7 @@ func TestIssue61DeleteSnapshotBitmapContinuity(t *testing.T) {
 		issue61Bitmap(top, "keep", 65536, true, true, 1)
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", 0, "backing.qcow2")
+		err := d.DeleteQcow2Snapshot("root", 0, "backing.qcow2", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -435,7 +435,7 @@ func TestIssue61DeletedBitmapDoesNotReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = d.DeleteQcow2Snapshot("root", 0, "")
+	err = d.DeleteQcow2Snapshot("root", 0, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

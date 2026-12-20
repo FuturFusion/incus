@@ -66,7 +66,7 @@ type issue495Driver struct {
 }
 
 // Qcow2CommitHead records entry before delegating to the LVM driver.
-func (d *issue495Driver) Qcow2CommitHead(snapVol drivers.Volume, childName string, commit func() error) error {
+func (d *issue495Driver) Qcow2CommitHead(snapVol drivers.Volume, childName string, commit func(moveAside func() error) error) error {
 	d.commitCalls++
 	return d.issue274Driver.Qcow2CommitHead(snapVol, childName, commit)
 }

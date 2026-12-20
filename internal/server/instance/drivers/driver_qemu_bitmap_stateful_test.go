@@ -454,7 +454,7 @@ func TestIssue162OuterRollback(t *testing.T) {
 	}
 
 	f.checkPaused(t)
-	err = f.d.DeleteQcow2Snapshot("root", 1, "")
+	err = f.d.DeleteQcow2Snapshot("root", 1, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

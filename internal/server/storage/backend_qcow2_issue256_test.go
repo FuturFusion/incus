@@ -44,7 +44,7 @@ type issue256Instance struct {
 }
 
 // DeleteQcow2Snapshot records positional selections and models the chain change after a commit.
-func (i *issue256Instance) DeleteQcow2Snapshot(_ string, snapshotIndex int, backingFile string) error {
+func (i *issue256Instance) DeleteQcow2Snapshot(_ string, snapshotIndex int, backingFile string, beforeSwitch func() error) error {
 	if snapshotIndex < 0 || snapshotIndex+1 >= len(i.nodes) {
 		return fmt.Errorf("Incorrect snapshot index: %d", snapshotIndex)
 	}
@@ -52,6 +52,15 @@ func (i *issue256Instance) DeleteQcow2Snapshot(_ string, snapshotIndex int, back
 	base := i.nodes[snapshotIndex]
 	top := i.nodes[snapshotIndex+1]
 	selection := base + "<-" + top
+	if i.copying != nil {
+		i.copying()
+	}
+
+	err := beforeSwitch()
+	if err != nil {
+		return err
+	}
+
 	i.fixture.d.trace("live-commit")
 	i.observations = append(i.observations, issue256Observation{
 		selection:   selection,
@@ -433,9 +442,8 @@ func TestQcow2Issue256TailRetry(t *testing.T) {
 		name string
 		flag string
 	}{
-		{name: "in_use"},
 		{name: "config-delete", flag: "fail-config-delete"},
-		{name: "after_unmount", flag: "fail-after-unmount"},
+		{name: "config-sync", flag: "fail-config-sync"},
 	}
 
 	for _, tt := range tests {
@@ -466,23 +474,14 @@ func TestQcow2Issue256TailRetry(t *testing.T) {
 			err = os.MkdirAll(configPath, 0o700)
 			require.NoError(t, err)
 			flag := filepath.Join(f.d.dir, tt.flag)
-			if tt.name == "in_use" {
-				f.snapVol.MountRefCountIncrement()
-				fsVol.MountRefCountIncrement()
-			} else {
-				err = os.WriteFile(flag, nil, 0o600)
-				require.NoError(t, err)
-			}
+			err = os.WriteFile(flag, nil, 0o600)
+			require.NoError(t, err)
 
 			snapshot := &issue153Instance{name: "vm1/snap0"}
 			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
 			require.Error(t, err)
-			if tt.name == "after_unmount" {
-				require.ErrorContains(t, err, "injected failure after unmount")
-				require.False(t, f.snapVol.MountInUse())
-				require.False(t, fsVol.MountInUse())
-			}
-
+			require.False(t, f.snapVol.MountInUse())
+			require.False(t, fsVol.MountInUse())
 			_, err = VolumeDBGet(f.b, api.ProjectDefaultName, snapshot.Name(), drivers.VolumeTypeVM)
 			require.NoError(t, err)
 			merged := [4]string{"", "merged", "", "head"}
@@ -497,17 +496,8 @@ func TestQcow2Issue256TailRetry(t *testing.T) {
 			require.Equal(t, committed, f.running.commits)
 			require.Equal(t, observations, f.running.observations)
 
-			if tt.name == "in_use" {
-				err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-				require.ErrorIs(t, err, drivers.ErrInUse)
-				require.Equal(t, committed, f.running.commits)
-				require.Equal(t, observations, f.running.observations)
-				require.Equal(t, uint(1), f.snapVol.MountRefCountDecrement())
-				require.Equal(t, uint(1), fsVol.MountRefCountDecrement())
-			} else {
-				err = os.Remove(flag)
-				require.NoError(t, err)
-			}
+			err = os.Remove(flag)
+			require.NoError(t, err)
 
 			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
 			require.NoError(t, err)
@@ -525,7 +515,7 @@ func TestQcow2Issue256TailRetry(t *testing.T) {
 	}
 }
 
-// TestQcow2Issue256UnfinishedDeletion checks that a VM's later snapshot isn't deleted live while a backup keeps an earlier deletion unfinished.
+// TestQcow2Issue256UnfinishedDeletion checks that a VM's later snapshot isn't deleted live while an earlier deletion is unfinished.
 func TestQcow2Issue256UnfinishedDeletion(t *testing.T) {
 	f := issue256NewFixture(t, true, "snap2")
 	fsVol := f.snapVol.NewVMBlockFilesystemVolume()
@@ -536,11 +526,8 @@ func TestQcow2Issue256UnfinishedDeletion(t *testing.T) {
 	err = os.Symlink("/proc", fsVol.MountPath())
 	require.NoError(t, err)
 
-	// The instance and a second owner, such as a backup, hold the snapshot mounted.
-	for range 2 {
-		f.snapVol.MountRefCountIncrement()
-		fsVol.MountRefCountIncrement()
-	}
+	f.snapVol.MountRefCountIncrement()
+	fsVol.MountRefCountIncrement()
 
 	t.Cleanup(func() {
 		for f.snapVol.MountInUse() {
@@ -556,9 +543,13 @@ func TestQcow2Issue256UnfinishedDeletion(t *testing.T) {
 	err = os.MkdirAll(configPath, 0o700)
 	require.NoError(t, err)
 
+	flag := filepath.Join(f.d.dir, "fail-config-delete")
+	err = os.WriteFile(flag, nil, 0o600)
+	require.NoError(t, err)
+
 	snapshot := &issue153Instance{name: "vm1/snap0"}
 	err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-	require.ErrorIs(t, err, drivers.ErrInUse)
+	require.Error(t, err)
 	merged := [4]string{"", "merged", "", "head"}
 	require.Equal(t, merged, f.markers(t))
 	require.Equal(t, []string{"snap0<-snap1"}, f.running.commits)
@@ -576,9 +567,9 @@ func TestQcow2Issue256UnfinishedDeletion(t *testing.T) {
 	_, err = VolumeDBGet(f.b, api.ProjectDefaultName, "vm1/snap1", drivers.VolumeTypeVM)
 	require.NoError(t, err)
 
-	// Once the second owner lets go, the unfinished deletion completes without another commit.
-	require.Equal(t, uint(1), f.snapVol.MountRefCountDecrement())
-	require.Equal(t, uint(1), fsVol.MountRefCountDecrement())
+	// Once the config can be deleted, the unfinished deletion completes without another commit.
+	err = os.Remove(flag)
+	require.NoError(t, err)
 	err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"snap0<-snap1"}, f.running.commits)

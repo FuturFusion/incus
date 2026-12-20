@@ -1968,7 +1968,7 @@ func (m *Monitor) blockJobDismiss(jobID string) error {
 	return nil
 }
 
-// blockJobWait waits until the specified jobID is ready (when waitReady is true), reached
+// blockJobWait waits until the specified jobID is ready or pending (when waitReady is true), reached
 // its final state or is missing. Concluded jobs are dismissed and their error, if any, is
 // returned. The returned boolean is true when the job concluded rather than turned ready.
 func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool) (bool, error) {
@@ -2023,7 +2023,7 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 				return true, fmt.Errorf("Failed block job: %s", job.Error)
 			}
 
-			if waitReady && job.Ready {
+			if waitReady && (job.Ready || job.Status == "pending") {
 				return false, nil
 			}
 
@@ -2049,13 +2049,20 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 // QEMU generates a name nesting every layer below base, and crashes if that exceeds qcow2's 1023-byte limit.
 // It must be empty for an active commit, as QEMU refuses it then.
 func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string, backingFilename string) error {
+	return m.BlockCommitSwitch(deviceNodeName, top, base, backingFilename, nil)
+}
+
+// BlockCommitSwitch is BlockCommit calling beforeSwitch once all data is copied, while the disk still uses the top.
+// When beforeSwitch fails the merge keeps waiting, so the caller has to cancel it.
+func (m *Monitor) BlockCommitSwitch(deviceNodeName string, top string, base string, backingFilename string, beforeSwitch func() error) error {
 	var args struct {
-		Device      string `json:"device"`
-		JobID       string `json:"job-id"`
-		Top         string `json:"top-node,omitempty"`
-		Base        string `json:"base-node,omitempty"`
-		BackingFile string `json:"backing-file,omitempty"`
-		AutoDismiss bool   `json:"auto-dismiss"`
+		Device       string `json:"device"`
+		JobID        string `json:"job-id"`
+		Top          string `json:"top-node,omitempty"`
+		Base         string `json:"base-node,omitempty"`
+		BackingFile  string `json:"backing-file,omitempty"`
+		AutoFinalize *bool  `json:"auto-finalize,omitempty"`
+		AutoDismiss  bool   `json:"auto-dismiss"`
 	}
 
 	args.Device = deviceNodeName
@@ -2068,27 +2075,47 @@ func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string, ba
 	// blockJobWait takes care of dismissing them.
 	args.AutoDismiss = false
 
+	// From QEMU doc: If top has no overlays on top of it, or if it is in use by a writer,
+	// the job will not be completed by itself.
+	hasTop := top != deviceNodeName && top != ""
+
+	// Any other job switches as soon as its data is copied, unless it's told to wait.
+	if hasTop && beforeSwitch != nil {
+		autoFinalize := false
+		args.AutoFinalize = &autoFinalize
+	}
+
 	err := m.Run("block-commit", args, nil)
 	if err != nil {
 		return err
 	}
 
-	// From QEMU doc: If top has no overlays on top of it, or if it is in use by a writer,
-	// the job will not be completed by itself.
-	hasTop := top != deviceNodeName && top != ""
-	concluded, err := m.blockJobWait(args.JobID, !hasTop, hasTop)
+	concluded, err := m.blockJobWait(args.JobID, !hasTop || beforeSwitch != nil, hasTop)
 	if err != nil {
 		return err
 	}
 
-	if !concluded {
-		err = m.BlockJobComplete(args.JobID)
+	if beforeSwitch != nil {
+		// Only a job that waits for the switch has copied everything.
+		if concluded {
+			return errors.New("Block job ended before its switch")
+		}
+
+		err = beforeSwitch()
 		if err != nil {
 			return err
 		}
 	}
 
-	return nil
+	if concluded {
+		return nil
+	}
+
+	if hasTop {
+		return m.blockJobEnd("job-finalize", args.JobID)
+	}
+
+	return m.BlockJobComplete(args.JobID)
 }
 
 // BlockDevMirror mirrors the top device to the target device.
@@ -2204,13 +2231,18 @@ func (m *Monitor) BlockJobCancelWait(jobID string) error {
 
 // BlockJobComplete completes a block job that is in ready state.
 func (m *Monitor) BlockJobComplete(deviceNodeName string) error {
+	return m.blockJobEnd("job-complete", deviceNodeName)
+}
+
+// blockJobEnd sends the command a waiting block job ends on.
+func (m *Monitor) blockJobEnd(command string, jobID string) error {
 	var args struct {
 		ID string `json:"id"`
 	}
 
-	args.ID = deviceNodeName
+	args.ID = jobID
 
-	err := m.Run("job-complete", args, nil)
+	err := m.Run(command, args, nil)
 	if err != nil {
 		return err
 	}

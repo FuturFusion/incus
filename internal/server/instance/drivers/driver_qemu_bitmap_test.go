@@ -146,6 +146,9 @@ type bug107Arguments struct {
 	// The name a commit records for the merged layer, parsed for issue 578 and nil when absent.
 	BackingFile *string `json:"backing-file"`
 
+	// Whether a job switches by itself, parsed for issue 625 and nil when absent.
+	AutoFinalize *bool `json:"auto-finalize"`
+
 	// Growth of temporary migration snapshots, parsed for issue 460. A file given by node name is a string.
 	File           any    `json:"file"`
 	WriteThreshold uint64 `json:"write-threshold"`
@@ -1252,7 +1255,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 			job.ready = true
 		} else {
 			m.commitWrites(top, base)
-			m.finish(job)
+			if args.AutoFinalize != nil && !*args.AutoFinalize {
+				job.status = "pending"
+			} else {
+				m.finish(job)
+			}
 		}
 
 		m.jobs[args.JobID] = job
@@ -1279,6 +1286,15 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		job.status = "concluded"
 		job.ready = false
+		m.finish(job)
+		return map[string]any{}, nil
+	case "job-finalize":
+		job := m.jobs[args.ID]
+		if job == nil || job.status != "pending" {
+			return nil, fmt.Errorf("Job '%s' isn't pending", args.ID)
+		}
+
+		job.status = "concluded"
 		m.finish(job)
 		return map[string]any{}, nil
 	case "job-dismiss":
@@ -1431,7 +1447,7 @@ func TestBug107DeleteSnapshotReopensPersistentBitmaps(t *testing.T) {
 				backingFilename = "backing.qcow2"
 			}
 
-			err = d.DeleteQcow2Snapshot("root", 0, backingFilename)
+			err = d.DeleteQcow2Snapshot("root", 0, backingFilename, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2214,7 +2230,7 @@ func TestBug107ReopenFailurePreventsCommit(t *testing.T) {
 
 					err = d.mergeEphemeralSnapshot(monitor, root, overlay, root)
 				} else {
-					err = d.DeleteQcow2Snapshot("root", 0, "")
+					err = d.DeleteQcow2Snapshot("root", 0, "", nil)
 				}
 
 				if err == nil {

@@ -156,6 +156,7 @@ type issue153Driver struct {
 	drivers.Driver
 	dir      string
 	unmounts int
+	mounts   []drivers.Volume
 }
 
 // MountVolume creates the mount path and takes a reference.
@@ -191,6 +192,24 @@ func (d *issue153Driver) UnmountVolume(vol drivers.Volume, keepBlockDev bool, op
 	return true, os.Remove(marker)
 }
 
+// MountVolumeSnapshot supplies a config volume's mount point without mounting anything, and takes a reference.
+func (d *issue153Driver) MountVolumeSnapshot(vol drivers.Volume, op *operations.Operation) error {
+	if vol.ContentType() != drivers.ContentTypeFS {
+		return d.Driver.MountVolumeSnapshot(vol, op)
+	}
+
+	d.mounts = append(d.mounts, vol)
+	if !linux.IsMountPoint(vol.MountPath()) {
+		err := os.Symlink("/proc", vol.MountPath())
+		if err != nil {
+			return err
+		}
+	}
+
+	vol.MountRefCountIncrement()
+	return nil
+}
+
 // UnmountVolumeSnapshot drops a reference and unmounts once none is left, as LVM does.
 func (d *issue153Driver) UnmountVolumeSnapshot(vol drivers.Volume, op *operations.Operation) (bool, error) {
 	d.unmounts++
@@ -221,6 +240,7 @@ func (d *issue153Driver) UnmountVolumeSnapshot(vol drivers.Volume, op *operation
 type issue153Instance struct {
 	instance.Instance
 	name      string
+	copying   func() // Runs while the data is copied, before the switch.
 	commit    func() error
 	committed bool
 }
@@ -255,9 +275,18 @@ func (i *issue153Instance) ExpandedDevices() deviceConfig.Devices {
 	return deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "qcow2pool"}}
 }
 
-// DeleteQcow2Snapshot runs the test's commit.
-func (i *issue153Instance) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFile string) error {
-	err := i.commit()
+// DeleteQcow2Snapshot runs the test's commit, its switch that is.
+func (i *issue153Instance) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFile string, beforeSwitch func() error) error {
+	if i.copying != nil {
+		i.copying()
+	}
+
+	err := beforeSwitch()
+	if err != nil {
+		return err
+	}
+
+	err = i.commit()
 	if err != nil {
 		return err
 	}
@@ -285,6 +314,7 @@ type issue153Fixture struct {
 	paths       [3]string
 	observed    [][2]string
 	commitError error
+	running     *issue153Instance
 }
 
 // marker returns the marker of an LV, empty when it's absent.
@@ -374,6 +404,7 @@ func newIssue153Fixture(t *testing.T, vm bool) *issue153Fixture {
 	f.writeMarker(t, f.paths[1], "head")
 
 	running := &issue153Instance{name: "vm1"}
+	f.running = running
 	running.commit = func() error {
 		f.d.trace("live-commit")
 		f.observed = append(f.observed, [2]string{f.marker(t, f.paths[1]), f.marker(t, f.paths[2])})
@@ -470,9 +501,9 @@ func TestQcow2Issue153LiveDelete(t *testing.T) {
 	}
 }
 
-// TestQcow2Issue153TailRetry checks that a failure after the swap leaves the merged head, and that a retry finishes the snapshot's unmount and config.
+// TestQcow2Issue153TailRetry checks that a failure after the swap leaves the merged head, and that a retry finishes the snapshot's config.
 func TestQcow2Issue153TailRetry(t *testing.T) {
-	for _, failure := range []string{"in_use", "config-delete", "config-sync"} {
+	for _, failure := range []string{"config-delete", "config-sync"} {
 		t.Run(failure, func(t *testing.T) {
 			f := newIssue153Fixture(t, true)
 			fsVol := f.snapVol.NewVMBlockFilesystemVolume()
@@ -499,13 +530,8 @@ func TestQcow2Issue153TailRetry(t *testing.T) {
 			err = os.MkdirAll(configPath, 0o700)
 			require.NoError(t, err)
 			flag := filepath.Join(f.d.dir, "fail-"+failure)
-			if failure == "in_use" {
-				f.snapVol.MountRefCountIncrement()
-				fsVol.MountRefCountIncrement()
-			} else {
-				err = os.WriteFile(flag, nil, 0o600)
-				require.NoError(t, err)
-			}
+			err = os.WriteFile(flag, nil, 0o600)
+			require.NoError(t, err)
 
 			snapshot := &issue153Instance{name: "vm1/snap0"}
 			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
@@ -515,18 +541,10 @@ func TestQcow2Issue153TailRetry(t *testing.T) {
 			_, err = VolumeDBGet(f.b, api.ProjectDefaultName, snapshot.Name(), drivers.VolumeTypeVM)
 			require.NoError(t, err)
 
-			if failure == "in_use" {
-				// A retry must still refuse while the second owner holds its references.
-				err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-				require.ErrorIs(t, err, drivers.ErrInUse)
-				require.Equal(t, uint(1), f.snapVol.MountRefCountDecrement())
-				require.Equal(t, uint(1), fsVol.MountRefCountDecrement())
-			} else {
-				require.False(t, f.snapVol.MountInUse())
-				require.False(t, fsVol.MountInUse())
-				err = os.Remove(flag)
-				require.NoError(t, err)
-			}
+			require.False(t, f.snapVol.MountInUse())
+			require.False(t, fsVol.MountInUse())
+			err = os.Remove(flag)
+			require.NoError(t, err)
 
 			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
 			require.NoError(t, err)
@@ -543,78 +561,8 @@ func TestQcow2Issue153TailRetry(t *testing.T) {
 				deletes = 2
 			}
 
-			unmounts := 1
-			if failure == "in_use" {
-				unmounts = 3
-			}
-
 			require.Equal(t, deletes, strings.Count(string(trace), "btrfs subvolume delete "))
-			require.Equal(t, unmounts, f.driver.unmounts)
-		})
-	}
-}
-
-// TestQcow2Issue153FailureAfterUnmount checks that an unmount which goes through and then fails leaves no reference of the merged snapshot behind.
-func TestQcow2Issue153FailureAfterUnmount(t *testing.T) {
-	for _, attempt := range []string{"first", "retry"} {
-		t.Run(attempt, func(t *testing.T) {
-			f := newIssue153Fixture(t, true)
-			fsVol := f.snapVol.NewVMBlockFilesystemVolume()
-			err := os.MkdirAll(filepath.Dir(fsVol.MountPath()), 0o700)
-			require.NoError(t, err)
-
-			// A symlink to proc supplies mount-point detection without mounting anything.
-			err = os.Symlink("/proc", fsVol.MountPath())
-			require.NoError(t, err)
-
-			f.snapVol.MountRefCountIncrement()
-			fsVol.MountRefCountIncrement()
-			t.Cleanup(func() {
-				for f.snapVol.MountInUse() {
-					f.snapVol.MountRefCountDecrement()
-				}
-
-				for fsVol.MountInUse() {
-					fsVol.MountRefCountDecrement()
-				}
-			})
-
-			configPath := filepath.Join(f.vol.MountPath()+".incustmp", drivers.Qcow2ConfigVolumeBase+"-snap0")
-			err = os.MkdirAll(configPath, 0o700)
-			require.NoError(t, err)
-
-			snapshot := &issue153Instance{name: "vm1/snap0"}
-			if attempt == "retry" {
-				// A second owner makes the first attempt refuse with the mount in place, so the failure hits the retry.
-				f.snapVol.MountRefCountIncrement()
-				fsVol.MountRefCountIncrement()
-				err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-				require.ErrorIs(t, err, drivers.ErrInUse)
-				f.snapVol.MountRefCountDecrement()
-				fsVol.MountRefCountDecrement()
-			}
-
-			flag := filepath.Join(f.d.dir, "fail-after-unmount")
-			err = os.WriteFile(flag, nil, 0o600)
-			require.NoError(t, err)
-
-			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-			require.ErrorContains(t, err, "injected failure after unmount")
-			require.Equal(t, "merged", f.marker(t, f.paths[1]))
-			require.False(t, f.snapVol.MountInUse())
-			require.False(t, fsVol.MountInUse())
-
-			err = os.Remove(flag)
-			require.NoError(t, err)
-
-			err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
-			require.NoError(t, err)
-			require.Equal(t, [][2]string{{"", "head"}}, f.observed)
-			require.False(t, f.snapVol.MountInUse())
-			require.False(t, fsVol.MountInUse())
-			require.NoDirExists(t, configPath)
-			_, err = VolumeDBGet(f.b, api.ProjectDefaultName, snapshot.Name(), drivers.VolumeTypeVM)
-			require.True(t, api.StatusErrorCheck(err, http.StatusNotFound), "%v", err)
+			require.Equal(t, 1, f.driver.unmounts)
 		})
 	}
 }

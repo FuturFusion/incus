@@ -4027,6 +4027,7 @@ func (d *qemu) RegisterDevices() {
 			} else if err == nil {
 				// No temporary snapshot holds guest writes in the running QEMU.
 				d.retireMigrationMarkers()
+				d.endLeftMerges(monitor)
 			}
 		}
 
@@ -16644,10 +16645,48 @@ func (d *qemu) settleLeftMerge(monitor *qmp.Monitor, diskNode string, blockDevs 
 	return d.completedMerge(monitor, blockDevs)
 }
 
+// endLeftMerges ends the snapshot merges the previous daemon left unfinished, as nobody waits for them anymore.
+func (d *qemu) endLeftMerges(monitor *qmp.Monitor) {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+
+		jobs, err := monitor.QueryBlockJobs()
+		if err != nil {
+			d.logger.Warn("Failed checking for unfinished snapshot merges", logger.Ctx{"err": err})
+			return
+		}
+
+		wg := sync.WaitGroup{}
+		for _, job := range jobs {
+			// A concluded merge does nothing anymore, and the next deletion checks where it left the guest.
+			if job.Type != "commit" || job.Status == "concluded" {
+				continue
+			}
+
+			// A disk that doesn't answer must not keep the others waiting.
+			wg.Go(func() {
+				// The layers keep their data, and a merge cancelled halfway reports that as its error.
+				err := monitor.BlockJobCancelWait(job.ID)
+				d.logger.Warn("Cancelled an unfinished snapshot merge, the snapshot's deletion has to be repeated", logger.Ctx{"node": job.ID, "status": job.Status, "result": err})
+			})
+		}
+
+		wg.Wait()
+	}()
+
+	// Storage that doesn't answer must not hold up the start of the daemon.
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+	}
+}
+
 // DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance.
 // backingFilename is the path of the next snapshot, which the merged layer takes over, or empty when there is none.
+// beforeSwitch, when given, is called with all data copied and before the disk stops using the next layer, possibly more than once.
 // On error the caller must keep the next layer, which may still hold the only complete copy of its data.
-func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string, beforeSwitch func() error) error {
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return err
@@ -16725,7 +16764,7 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 			}
 		}
 
-		err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, backingFilename)
+		err = monitor.BlockCommitSwitch(rootDevName, snapChildDevName, snapDevName, backingFilename, beforeSwitch)
 		if err != nil {
 			// QEMU may go on with a merge that failed for Incus. It works in order, so even a silent one gets to this before anything else.
 			errCancel := monitor.BlockJobCancelWait(rootDevName)
@@ -16753,6 +16792,14 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 
 		if err != nil {
 			return fmt.Errorf("Snapshot merged but not confirmed as written out, retry the deletion: %w", err)
+		}
+	}
+
+	// A merge that an earlier attempt completed gets here without its switch.
+	if beforeSwitch != nil {
+		err = beforeSwitch()
+		if err != nil {
+			return err
 		}
 	}
 

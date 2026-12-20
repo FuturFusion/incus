@@ -382,7 +382,10 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 				require.Len(t, recorder.warnings, 1)
 				entry := recorder.warnings[0]
 				require.Contains(t, entry.msg, tt.wantWarning)
-				require.NotNil(t, entry.ctx["err"])
+				if tt.wantWarning != "Removed leftover replaced LVM logical volume" {
+					require.NotNil(t, entry.ctx["err"])
+				}
+
 				if tt.wantStage != "" {
 					require.Equal(t, tt.wantStage, entry.ctx["stage"])
 					require.Equal(t, snapPath, entry.ctx["snapshot"])

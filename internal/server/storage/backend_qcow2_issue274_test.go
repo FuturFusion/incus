@@ -422,23 +422,32 @@ func TestQcow2Issue274VM(t *testing.T) {
 			require.NoError(t, err)
 			err = os.Symlink("/proc", fsVol.MountPath())
 			require.NoError(t, err)
-			for range 2 {
-				f.snapVol.MountRefCountIncrement()
-				fsVol.MountRefCountIncrement()
-			}
+			f.snapVol.MountRefCountIncrement()
+			fsVol.MountRefCountIncrement()
+			flag := filepath.Join(f.d.dir, "fail-config-delete")
+			err = os.WriteFile(flag, nil, 0o600)
+			require.NoError(t, err)
 
 			configPath := filepath.Join(f.vol.MountPath()+".incustmp", drivers.Qcow2ConfigVolumeBase+"-snap0")
 			err = os.MkdirAll(configPath, 0o700)
 			require.NoError(t, err)
 			err = f.b.DeleteInstanceSnapshot(&issue153Instance{name: "vm1/snap0"}, false, nil)
-			require.ErrorIs(t, err, drivers.ErrInUse)
+			require.Error(t, err)
 			require.Equal(t, [4]string{"", "merged", "", "head"}, f.markers(t))
 			require.Equal(t, []string{"snap0", "snap2", "head"}, f.running.nodes)
 			require.Equal(t, []string{"snap0<-snap1"}, f.running.commits)
+			err = os.Remove(flag)
+			require.NoError(t, err)
 
+			// Earlier versions left the config mounted too, when something else used it.
+			owners := 2
 			if name == "vm_rename_pending" {
-				require.Equal(t, uint(1), f.snapVol.MountRefCountDecrement())
-				require.Equal(t, uint(1), fsVol.MountRefCountDecrement())
+				owners = 1
+			}
+
+			for range owners {
+				f.snapVol.MountRefCountIncrement()
+				require.NoError(t, f.b.driver.MountVolumeSnapshot(fsVol, nil))
 			}
 
 			f.inst.stopped = name == "vm_stopped_parent"

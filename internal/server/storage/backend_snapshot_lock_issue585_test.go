@@ -368,8 +368,13 @@ func (i *issue585Instance) CreateQcow2Snapshot(devPath string, devName string, s
 }
 
 // DeleteQcow2Snapshot merges the layer above the snapshot's into it.
-func (i *issue585Instance) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+func (i *issue585Instance) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string, beforeSwitch func() error) error {
 	i.f.hook(&i.f.onCommit)
+
+	err := beforeSwitch()
+	if err != nil {
+		return err
+	}
 
 	i.f.mu.Lock()
 	defer i.f.mu.Unlock()

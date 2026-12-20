@@ -65,7 +65,7 @@ func TestIssue596DeleteSnapshotCleanupFailure(t *testing.T) {
 				model.fail[command] = errors.New("Injected cleanup failure")
 				model.mu.Unlock()
 
-				err := d.DeleteQcow2Snapshot("root", index, backingFile)
+				err := d.DeleteQcow2Snapshot("root", index, backingFile, nil)
 				require.NoError(t, err, "The replaced layer would get its name back")
 
 				model.mu.Lock()
@@ -122,7 +122,7 @@ func TestIssue596DeleteSnapshotRetry(t *testing.T) {
 
 			model.mu.Unlock()
 
-			err := d.DeleteQcow2Snapshot("root", tt.index, backingFile)
+			err := d.DeleteQcow2Snapshot("root", tt.index, backingFile, nil)
 			require.EqualError(t, err, "Snapshot merged but not confirmed as written out, retry the deletion: GenericError: Injected flush failure")
 
 			model.mu.Lock()
@@ -145,7 +145,7 @@ func TestIssue596DeleteSnapshotRetry(t *testing.T) {
 				before := len(issue596Changes(model))
 				model.mu.Unlock()
 
-				err = d.DeleteQcow2Snapshot("root", tt.index-1, fmt.Sprintf("/dev/vg/snap%d", tt.index))
+				err = d.DeleteQcow2Snapshot("root", tt.index-1, fmt.Sprintf("/dev/vg/snap%d", tt.index), nil)
 				require.EqualError(t, err, "Snapshot not deleted as the deletion of the next snapshot is unfinished, retry that one first")
 
 				model.mu.Lock()
@@ -153,7 +153,7 @@ func TestIssue596DeleteSnapshotRetry(t *testing.T) {
 				model.mu.Unlock()
 			}
 
-			err = d.DeleteQcow2Snapshot("root", tt.index, backingFile)
+			err = d.DeleteQcow2Snapshot("root", tt.index, backingFile, nil)
 			require.NoError(t, err)
 
 			model.mu.Lock()
@@ -197,7 +197,7 @@ func TestIssue596MergedLayerProof(t *testing.T) {
 			model.nodes[nodes[3]].backing = nodes[tt.above]
 			model.mu.Unlock()
 
-			err := d.DeleteQcow2Snapshot("root", 1, "/dev/vg/snap2")
+			err := d.DeleteQcow2Snapshot("root", 1, "/dev/vg/snap2", nil)
 			require.ErrorContains(t, err, fmt.Sprintf("'%s' is not in this backing file chain", nodes[tt.refused]))
 
 			model.mu.Lock()

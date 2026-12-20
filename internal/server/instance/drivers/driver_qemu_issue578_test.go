@@ -61,7 +61,7 @@ func TestIssue578DeleteSnapshotBackingFile(t *testing.T) {
 			boundary := len(model.commands)
 			model.mu.Unlock()
 
-			err := d.DeleteQcow2Snapshot("root", tt.index, tt.backingFile)
+			err := d.DeleteQcow2Snapshot("root", tt.index, tt.backingFile, nil)
 
 			model.mu.Lock()
 			defer model.mu.Unlock()

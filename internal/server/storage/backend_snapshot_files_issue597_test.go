@@ -405,7 +405,7 @@ func (d *issue597Driver) Qcow2DeletionCleanup(snapVol drivers.Volume, childName 
 }
 
 // Qcow2CommitHead gives the merged snapshot its child's name.
-func (d *issue597Driver) Qcow2CommitHead(snapVol drivers.Volume, childName string, commit func() error) error {
+func (d *issue597Driver) Qcow2CommitHead(snapVol drivers.Volume, childName string, commit func(moveAside func() error) error) error {
 	err := d.issue585Driver.Qcow2CommitHead(snapVol, childName, commit)
 	if err == nil {
 		delete(d.f.active, d.f.volumeName(snapVol))

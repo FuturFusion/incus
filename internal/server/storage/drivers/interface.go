@@ -116,7 +116,8 @@ type Driver interface {
 	Qcow2DeletionCleanup(vol Volume, childName string) error
 
 	// Qcow2CommitHead runs a live commit into a snapshot, which then takes the name of the volume it replaces, the head or the next snapshot.
-	Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error
+	// The commit calls moveAside with all data copied and before it switches, as no name may refer to an outdated image after that.
+	Qcow2CommitHead(snapVol Volume, headName string, commit func(moveAside func() error) error) error
 
 	// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
 	AcquireVolumeExclusive(vol Volume) (func(), error)

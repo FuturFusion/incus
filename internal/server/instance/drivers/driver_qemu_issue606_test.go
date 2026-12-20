@@ -226,7 +226,7 @@ func TestIssue606LogBreaksDuringDeletion(t *testing.T) {
 				index, backingFile, disk = 2, "", nodes[2]
 			}
 
-			err := d.DeleteQcow2Snapshot("root", index, backingFile)
+			err := d.DeleteQcow2Snapshot("root", index, backingFile, nil)
 			require.NoError(t, err, "The replaced layer would get its name back")
 
 			model.mu.Lock()
@@ -340,7 +340,7 @@ func TestIssue608LeftMerge(t *testing.T) {
 				case "create", "batch":
 					err = issue608Create(t, d, next == "batch")
 				default:
-					err = d.DeleteQcow2Snapshot("root", index, backingFile)
+					err = d.DeleteQcow2Snapshot("root", index, backingFile, nil)
 				}
 
 				model.mu.Lock()
@@ -392,7 +392,7 @@ func TestIssue608UnexpectedLayer(t *testing.T) {
 		model.devices["dev-root"] = nodes[0]
 		model.mu.Unlock()
 
-		err := d.DeleteQcow2Snapshot("root", index, "/dev/vg/snap1")
+		err := d.DeleteQcow2Snapshot("root", index, "/dev/vg/snap1", nil)
 		require.ErrorContains(t, err, "as the deletion of the newest snapshot is unfinished")
 
 		model.mu.Lock()
@@ -414,8 +414,8 @@ func TestIssue608QueryFailure(t *testing.T) {
 			model.fail[command] = errors.New("Injected query failure")
 			model.mu.Unlock()
 
-			require.ErrorContains(t, d.DeleteQcow2Snapshot("root", 2, ""), "Injected query failure")
-			require.ErrorContains(t, d.DeleteQcow2Snapshot("root", 0, "/dev/vg/snap1"), "Injected query failure")
+			require.ErrorContains(t, d.DeleteQcow2Snapshot("root", 2, "", nil), "Injected query failure")
+			require.ErrorContains(t, d.DeleteQcow2Snapshot("root", 0, "/dev/vg/snap1", nil), "Injected query failure")
 			require.ErrorContains(t, issue608Create(t, d, false), "Injected query failure")
 			require.ErrorContains(t, issue608Create(t, d, true), "Injected query failure")
 
@@ -463,7 +463,7 @@ func TestIssue608OwnMerge(t *testing.T) {
 			model.busyGuest = tt.busyGuest
 			model.mu.Unlock()
 
-			err := d.DeleteQcow2Snapshot("root", index, backingFile)
+			err := d.DeleteQcow2Snapshot("root", index, backingFile, nil)
 
 			model.mu.Lock()
 			require.Empty(t, model.jobs, "QEMU must not go on with the merge")
@@ -485,7 +485,7 @@ func TestIssue608OwnMerge(t *testing.T) {
 			model.lost = nil
 			model.mu.Unlock()
 
-			require.NoError(t, d.DeleteQcow2Snapshot("root", index, backingFile))
+			require.NoError(t, d.DeleteQcow2Snapshot("root", index, backingFile, nil))
 
 			model.mu.Lock()
 			defer model.mu.Unlock()
@@ -581,8 +581,8 @@ func TestIssue608NothingLeft(t *testing.T) {
 			model.mu.Unlock()
 
 			// Deleting snapshots first checks the disk as an ordinary deletion leaves it.
-			require.NoError(t, d.DeleteQcow2Snapshot("root", 0, "/dev/vg/snap1"))
-			require.NoError(t, d.DeleteQcow2Snapshot("root", 1, ""))
+			require.NoError(t, d.DeleteQcow2Snapshot("root", 0, "/dev/vg/snap1", nil))
+			require.NoError(t, d.DeleteQcow2Snapshot("root", 1, "", nil))
 			require.NoError(t, issue608Create(t, d, false))
 			require.NoError(t, issue608Create(t, d, true))
 

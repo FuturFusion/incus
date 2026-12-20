@@ -619,7 +619,8 @@ func (d *common) Qcow2DeletionCleanup(vol Volume, childName string) error {
 }
 
 // Qcow2CommitHead runs a live commit into a snapshot, which then takes the name of the volume it replaces, the head or the next snapshot.
-func (d *common) Qcow2CommitHead(snapVol Volume, headName string, commit func() error) error {
+// The commit calls moveAside with all data copied and before it switches, as no name may refer to an outdated image after that.
+func (d *common) Qcow2CommitHead(snapVol Volume, headName string, commit func(moveAside func() error) error) error {
 	return ErrNotSupported
 }
 

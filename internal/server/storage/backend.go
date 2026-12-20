@@ -11097,14 +11097,36 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			return err
 		}
 
+		// A copy that has the snapshot's config mounted refuses the deletion. That has to come first, as a record left without its volume after the merge keeps the instance from stopping and starting.
+		if snapVol.IsVMBlock() {
+			// The instance mounted it with the parent's config.
+			fsVol := b.GetVolume(vol.Type(), vol.ContentType(), snapVol.Name(), vol.Config()).NewVMBlockFilesystemVolume()
+			_, err = b.driver.UnmountVolumeSnapshot(fsVol, op)
+
+			defer func() {
+				if committed {
+					return
+				}
+
+				// The instance keeps the snapshot and its reference, whether the config is still mounted or not.
+				err := b.driver.MountVolumeSnapshot(fsVol, op)
+				if err != nil {
+					l.Warn("Failed mounting the config volume of a snapshot that wasn't deleted", logger.Ctx{"snapshot": snapVol.Name(), "err": err})
+				}
+			}()
+
+			if err != nil {
+				return fmt.Errorf("Failed releasing snapshot %q for its deletion: %w", snapVol.Name(), err)
+			}
+		}
+
 		err = b.qcow2GrowForCommit(vol, snapVol, childPath, op)
 		if err != nil {
 			return err
 		}
 
-		// The child is moved aside before the commit and replaced by the merged snapshot after it, so a refusal changes nothing and no name keeps an outdated image.
-		err = b.driver.Qcow2CommitHead(snapVol, childName, func() error {
-			return inst.DeleteQcow2Snapshot(devName, snapIndex, backingFilename)
+		err = b.driver.Qcow2CommitHead(snapVol, childName, func(moveAside func() error) error {
+			return inst.DeleteQcow2Snapshot(devName, snapIndex, backingFilename, moveAside)
 		})
 		if err != nil {
 			return err
@@ -11112,16 +11134,8 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 
 		committed = true
 
-		// Only drop the snapshot's references, its block device lives on under the child's name.
-		err = b.qcow2UnmountRunningSnapshot(snapVol, op)
-		if err != nil {
-			// Once merged and unmounted, a retry no longer looks at the snapshot, so the reference the helper restored is dropped.
-			if committed && !linux.IsMountPoint(snapVol.NewVMBlockFilesystemVolume().MountPath()) {
-				snapVol.MountRefCountDecrement()
-			}
-
-			return err
-		}
+		// QEMU had the snapshot's volume open until now, and it lives on under the child's name.
+		snapVol.MountRefCountDecrement()
 	} else {
 		var destinationVol string
 
