@@ -5241,7 +5241,7 @@ func (b *backend) RestoreInstanceSnapshot(inst instance.Instance, src instance.I
 			return nil
 		}
 
-		err = diskPool.RestoreCustomVolume(storageProjectName, volName, snapshotName, op)
+		err = diskPool.RestoreCustomVolume(storageProjectName, volName, snapshotName, true, op)
 		if err != nil {
 			return err
 		}
@@ -8731,8 +8731,8 @@ func (b *backend) DeleteCustomVolumeSnapshot(projectName, volName string, op *op
 	return nil
 }
 
-// RestoreCustomVolume restores a custom volume from a snapshot.
-func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName string, op *operations.Operation) error {
+// RestoreCustomVolume restores the data of a custom volume from a snapshot, and gives it its configured size again with applySize.
+func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName string, applySize bool, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "volName": volName, "snapshotName": snapshotName})
 	l.Debug("RestoreCustomVolume started")
 	defer l.Debug("RestoreCustomVolume finished")
@@ -8799,48 +8799,43 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 		return nil
 	}
 
-	if curVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
-		fullSnapName := fmt.Sprintf("%s/%s", volName, snapshotName)
-		snapVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, fullSnapName), curVol.Config)
-		err = b.qcow2RestoreSnapshot(vol, snapVol, projectName, op)
+	restore := func() error {
+		if curVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+			fullSnapName := fmt.Sprintf("%s/%s", volName, snapshotName)
+			snapVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, fullSnapName), curVol.Config)
+			return b.qcow2RestoreSnapshot(vol, snapVol, projectName, op)
+		}
+
+		return b.driver.RestoreVolume(vol, snapshotName, op)
+	}
+
+	err = restore()
+	snapErr, ok := errors.AsType[drivers.ErrDeleteSnapshots](err)
+	if ok {
+		err = deleteSnapshots(snapErr.Snapshots)
 		if err != nil {
-			snapErr, ok := errors.AsType[drivers.ErrDeleteSnapshots](err)
-			if ok {
-				err = deleteSnapshots(snapErr.Snapshots)
-				if err != nil {
-					return err
-				}
-
-				// Now try again.
-				err = b.qcow2RestoreSnapshot(vol, snapVol, projectName, op)
-				if err != nil {
-					return err
-				}
-			}
-
 			return err
 		}
 
-		return nil
+		// Now try again.
+		err = restore()
 	}
 
-	err = b.driver.RestoreVolume(vol, snapshotName, op)
 	if err != nil {
-		snapErr, ok := errors.AsType[drivers.ErrDeleteSnapshots](err)
-		if ok {
-			err = deleteSnapshots(snapErr.Snapshots)
-			if err != nil {
-				return err
-			}
+		return err
+	}
 
-			// Now try again.
-			err = b.driver.RestoreVolume(vol, snapshotName, op)
-			if err != nil {
-				return err
-			}
+	// Without a configured size some drivers would apply the pool's default.
+	if applySize && curVol.Config["size"] != "" {
+		err = b.driver.SetVolumeQuota(vol, curVol.Config["size"], false, op)
+		if err == nil {
+			err = b.qcow2Resize(nil, vol, curVol.Config["size"], op)
 		}
 
-		return err
+		// The data is restored, a failed resize must not interrupt what the restore is part of.
+		if err != nil {
+			l.Warn("Failed resizing restored volume to its configured size", logger.Ctx{"size": curVol.Config["size"], "err": err})
+		}
 	}
 
 	b.state.Events.SendLifecycle(projectName, lifecycle.StorageVolumeRestored.Event(vol, string(vol.Type()), projectName, op, logger.Ctx{"snapshot": snapshotName}))

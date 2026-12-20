@@ -2582,7 +2582,16 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 		// before applying config changes so that changes are applied to the
 		// restored volume.
 		if req.Restore != "" {
-			err = pool.RestoreCustomVolume(projectName, dbVolume.Name, req.Restore, op)
+			release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: pool.Name(), volumeName: dbVolume.Name})
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			defer release()
+
+			// A changed size is applied to the restored volume by the update below.
+			applySize := req.Config == nil || req.Config["size"] == dbVolume.Config["size"]
+			err = pool.RestoreCustomVolume(projectName, dbVolume.Name, req.Restore, applySize, op)
 			if err != nil {
 				return response.SmartError(err)
 			}

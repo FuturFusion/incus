@@ -765,7 +765,7 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 
 var instSnapshotsPruneRunning = sync.Map{}
 
-func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Instance) error {
+func pruneExpiredInstanceSnapshots(ctx context.Context, s *state.State, snapshots []instance.Instance) error {
 	var failures []error
 
 	// Delete the snapshots sequentially, a failing snapshot doesn't stop the others.
@@ -794,7 +794,22 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, snapshots []instance.Ins
 			continue
 		}
 
+		releaseVolumes, err := reserveDependentVolumesChange(s, snapshot.Project().Name, parentName)
+		if err != nil {
+			release()
+			instSnapshotsPruneRunning.Delete(snapshot.ID())
+
+			// A dependent volume is being backed up, a later run prunes the snapshot if it's still there.
+			if api.StatusErrorCheck(err, http.StatusConflict) {
+				continue
+			}
+
+			failures = append(failures, fmt.Errorf("Failed to delete expired instance snapshot %q in project %q: %w", snapshot.Name(), snapshot.Project().Name, err))
+			continue
+		}
+
 		err = snapshot.Delete(true, true)
+		releaseVolumes()
 		release()
 		instSnapshotsPruneRunning.Delete(snapshot.ID())
 		if err != nil {
@@ -962,7 +977,7 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 		// disk space.
 		if len(expiredSnapshotInstances) > 0 {
 			opRun := func(op *operations.Operation) error {
-				return pruneExpiredInstanceSnapshots(ctx, expiredSnapshotInstances)
+				return pruneExpiredInstanceSnapshots(ctx, s, expiredSnapshotInstances)
 			}
 
 			op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.SnapshotsExpire, nil, nil, opRun, nil, nil, nil)

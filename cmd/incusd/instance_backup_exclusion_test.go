@@ -280,7 +280,7 @@ func (s *instanceMoveTestSuite) backupExclusionPrune(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	return pruneExpiredInstanceSnapshots(ctx, []instance.Instance{snap})
+	return pruneExpiredInstanceSnapshots(ctx, s.d.State(), []instance.Instance{snap})
 }
 
 // backupExclusionCreateSource creates the stopped container "src" with the snapshot "s1", to refresh "c1" from.
@@ -356,7 +356,9 @@ func (s *instanceMoveTestSuite) backupExclusionHoldDeletion(client incus.Instanc
 		snap, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1/s2")
 		req.NoError(err)
 		held.Instance = snap
-		go func() { done <- pruneExpiredInstanceSnapshots(context.Background(), []instance.Instance{held}) }()
+		go func() {
+			done <- pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), []instance.Instance{held})
+		}()
 	}
 
 	select {

@@ -1406,6 +1406,16 @@ func storagePoolVolumeSnapshotTypeDelete(d *Daemon, r *http.Request) response.Re
 	}
 
 	snapshotDelete := func(op *operations.Operation) error {
+		// Allow the cleanup of a near-live migration, the only one that gets here with a dependent volume.
+		if !util.IsTrue(parentDBVolume.Config["dependent"]) {
+			release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: volumeName})
+			if err != nil {
+				return err
+			}
+
+			defer release()
+		}
+
 		return pool.DeleteCustomVolumeSnapshot(projectName, fullSnapshotName, op)
 	}
 
@@ -1807,7 +1817,14 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 			continue
 		}
 
+		release, err := reserveCustomVolumeChange(customVolumeSnapshotKeyFor(v))
+		if err != nil {
+			customVolSnapshotsPruneRunning.Delete(v.ID)
+			continue // The volume is being backed up, a later run prunes the snapshot if it's still there.
+		}
+
 		err = pool.DeleteCustomVolumeSnapshot(v.ProjectName, v.Name, nil)
+		release()
 		customVolSnapshotsPruneRunning.Delete(v.ID)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("Error deleting custom volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))

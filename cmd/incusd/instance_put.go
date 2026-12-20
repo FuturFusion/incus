@@ -292,6 +292,14 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 	// Generate a new `volatile.uuid.generation` to differentiate this instance restored from a snapshot from the original instance.
 	source.LocalConfig()["volatile.uuid.generation"] = uuid.New().String()
 
+	// Keep backups of the dependent volumes out too, before the instance is stopped or any of its volumes is restored.
+	releaseVolumes, err := reserveCustomVolumeChange(dependentVolumeKeys(inst)...)
+	if err != nil {
+		return err
+	}
+
+	defer releaseVolumes()
+
 	err = inst.Restore(source, stateful, diskOnly)
 	if err != nil {
 		return err

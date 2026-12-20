@@ -225,11 +225,11 @@ func (s *containerTestSuite) TestPruneExpiredInstanceSnapshotsItemFailures() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := pruneExpiredInstanceSnapshots(ctx, expired[1:])
+	err := pruneExpiredInstanceSnapshots(ctx, s.d.State(), expired[1:])
 	s.ErrorIs(err, context.Canceled)
 	s.True(expiredExists(parents[1]))
 
-	err = pruneExpiredInstanceSnapshots(context.Background(), expired)
+	err = pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), expired)
 	s.EqualError(err, `Failed to delete expired instance snapshot "c1/old" in project "default": No space left on device`+"\n"+
 		`Failed to delete expired instance snapshot "c3/old" in project "default": No space left on device`)
 

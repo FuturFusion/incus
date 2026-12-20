@@ -185,7 +185,7 @@ func (s *instanceMoveTestSuite) liveMoveProbe(client incus.InstanceServer, creat
 	defer cancel()
 	snap, err := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "c1/s1")
 	if err == nil {
-		err = pruneExpiredInstanceSnapshots(ctx, []instance.Instance{snap})
+		err = pruneExpiredInstanceSnapshots(ctx, s.d.State(), []instance.Instance{snap})
 	}
 
 	result.pruneRun = err

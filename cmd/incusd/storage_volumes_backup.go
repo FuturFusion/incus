@@ -531,7 +531,22 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 		fullName = volumeName + internalInstance.SnapshotDelimiter + req.Name
 	}
 
+	releaseDirect := func() {}
+	volumeKey := customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: volumeName}
+
 	backup := func(op *operations.Operation) error {
+		// Keep restores and snapshot deletions out from before the index is written until the backup or its upload ends.
+		release := releaseDirect
+		if !direct {
+			var err error
+			release, err = reserveCustomVolumeBackup(volumeKey)
+			if err != nil {
+				return err
+			}
+		}
+
+		defer release()
+
 		args := db.StoragePoolVolumeBackup{
 			Name:                 fullName,
 			VolumeID:             dbVolume.ID,
@@ -602,14 +617,26 @@ func storagePoolVolumeTypeCustomBackupsPost(d *Daemon, r *http.Request) response
 		location = dbVolume.Location
 	}
 
+	// A direct backup can only report a refusal before its stream starts.
+	if direct {
+		release, err := reserveCustomVolumeBackup(volumeKey)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		releaseDirect = release
+	}
+
 	op, err := operations.OperationCreate(s, request.ProjectParam(r), operations.OperationClassTask, operationtype.CustomVolumeBackupCreate, resources, nil, backup, nil, nil, r, auth.ObjectStorageVolume(projectName, poolName, volumeTypeName, volumeName, location))
 	if err != nil {
+		releaseDirect()
 		return response.InternalError(err)
 	}
 
 	if direct {
 		err = op.Start()
 		if err != nil {
+			releaseDirect()
 			return response.InternalError(err)
 		}
 

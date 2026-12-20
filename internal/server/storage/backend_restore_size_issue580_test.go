@@ -54,6 +54,10 @@ create)
 	printf '{"backing-filename":"%s","format":"qcow2","virtual-size":%s\n' "$2" "$size" > "$QCOW2_TEST_DIR/${last##*/}.info"
 	echo "create ${last##*/}" >> "$QCOW2_TEST_DIR/trace"
 	;;
+resize)
+	IFS= read -r info < "$QCOW2_TEST_DIR/${2##*/}.info" || exit 1
+	printf '%s"virtual-size":%s}\n' "${info%%\"virtual-size\":*}" "${3%b}" > "$QCOW2_TEST_DIR/${2##*/}.info"
+	;;
 *)
 	echo "unexpected qemu-img $1" >&2
 	exit 1
@@ -72,6 +76,7 @@ type issue580Driver struct {
 
 	sizes     map[string]int64
 	shrinkErr error
+	quotaErr  error // Fails every resize.
 }
 
 // MountVolume creates the directory that a real mount would provide.
@@ -83,6 +88,10 @@ func (d *issue580Driver) MountVolume(vol drivers.Volume, op *operations.Operatio
 func (d *issue580Driver) SetVolumeQuota(vol drivers.Volume, size string, allowUnsafeResize bool, op *operations.Operation) error {
 	if vol.ContentType() != drivers.ContentTypeBlock {
 		return nil
+	}
+
+	if d.quotaErr != nil {
+		return d.quotaErr
 	}
 
 	sizeBytes, err := units.ParseByteSizeString(size)
@@ -255,15 +264,16 @@ func TestIssue580RestoreQcow2VM(t *testing.T) {
 	}
 }
 
-// TestIssue580RestoreQcow2CustomVolume checks that a custom volume, whose configuration keeps its size, isn't resized by a restore.
+// TestIssue580RestoreQcow2CustomVolume checks that a restore can leave the size of a custom volume to its caller.
 func TestIssue580RestoreQcow2CustomVolume(t *testing.T) {
 	b, d := newIssue580Fixture(t)
 	d.sizes["default_vol"] = issue580Large
 	d.setImage(t, "default_vol@s0", issue580Small, "")
 	d.setImage(t, "default_vol", issue580Large, "default_vol@s0")
 
-	require.NoError(t, b.RestoreCustomVolume(api.ProjectDefaultName, "vol", "s0", nil))
+	require.NoError(t, b.RestoreCustomVolume(api.ProjectDefaultName, "vol", "s0", false, nil))
 	require.Equal(t, int64(issue580Large), d.sizes["default_vol"])
+	require.Equal(t, issue580Small, d.imageSize(t, "default_vol"))
 	require.Equal(t, []string{"create default_vol"}, d.readTrace(t))
 }
 

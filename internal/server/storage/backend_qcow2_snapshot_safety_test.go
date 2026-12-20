@@ -361,7 +361,7 @@ var qcow2SnapshotOps = map[string]func(b *backend) error{
 		return b.RenameCustomVolumeSnapshot(api.ProjectDefaultName, "vol/snap0", "snapx", nil)
 	},
 	"restore": func(b *backend) error {
-		return b.RestoreCustomVolume(api.ProjectDefaultName, "vol", "snap0", nil)
+		return b.RestoreCustomVolume(api.ProjectDefaultName, "vol", "snap0", false, nil)
 	},
 }
 

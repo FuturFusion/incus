@@ -927,6 +927,13 @@ func snapshotDelete(s *state.State, r *http.Request, snapInst instance.Instance)
 
 		defer release()
 
+		releaseVolumes, err := reserveDependentVolumesChange(s, snapInst.Project().Name, parentName)
+		if err != nil {
+			return err
+		}
+
+		defer releaseVolumes()
+
 		snapInst.SetOperation(op)
 		return snapInst.Delete(false, true)
 	}

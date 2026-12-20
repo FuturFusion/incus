@@ -372,31 +372,51 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		fullName = name + internalInstance.SnapshotDelimiter + req.Name
 	}
 
-	releaseDirect := func() {}
+	release := func() {}
+
+	// admit reserves the instance and the dependent volumes that the backup includes, until release is called.
+	admit := func() error {
+		// Every backup reads the instance's storage, so none is created while the instance is moved, migrated or deleted, or its snapshots are deleted or restored.
+		releaseInstance, err := operationlock.ReserveBackupCreation(projectName, name)
+		if err != nil {
+			return err
+		}
+
+		// Load the instance again, as a restore may have changed it before the backup was admitted.
+		inst, err = instance.LoadByProjectAndName(s, projectName, name)
+		if err != nil {
+			releaseInstance()
+			return err
+		}
+
+		var volumes []customVolumeSnapshotKey
+		if !req.RootOnly {
+			volumes = dependentVolumeKeys(inst)
+		}
+
+		releaseVolumes, err := reserveCustomVolumeBackup(volumes...)
+		if err != nil {
+			releaseInstance()
+			return err
+		}
+
+		release = func() {
+			releaseVolumes()
+			releaseInstance()
+		}
+
+		return nil
+	}
 
 	backup := func(op *operations.Operation) error {
-		// Every backup reads the instance's storage, so none is created while the instance is moved, migrated or deleted, or its snapshots are deleted or restored.
-		release := releaseDirect
 		if !direct {
-			var err error
-			release, err = operationlock.ReserveBackupCreation(projectName, name)
+			err := admit()
 			if err != nil {
 				return err
 			}
 		}
 
 		defer release()
-
-		// Load the instance again, as a restore may have changed it before the backup was admitted.
-		inst, err := instance.LoadByProjectAndName(s, projectName, name)
-		if err != nil {
-			// Fail a direct backup's stream.
-			if reader != nil {
-				_ = reader.Close()
-			}
-
-			return err
-		}
 
 		args := db.InstanceBackup{
 			Name:                 fullName,
@@ -422,7 +442,7 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Create the backup.
-		err = backupCreate(s, args, inst, op, writer)
+		err := backupCreate(s, args, inst, op, writer)
 		if err != nil {
 			// If we receive a pipe closed error, we first check for an explicit error returned by the
 			// reader.
@@ -463,25 +483,27 @@ func instanceBackupsPost(d *Daemon, r *http.Request) response.Response {
 
 	// A direct backup can only report a refusal before its stream starts.
 	if direct {
-		release, err := operationlock.ReserveBackupCreation(projectName, name)
-		if err != nil {
+		err = admit()
+		if errors.Is(err, operationlock.ErrBackupsLocked) {
 			return response.Conflict(err)
 		}
 
-		releaseDirect = release
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask,
 		operationtype.BackupCreate, resources, nil, backup, nil, nil, r)
 	if err != nil {
-		releaseDirect()
+		release()
 		return response.InternalError(err)
 	}
 
 	if direct {
 		err = op.Start()
 		if err != nil {
-			releaseDirect()
+			release()
 			return response.InternalError(err)
 		}
 

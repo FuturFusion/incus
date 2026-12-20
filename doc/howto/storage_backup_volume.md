@@ -104,6 +104,12 @@ Then use the following command:
 
     incus storage volume snapshot restore <pool_name> <volume_name> <snapshot_name>
 
+Restoring a snapshot keeps the volume's current configuration.
+Incus resizes the restored volume to its configured size where possible and logs a warning if resizing fails.
+
+On the same cluster member, Incus refuses to restore a volume or delete its snapshots while the volume is being backed up.
+It also refuses to start a backup while either operation is in progress.
+
 You can also restore a snapshot into a new custom storage volume, either in the same storage pool or in a different one (even a remote storage pool).
 To do so, use the following command:
 

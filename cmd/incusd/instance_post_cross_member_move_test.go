@@ -434,7 +434,7 @@ func (s *instanceMoveTestSuite) TestCrossMemberMoveSkipsPrune() {
 
 	results := make(chan error, 1)
 	s.startFakeMoveTarget(func(_ []byte) {
-		results <- pruneExpiredInstanceSnapshots(context.Background(), expired)
+		results <- pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), expired)
 	})
 
 	inst, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
@@ -458,7 +458,7 @@ func (s *instanceMoveTestSuite) TestCrossMemberMoveSkipsPrune() {
 	s.Empty(snaps)
 
 	// A later run prunes it.
-	s.Req.NoError(pruneExpiredInstanceSnapshots(context.Background(), expired[:1]))
+	s.Req.NoError(pruneExpiredInstanceSnapshots(context.Background(), s.d.State(), expired[:1]))
 
 	moved, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, "c1")
 	s.Req.NoError(err)

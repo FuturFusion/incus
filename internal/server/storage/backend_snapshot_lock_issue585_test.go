@@ -482,7 +482,7 @@ func (f *issue585Fixture) restore(snapName string) error {
 		return f.b.RestoreInstanceSnapshot(inst, snap, nil)
 	}
 
-	return f.b.RestoreCustomVolume(api.ProjectDefaultName, "vol", snapName, nil)
+	return f.b.RestoreCustomVolume(api.ProjectDefaultName, "vol", snapName, false, nil)
 }
 
 // createName returns the backend function that creates a snapshot of the disk.

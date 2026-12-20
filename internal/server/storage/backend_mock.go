@@ -435,7 +435,7 @@ func (b *mockBackend) UpdateCustomVolumeSnapshot(projectName string, volName str
 }
 
 // RestoreCustomVolume restores a custom volume from a snapshot.
-func (b *mockBackend) RestoreCustomVolume(projectName string, volName string, snapshotName string, op *operations.Operation) error {
+func (b *mockBackend) RestoreCustomVolume(projectName string, volName string, snapshotName string, applySize bool, op *operations.Operation) error {
 	return nil
 }
 
