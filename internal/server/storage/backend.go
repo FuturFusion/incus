@@ -1991,6 +1991,12 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 		if err != nil {
 			return err
 		}
+
+		// Every move keeps the data, so the next refresh can retry a failed sort.
+		err = b.qcow2SortLayers(vol, projectName, op)
+		if err != nil {
+			l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
+		}
 	} else {
 		l.Debug("RefreshCustomVolume cross-pool mode detected")
 
@@ -2555,6 +2561,12 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 			}
 
 			refreshed = append(refreshed, strconv.Quote(dependent.volName))
+		}
+
+		// Sorted after the dependent volumes, so that no roll-back removes a layer that another one is now based on.
+		err = b.qcow2SortLayers(vol, inst.Project().Name, op)
+		if err != nil {
+			l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
 		}
 
 		// Every volume is refreshed, so a later failure keeps the snapshots and their records.
@@ -3270,7 +3282,8 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		}
 	}
 
-	if drivers.IsQcow2Block(vol) && inst.Type() == instancetype.VM && (!b.driver.Info().Remote || args.ClusterMoveSourceName == "" || args.StoragePool != "") {
+	qcow2Received := drivers.IsQcow2Block(vol) && inst.Type() == instancetype.VM && (!b.driver.Info().Remote || args.ClusterMoveSourceName == "" || args.StoragePool != "")
+	if qcow2Received {
 		err = b.qcow2CreateVolumeFromMigration(vol, inst.Project().Name, conn, args, &preFiller, op)
 		if err != nil {
 			return err
@@ -3304,6 +3317,14 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		err = b.stripInstanceMetadata(inst, op)
 		if err != nil {
 			return err
+		}
+	}
+
+	// A refresh puts the snapshots it brings back on top of the chain, sorted once nothing can remove their records any more.
+	if qcow2Received && args.Refresh {
+		err = b.qcow2SortLayers(vol, inst.Project().Name, op)
+		if err != nil {
+			l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
 		}
 	}
 
@@ -7489,7 +7510,8 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 		}
 	}
 
-	if drivers.IsQcow2Block(vol) && vol.ContentType() == drivers.ContentTypeBlock && (!b.driver.Info().Remote || args.ClusterMoveSourceName == "" || args.StoragePool != "") {
+	qcow2Received := drivers.IsQcow2Block(vol) && vol.ContentType() == drivers.ContentTypeBlock && (!b.driver.Info().Remote || args.ClusterMoveSourceName == "" || args.StoragePool != "")
+	if qcow2Received {
 		err = b.qcow2CreateVolumeFromMigration(vol, projectName, conn, args, nil, op)
 		if err != nil {
 			return err
@@ -7516,6 +7538,14 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	}
 
 	b.state.Events.SendLifecycle(projectName, lifecycle.StorageVolumeCreated.Event(vol, string(vol.Type()), projectName, op, eventCtx))
+
+	// A refresh puts the snapshots it brings back on top of the chain, whatever their dates.
+	if qcow2Received && args.Refresh {
+		err = b.qcow2SortLayers(vol, projectName, op)
+		if err != nil {
+			l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
+		}
+	}
 
 	reverter.Success()
 	return nil
@@ -9617,6 +9647,16 @@ func (b *backend) detectUnknownCustomVolume(vol *drivers.Volume, projectVols map
 		return err
 	}
 
+	// The snapshots of a qcow2 volume are the layers of one chain, and their records must keep its order.
+	if drivers.IsQcow2Block(*vol) && len(snapshots) > 1 {
+		ordered, err := b.qcow2ChainSnapshots(*vol, snapshots, op)
+		if err != nil {
+			b.logger.Warn("Failed reading the order of the qcow2 snapshots, keeping the order of the pool", logger.Ctx{"volName": vol.Name(), "err": err})
+		} else {
+			snapshots = ordered
+		}
+	}
+
 	contentType := vol.ContentType()
 	var apiContentType string
 
@@ -11670,6 +11710,227 @@ func qcow2TransferError(inst instance.Instance, running bool, err error) error {
 	}
 
 	return fmt.Errorf("%w (instance %q stopped during the transfer, try again)", err, inst.Name())
+}
+
+// qcow2SortLayers bases each layer of a stopped qcow2 volume on the layer of the snapshot recorded before it, keeping what every layer reads.
+func (b *backend) qcow2SortLayers(vol drivers.Volume, projectName string, op *operations.Operation) error {
+	if !drivers.IsQcow2Block(vol) {
+		return nil
+	}
+
+	// Creations and deletions move the images around, so the layers are sorted between them.
+	unlock, err := b.lockVolumeSnapshots(vol.Type(), vol.Name())
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
+	_, volName := project.StorageVolumeParts(vol.Name())
+	volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
+	if err != nil {
+		return err
+	}
+
+	// The layers oldest first, the head last.
+	layers := make([]drivers.Volume, 0, len(volSnaps)+1)
+	for _, snap := range volSnaps {
+		layers = append(layers, b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snap.Name, vol.Type()), nil))
+	}
+
+	layers = append(layers, vol)
+
+	paths := make([]string, 0, len(layers))
+	for _, layer := range layers {
+		path, err := b.driver.GetQcow2BackingFilePath(layer)
+		if err != nil {
+			return err
+		}
+
+		paths = append(paths, path)
+	}
+
+	return vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, _ *operations.Operation) error {
+		// The head's chain names the snapshots from the newest to the oldest when nothing has to move.
+		chain, err := drivers.Qcow2BackingChain(paths[len(paths)-1])
+		if err != nil {
+			return err
+		}
+
+		newestFirst := slices.Clone(paths[:len(paths)-1])
+		slices.Reverse(newestFirst)
+		if slices.Equal(chain, newestFirst) {
+			return nil
+		}
+
+		// A rebase copies data from the whole chain below a layer, so every layer must be based on one of the volume's own layers.
+		current := make([]string, len(layers))
+		for i := range layers {
+			imgInfo, err := drivers.Qcow2Info(paths[i])
+			if err != nil {
+				return err
+			}
+
+			if imgInfo.BackingFilename != "" && !slices.Contains(paths, imgInfo.BackingFilename) {
+				return fmt.Errorf("Backing file %q of qcow2 layer %q isn't a layer of the volume", imgInfo.BackingFilename, layers[i].Name())
+			}
+
+			current[i] = imgInfo.BackingFilename
+		}
+
+		rebase := func(i int, backingPath string) error {
+			release, err := b.driver.AcquireVolumeExclusive(layers[i])
+			if err != nil {
+				return err
+			}
+
+			defer release()
+
+			// Both keep what the layer reads.
+			if backingPath == "" {
+				err = drivers.Qcow2Flatten(paths[i])
+			} else {
+				err = drivers.Qcow2RebaseSafe(paths[i], backingPath)
+			}
+
+			if err != nil {
+				return fmt.Errorf("Failed basing qcow2 layer %q on %q: %w", layers[i].Name(), backingPath, err)
+			}
+
+			return nil
+		}
+
+		// A sort that stops halfway can leave a layer with two children, so the layers moved so far go back.
+		moved := map[int]string{}
+		undo := func(err error) error {
+			for i := len(layers) - 1; i >= 0; i-- {
+				former, ok := moved[i]
+				if !ok {
+					continue
+				}
+
+				undoErr := rebase(i, former)
+				if undoErr != nil {
+					return fmt.Errorf("%w (moving the layers back also failed: %w)", err, undoErr)
+				}
+			}
+
+			return err
+		}
+
+		// Oldest first, so that no layer is ever based on one above it.
+		backingPath := ""
+		for i := range layers {
+			if current[i] != backingPath {
+				err := rebase(i, backingPath)
+				if err != nil {
+					return undo(err)
+				}
+
+				moved[i] = current[i]
+			}
+
+			backingPath = paths[i]
+		}
+
+		return nil
+	}, op)
+}
+
+// qcow2ChainSnapshots orders the snapshots of a qcow2 volume as its layers, a snapshot beside the head's chain right after the layer it is based on.
+func (b *backend) qcow2ChainSnapshots(vol drivers.Volume, snapshots []string, op *operations.Operation) ([]string, error) {
+	paths := make(map[string]string, len(snapshots))
+	names := make(map[string]string, len(snapshots))
+	for _, snapName := range snapshots {
+		snapVol, err := vol.NewSnapshot(snapName)
+		if err != nil {
+			return nil, err
+		}
+
+		path, err := b.driver.GetQcow2BackingFilePath(snapVol)
+		if err != nil {
+			return nil, err
+		}
+
+		paths[snapName] = path
+		names[path] = snapName
+	}
+
+	var chain []string
+	bases := map[string]string{}
+	err := vol.MountWithSnapshotsTask(func(_ string, _ map[string]string, _ *operations.Operation) error {
+		headPath, err := b.driver.GetVolumeDiskPath(vol)
+		if err != nil {
+			return err
+		}
+
+		chain, err = drivers.Qcow2BackingChain(headPath)
+		if err != nil {
+			return err
+		}
+
+		for _, snapName := range snapshots {
+			if slices.Contains(chain, paths[snapName]) {
+				continue
+			}
+
+			imgInfo, err := drivers.Qcow2Info(paths[snapName])
+			if err != nil {
+				return err
+			}
+
+			bases[snapName] = imgInfo.BackingFilename
+		}
+
+		return nil
+	}, op)
+	if err != nil {
+		return nil, err
+	}
+
+	ordered := make([]string, 0, len(snapshots))
+	for _, path := range slices.Backward(chain) {
+		snapName, ok := names[path]
+		if ok && !slices.Contains(ordered, snapName) {
+			ordered = append(ordered, snapName)
+		}
+	}
+
+	// Branches with an unknown base go last, so that their children can follow them.
+	for _, snapName := range snapshots {
+		base := bases[snapName]
+		if base != "" && names[base] == "" {
+			ordered = append(ordered, snapName)
+		}
+	}
+
+	rest := slices.DeleteFunc(slices.Clone(snapshots), func(snapName string) bool { return slices.Contains(ordered, snapName) })
+	for len(rest) > 0 {
+		placed := false
+		for i, snapName := range rest {
+			// A snapshot beside the chain was brought back by a refresh, so it is older than the layer that follows its base.
+			at := -1
+			base := names[bases[snapName]]
+			if bases[snapName] == "" {
+				at = 0
+			} else if base != "" && slices.Contains(ordered, base) {
+				at = slices.Index(ordered, base) + 1
+			}
+
+			if at >= 0 {
+				ordered = slices.Insert(ordered, at, snapName)
+				rest = slices.Delete(rest, i, i+1)
+				placed = true
+				break
+			}
+		}
+
+		if !placed {
+			break
+		}
+	}
+
+	return append(ordered, rest...), nil
 }
 
 // qcow2MigrateVolume migrates QCOW2 volume.
