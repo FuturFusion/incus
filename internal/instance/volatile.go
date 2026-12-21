@@ -41,7 +41,8 @@ func IsSafeVolatileKey(key string) bool {
 			return true
 		}
 
-		if strings.HasSuffix(key, ".hwaddr") {
+		// Not the MAC addresses that the host's devices get back.
+		if strings.HasSuffix(key, ".hwaddr") && IsVolatileIdentityKey(key) {
 			return true
 		}
 	}

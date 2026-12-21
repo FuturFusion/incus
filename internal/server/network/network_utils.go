@@ -558,6 +558,7 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 	// Build a list of dhcp host entries.
 	entries := map[string][][]string{}
 	allocations := map[string]string{} // Network and address that IP filtering allocated, and the entry holding it.
+	claims := map[string]string{}      // The same for configured addresses.
 	for _, inst := range insts {
 		// Go through all its devices (including profiles).
 		for deviceName, d := range inst.ExpandedDevices() {
@@ -587,6 +588,13 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 				continue
 			}
 
+			// The NIC can't start with an invalid MAC address, and it would break the other entries.
+			err = validate.IsNetworkMAC(d["hwaddr"])
+			if err != nil {
+				logger.Warn("Leaving out a NIC without a valid MAC address", logger.Ctx{"network": d["parent"], "project": inst.Project().Name, "instance": inst.Name(), "device": deviceName})
+				continue
+			}
+
 			// IP filtering allocates an address where none is configured.
 			allocatesIPv4 := util.IsTrue(d["security.ipv4_filtering"]) && d["ipv4.address"] == ""
 			allocatesIPv6 := util.IsTrue(d["security.ipv6_filtering"]) && d["ipv6.address"] == ""
@@ -606,22 +614,32 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 				entries[d["parent"]] = [][]string{}
 			}
 
-			if allocatesIPv4 || allocatesIPv6 {
-				deviceStaticFileName := dnsmasq.StaticAllocationFileName(inst.Project().Name, inst.Name(), deviceName)
-				_, curIPv4, curIPv6, err := dnsmasq.DHCPStaticAllocation(d["parent"], deviceStaticFileName)
-				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					return err
+			// An address stays with the NIC whose entry holds it now. An entry that can't be read holds none.
+			deviceStaticFileName := dnsmasq.StaticAllocationFileName(inst.Project().Name, inst.Name(), deviceName)
+			_, curIPv4, curIPv6, err := dnsmasq.DHCPStaticAllocation(d["parent"], deviceStaticFileName)
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					logger.Warn("Failed reading a DHCP entry, writing it anew", logger.Ctx{"network": d["parent"], "project": inst.Project().Name, "instance": inst.Name(), "device": deviceName, "err": err})
 				}
 
-				if allocatesIPv4 && curIPv4.IP != nil {
-					d["ipv4.address"] = curIPv4.IP.String()
-					allocations[d["parent"]+"/"+d["ipv4.address"]] = deviceStaticFileName
-				}
+				curIPv4, curIPv6 = dnsmasq.DHCPAllocation{}, dnsmasq.DHCPAllocation{}
+			}
 
-				if allocatesIPv6 && curIPv6.IP != nil {
-					d["ipv6.address"] = curIPv6.IP.String()
-					allocations[d["parent"]+"/"+d["ipv6.address"]] = deviceStaticFileName
-				}
+			// Older versions could write a configured address into two entries, then it stays with the running instance.
+			running := inst.LocalConfig()["volatile.last_state.power"] == instance.PowerStateRunning
+
+			if allocatesIPv4 && curIPv4.IP != nil {
+				d["ipv4.address"] = curIPv4.IP.String()
+				allocations[d["parent"]+"/"+d["ipv4.address"]] = deviceStaticFileName
+			} else if d["ipv4.address"] != "" && d["ipv4.address"] == curIPv4.IP.String() && (running || claims[d["parent"]+"/"+d["ipv4.address"]] == "") {
+				claims[d["parent"]+"/"+d["ipv4.address"]] = deviceStaticFileName
+			}
+
+			if allocatesIPv6 && curIPv6.IP != nil {
+				d["ipv6.address"] = curIPv6.IP.String()
+				allocations[d["parent"]+"/"+d["ipv6.address"]] = deviceStaticFileName
+			} else if d["ipv6.address"] != "" && d["ipv6.address"] == curIPv6.IP.String() && (running || claims[d["parent"]+"/"+d["ipv6.address"]] == "") {
+				claims[d["parent"]+"/"+d["ipv6.address"]] = deviceStaticFileName
 			}
 
 			entries[d["parent"]] = append(entries[d["parent"]], []string{d["hwaddr"], inst.Project().Name, inst.Name(), d["ipv4.address"], d["ipv6.address"], deviceName})
@@ -659,30 +677,42 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 			}
 		}
 
-		// An address that IP filtering allocated to a NIC stays with it when another NIC has it configured.
+		// Give each address to one NIC only (copies can have the same static address): the one that IP filtering allocated it
+		// to, else the one that holds it, else the first one.
 		for _, entry := range entries {
 			for _, i := range []int{3, 4} {
-				holder := allocations[network+"/"+entry[i]]
-				if holder != "" && holder != dnsmasq.StaticAllocationFileName(entry[1], entry[2], entry[5]) {
-					logger.Warn("Leaving out a DHCP address allocated to another NIC", logger.Ctx{"network": network, "project": entry[1], "instance": entry[2], "device": entry[5], "address": entry[i]})
+				if entry[i] == "" {
+					continue
+				}
+
+				address := network + "/" + entry[i]
+				deviceStaticFileName := dnsmasq.StaticAllocationFileName(entry[1], entry[2], entry[5])
+				if claims[address] == "" {
+					claims[address] = deviceStaticFileName
+				}
+
+				holder := allocations[address]
+				if holder == "" {
+					holder = claims[address]
+				}
+
+				if holder != deviceStaticFileName {
+					logger.Warn("Leaving out a DHCP address held by another NIC", logger.Ctx{"network": network, "project": entry[1], "instance": entry[2], "device": entry[5], "address": entry[i]})
 					entry[i] = ""
 				}
 			}
 		}
 
 		// Apply the changes.
-		for entryIdx, entry := range entries {
+		for _, entry := range entries {
 			hwaddr := entry[0]
 			projectName := entry[1]
 			cName := entry[2]
 			ipv4Address := entry[3]
 			ipv6Address := entry[4]
 			deviceName := entry[5]
-			line := hwaddr
 
-			// Look for duplicates.
-			duplicate := false
-			for iIdx, i := range entries {
+			for _, i := range entries {
 				if project.Instance(entry[1], entry[2]) == project.Instance(i[1], i[2]) {
 					// Skip ourselves.
 					continue
@@ -692,25 +722,6 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 					// Find broken configurations
 					logger.Errorf("Duplicate MAC detected: %s and %s", project.Instance(entry[1], entry[2]), project.Instance(i[1], i[2]))
 				}
-
-				if i[3] == "" && i[4] == "" {
-					// Skip unconfigured.
-					continue
-				}
-
-				if entry[3] == i[3] && entry[4] == i[4] {
-					// Find identical containers (copies with static configuration).
-					if entryIdx > iIdx {
-						duplicate = true
-					} else {
-						line = fmt.Sprintf("%s,%s", line, i[0])
-						logger.Debugf("Found containers with duplicate IPv4/IPv6: %s and %s", project.Instance(entry[1], entry[2]), project.Instance(i[1], i[2]))
-					}
-				}
-			}
-
-			if duplicate {
-				continue
 			}
 
 			// Generate the dhcp-host line.

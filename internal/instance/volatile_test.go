@@ -109,3 +109,45 @@ func TestVolatileInstanceKeys(t *testing.T) {
 		})
 	}
 }
+
+// TestIsSafeVolatileKey checks which volatile keys a restricted project may set.
+func TestIsSafeVolatileKey(t *testing.T) {
+	for key, want := range map[string]bool{
+		"volatile.eth0.hwaddr":               true,
+		"volatile.eth0.100.hwaddr":           true,
+		"volatile.last_state.hwaddr":         true, // Of a device named last_state.
+		"volatile.root.apply_quota":          true,
+		"volatile.eth0.last_state.hwaddr":    false, // Set on the host's interface.
+		"volatile.eth0.last_state.vf.hwaddr": false,
+		"volatile.eth0.host_name":            false,
+		"volatile.uuid":                      false,
+	} {
+		require.Equal(t, want, IsSafeVolatileKey(key), key)
+	}
+}
+
+// TestVolatileMACAddress checks the values of the volatile keys with a MAC address.
+func TestVolatileMACAddress(t *testing.T) {
+	infiniband := "80:00:00:48:fe:80:00:00:00:00:00:00:00:02:c9:03:00:00:00:01"
+
+	// The validator must not depend on the order in which the keys are looked up.
+	for range 50 {
+		for _, key := range []string{"volatile.eth0.hwaddr", "volatile.last_state.hwaddr"} { // A device can be named last_state.
+			validator, err := ConfigKeyChecker(key, api.InstanceTypeAny)
+			require.NoError(t, err)
+
+			for _, value := range []string{"", "10:66:6a:00:00:01", "10:66:6A:00:00:01", infiniband} {
+				require.NoError(t, validator(value), value)
+			}
+
+			for _, value := range []string{"a:b:c:d:e:zz", "10:66:6a:00:00:01\n10:66:6a:00:00:02,10.0.0.9", "10:66:6a:00:00:01,10.0.0.9", "x"} {
+				require.Error(t, validator(value), value)
+			}
+		}
+
+		// What the host's interface had before, such as the 4 bytes of a tunnel.
+		validator, err := ConfigKeyChecker("volatile.eth0.last_state.hwaddr", api.InstanceTypeAny)
+		require.NoError(t, err)
+		require.NoError(t, validator("c0:00:02:01"))
+	}
+}

@@ -3,6 +3,7 @@ package instance
 import (
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1503,6 +1504,13 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	"volatile.vm.hotplug.memory": validate.Optional(validate.IsAny),
 }
 
+// isMAC accepts the MAC address of any NIC or InfiniBand device. The device checks the length.
+func isMAC(value string) error {
+	_, err := net.ParseMAC(value)
+
+	return err
+}
+
 // ConfigDeviceVolatileKeys holds the validators of the volatile keys kept per device under volatile.<device>.
 var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.apply_quota)
@@ -1531,7 +1539,7 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	// ---
 	//  type: string
 	//  shortdesc: Network device MAC address
-	"hwaddr": validate.IsAny,
+	"hwaddr": validate.Optional(isMAC),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.io.bus)
 	// The IO bus stores the actual IO bus being used, checked in case `io.bus=auto`.
@@ -1827,11 +1835,18 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		}
 	}
 
-	if strings.HasPrefix(key, ConfigVolatilePrefix) {
-		for devKey, validator := range ConfigDeviceVolatileKeys {
-			if strings.HasSuffix(key, "."+devKey) {
-				return validator, nil
+	name, ok := strings.CutPrefix(key, ConfigVolatilePrefix)
+	if ok {
+		// The longest match after the device name is the key, as "last_state.hwaddr" ends with "hwaddr" too.
+		match := ""
+		for devKey := range ConfigDeviceVolatileKeys {
+			if strings.HasSuffix(name, "."+devKey) && len(devKey) > len(match) {
+				match = devKey
 			}
+		}
+
+		if match != "" {
+			return ConfigDeviceVolatileKeys[match], nil
 		}
 
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.rebar.<N>.size)

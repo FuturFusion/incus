@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -137,6 +138,24 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	var do func(*operations.Operation) error
 	var opType operationtype.Type
 	if configRaw.Restore == "" {
+		if configRaw.Config == nil {
+			configRaw.Config = map[string]string{}
+		}
+
+		// Older clients send the host MAC addresses of the source after a refresh, a restricted project keeps the instance's own.
+		if internalInstance.IsVolatileConfigRestricted(inst.Project(), inst.Type().ToAPI()) {
+			isHostMAC := func(key string, _ string) bool {
+				return strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) && strings.HasSuffix(key, ".hwaddr") && !internalInstance.IsSafeVolatileKey(key)
+			}
+
+			maps.DeleteFunc(configRaw.Config, isHostMAC)
+			for key, value := range inst.LocalConfig() {
+				if isHostMAC(key, value) {
+					configRaw.Config[key] = value
+				}
+			}
+		}
+
 		// Check project limits.
 		apiProfiles := make([]api.Profile, 0, len(configRaw.Profiles))
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -168,10 +187,6 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 		})
 		if err != nil {
 			return response.SmartError(err)
-		}
-
-		if configRaw.Config == nil {
-			configRaw.Config = map[string]string{}
 		}
 
 		// Users of a restricted project can't change these keys themselves, so this comes after the check.

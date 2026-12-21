@@ -194,19 +194,18 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 		}
 
 		restricted := api.ConfigMap{
-			"limits.cpu":                      "2",
-			"security.idmap.isolated":         "true",
-			"user.note":                       "source",
-			"volatile.base_image":             "source-image",
-			"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
-			"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
-			"volatile.idmap.base":             "231072",
-			"volatile.idmap.current":          "[target-current]",
-			"volatile.idmap.next":             "[target-next]",
-			"volatile.last_state.idmap":       "[target-last]",
-			"volatile.root.apply_quota":       "true",
-			"volatile.uuid":                   "target-uuid",
-			"volatile.uuid.generation":        "target-generation",
+			"limits.cpu":                "2",
+			"security.idmap.isolated":   "true",
+			"user.note":                 "source",
+			"volatile.base_image":       "source-image",
+			"volatile.eth0.hwaddr":      "00:16:3e:00:00:01",
+			"volatile.idmap.base":       "231072",
+			"volatile.idmap.current":    "[target-current]",
+			"volatile.idmap.next":       "[target-next]",
+			"volatile.last_state.idmap": "[target-last]",
+			"volatile.root.apply_quota": "true",
+			"volatile.uuid":             "target-uuid",
+			"volatile.uuid.generation":  "target-generation",
 		}
 
 		unrestricted := api.ConfigMap{
@@ -260,17 +259,16 @@ func copyRefreshVolatileFixture(instanceType api.InstanceType) (api.ConfigMap, a
 	}
 
 	restricted := api.ConfigMap{
-		"limits.cpu":                      "2",
-		"user.note":                       "source",
-		"volatile.base_image":             "source-image",
-		"volatile.eth0.hwaddr":            "00:16:3e:00:00:01",
-		"volatile.eth0.last_state.hwaddr": "00:16:3e:00:00:02",
-		"volatile.root.apply_quota":       "true",
-		"volatile.uuid":                   "target-uuid",
-		"volatile.uuid.generation":        "target-generation",
-		"volatile.vm.rtc_adjustment":      "18000",
-		"volatile.vm.rtc_offset":          "-60",
-		"volatile.vsock_id":               "42",
+		"limits.cpu":                 "2",
+		"user.note":                  "source",
+		"volatile.base_image":        "source-image",
+		"volatile.eth0.hwaddr":       "00:16:3e:00:00:01",
+		"volatile.root.apply_quota":  "true",
+		"volatile.uuid":              "target-uuid",
+		"volatile.uuid.generation":   "target-generation",
+		"volatile.vm.rtc_adjustment": "18000",
+		"volatile.vm.rtc_offset":     "-60",
+		"volatile.vsock_id":          "42",
 	}
 
 	unrestricted := api.ConfigMap{

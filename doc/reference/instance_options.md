@@ -489,6 +489,6 @@ The following volatile keys are currently used internally by Incus to store inte
 ```{note}
 Volatile keys store internal instance data and cannot be set in profiles.
 On instances, users can set or change recognized volatile keys with valid values for the instance type, subject to {ref}`project-restrictions`.
-In restricted projects, unless the applicable {config:option}`project-restricted:restricted.containers.lowlevel` or {config:option}`project-restricted:restricted.virtual-machines.lowlevel` option is `allow`, users may only add, change or remove `volatile.apply_template`, `volatile.base_image`, `volatile.last_state.power`, `volatile.selinux.context`, `volatile.vm.rtc_adjustment`, `volatile.vm.rtc_offset`, and recognized `volatile.*` keys ending in `.apply_quota` or `.hwaddr`.
+In restricted projects, unless the applicable {config:option}`project-restricted:restricted.containers.lowlevel` or {config:option}`project-restricted:restricted.virtual-machines.lowlevel` option is `allow`, users may only add, change or remove `volatile.apply_template`, `volatile.base_image`, `volatile.last_state.power`, `volatile.selinux.context`, `volatile.vm.rtc_adjustment`, `volatile.vm.rtc_offset`, and recognized `volatile.*` keys ending in `.apply_quota` or `.hwaddr`, but not the MAC addresses of the host's interfaces in `volatile.<name>.last_state.*`.
 When this restriction applies, instance configuration updates can't add, change or remove other volatile keys.
 ```
