@@ -1548,6 +1548,14 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 			return err
 		}
 
+		// A snapshot of the source created meanwhile leaves the copied head without a base.
+		if len(snapshotNames) > 0 {
+			err = b.qcow2SortLayers(vol, inst.Project().Name, op)
+			if err != nil {
+				l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
+			}
+		}
+
 		newDevices := inst.ExpandedDevices()
 		err = src.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
 			// Load the pool for the disk.
@@ -7280,6 +7288,14 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 		err = b.driver.CreateVolumeFromCopy(vol, srcVol, snapshots, false, op)
 		if err != nil {
 			return err
+		}
+
+		// A snapshot of the source created meanwhile leaves the copied head without a base.
+		if len(snapshotNames) > 0 {
+			err = b.qcow2SortLayers(vol, projectName, op)
+			if err != nil {
+				l.Warn("Failed putting the qcow2 layers in the order of the snapshots", logger.Ctx{"err": err})
+			}
 		}
 
 		eventCtx := logger.Ctx{"type": vol.Type()}
