@@ -436,8 +436,8 @@ func instanceExecOutputsGet(d *Daemon, r *http.Request) response.Response {
 
 	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
-	// Confine access to the exec output directory to avoid following symlinks.
-	root, err := os.OpenRoot(inst.ExecOutputPath())
+	// Confine access to the exec output directory of the instance.
+	root, err := openExecOutputRoot(inst.Path())
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -560,8 +560,8 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
 
 	reverter.Add(func() { _ = unmount() })
 
-	// Confine access to the exec output directory to avoid following symlinks.
-	root, err := os.OpenRoot(inst.ExecOutputPath())
+	// Confine access to the exec output directory of the instance.
+	root, err := openExecOutputRoot(inst.Path())
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -689,8 +689,8 @@ func instanceExecOutputDelete(d *Daemon, r *http.Request) response.Response {
 
 	defer logger.WarnOnError(unmount, "Failed to unmount instance")
 
-	// Confine access to the exec output directory to avoid following symlinks.
-	root, err := os.OpenRoot(inst.ExecOutputPath())
+	// Confine access to the exec output directory of the instance.
+	root, err := openExecOutputRoot(inst.Path())
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -705,6 +705,18 @@ func instanceExecOutputDelete(d *Daemon, r *http.Request) response.Response {
 	s.Events.SendLifecycle(projectName, lifecycle.InstanceLogDeleted.Event(file, inst, request.CreateRequestor(r), nil))
 
 	return response.EmptySyncResponse
+}
+
+// openExecOutputRoot opens the exec-output directory through the instance directory, so that a symlink in its place can't lead outside the instance.
+func openExecOutputRoot(instPath string) (*os.Root, error) {
+	instRoot, err := os.OpenRoot(instPath)
+	if err != nil {
+		return nil, err
+	}
+
+	defer logger.WarnOnError(instRoot.Close, "Failed to close instance root")
+
+	return instRoot.OpenRoot("exec-output")
 }
 
 func validLogFileName(fname string) bool {

@@ -1766,7 +1766,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	if frag != "" {
-		return response.SmartError(errors.New("Volume is used by Incus itself and cannot be renamed"))
+		return response.Conflict(errors.New("Volume is used by Incus itself and cannot be renamed"))
 	}
 
 	var dbVolume *db.StorageVolume
@@ -1807,7 +1807,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if inst.IsRunning() {
-			return errors.New("Volume is still in use by running instances")
+			return api.StatusErrorf(http.StatusConflict, "Volume is still in use by running instances")
 		}
 
 		return nil

@@ -2650,14 +2650,19 @@ func (r *ProtocolIncus) CreateInstanceTemplateFile(instanceName string, template
 
 	// Send the request
 	resp, err := r.DoHTTP(req)
-	// Check the return value for a cleaner error
-	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
-		if err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
-	return err
+
+	defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
+
+	// Check the return value for a cleaner error
+	_, _, err = incusParseResponse(resp)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // DeleteInstanceTemplateFile deletes a template file for a instance.
