@@ -38,6 +38,16 @@ func Lock(ctx context.Context, lockName string) (UnlockFunc, error) {
 	}
 }
 
+// Locked returns whether the named lock is held at this moment.
+func Locked(lockName string) bool {
+	locksMutex.Lock()
+	defer locksMutex.Unlock()
+
+	_, ok := locks[lockName]
+
+	return ok
+}
+
 // TryLock creates a named lock for activities that require exclusive access.
 // It does not block if the lock is already held.
 // If the lock is acquired successfully, it returns an unlock function that

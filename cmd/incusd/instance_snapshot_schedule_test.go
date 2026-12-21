@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/task"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // snapshotScheduleInstance adds a container, with the storage volume record that the mock storage doesn't create if volumeRecord is set.
@@ -72,7 +74,7 @@ func (s *containerTestSuite) TestAutoCreateInstanceSnapshotsItemFailures() {
 	c3 := scheduled("c3", "", true)
 	c4 := scheduled("c4", "daily 1", true)
 
-	err := autoCreateInstanceSnapshots(context.Background(), st, []instance.Instance{c1, c2, c3, c4})
+	err := autoCreateInstanceSnapshots(context.Background(), st, []instance.Instance{c1, c2, c3, c4}, nil)
 	s.EqualError(err, `Error creating snapshot "snap0" for instance "c1" (project "default"): Failed getting instance pool: Instance storage pool not found`+"\n"+
 		`Error retrieving next snapshot name for instance "c2" (project "default"): Snapshot pattern may contain '%d' only once`+"\n"+
 		`Error creating snapshot "daily 1" for instance "c4" (project "default"): Failed creating instance snapshot record "daily 1": Invalid instance snapshot name: Cannot contain space or / characters`)
@@ -85,7 +87,7 @@ func (s *containerTestSuite) TestAutoCreateInstanceSnapshotsItemFailures() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err = autoCreateInstanceSnapshots(ctx, st, []instance.Instance{c3})
+	err = autoCreateInstanceSnapshots(ctx, st, []instance.Instance{c3}, nil)
 	s.ErrorIs(err, context.Canceled)
 	s.Equal([]string{"c3/snap0"}, snapshotNames(c3))
 }
@@ -106,6 +108,23 @@ func snapshotTaskFakeClock(t *testing.T, d *Daemon, f func()) {
 		time.Sleep(time.Duration(60-time.Now().Minute()) * time.Minute)
 		f()
 	})
+}
+
+// snapshotTaskSlowLog makes the first creation of scheduled snapshots take a while.
+type snapshotTaskSlowLog struct {
+	logger.Logger
+
+	wait time.Duration
+}
+
+// Info waits when the creation begins.
+func (l *snapshotTaskSlowLog) Info(msg string, args ...logger.Ctx) {
+	if strings.HasPrefix(msg, "Creating scheduled ") {
+		time.Sleep(l.wait)
+		l.wait = 0
+	}
+
+	l.Logger.Info(msg, args...)
 }
 
 // snapshotScheduleDelete is a snapshot whose deletion takes a while, or fails.
@@ -145,7 +164,6 @@ func (s *containerTestSuite) TestInstanceSnapshotTaskMissedMinutes() {
 	}
 
 	snapshotTaskFakeClock(s.T(), s.d, func() {
-		s.Require().NoError(s.snapshotScheduleInstance("busy", nil, true).Snapshot("old", time.Now().Add(-time.Minute), false))
 		add := func(tt test) instance.Instance {
 			return s.snapshotScheduleInstance(tt.name, map[string]string{"snapshots.schedule": tt.schedule, "snapshots.schedule.stopped": "true"}, true)
 		}
@@ -160,11 +178,10 @@ func (s *containerTestSuite) TestInstanceSnapshotTaskMissedMinutes() {
 
 		run, schedule := pruneExpiredAndAutoCreateInstanceSnapshotsTask(s.d)
 
-		// The list of a first run at 01:00 fails, then the prune of the second run lasts from 02:00 to 12:00.
-		restore := liveMoveWrapLoad("busy/old", func(inst instance.Instance) instance.Instance {
-			return &snapshotScheduleDelete{Instance: inst, wait: 10 * time.Minute}
-		})
-		defer restore()
+		// The list of a first run at 01:00 fails, then the snapshots of the second run last from 02:00 to 12:00.
+		slowLog := &snapshotTaskSlowLog{Logger: logger.Log, wait: 10 * time.Minute}
+		logger.Log = slowLog
+		defer func() { logger.Log = slowLog.Logger }()
 
 		cancelled, cancel := context.WithCancel(context.Background())
 		cancel()

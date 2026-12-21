@@ -1,14 +1,21 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/adhocore/gronx"
 
+	"github.com/lxc/incus/v7/internal/server/db/operationtype"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/state"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
@@ -56,6 +63,50 @@ func (p snapshotPeriod) isDue(spec string, subjectID int64, lastSnapshot func() 
 	covered := endOfMinute(last.In(current.Location()))
 
 	return snapshotIsScheduled(spec, subjectID, covered, current), nil
+}
+
+// errSnapshotsBusy is returned when a scheduled snapshot or the deletion of an expired one would be refused or have to wait, so that a later run does it.
+var errSnapshotsBusy = errors.New("Snapshots are busy")
+
+// snapshotExpiryWait is how long the scheduled snapshots wait for the expiry, which makes space for them but can also merge layers for hours.
+const snapshotExpiryWait = 30 * time.Second
+
+// expireSnapshots runs the prune in an operation and gives it a head start, unless an earlier one still runs or the server is starting its instances.
+func expireSnapshots(ctx context.Context, s *state.State, kind string, opType operationtype.Type, running *atomic.Bool, prune func() error) {
+	if instancesStarting.Load() > 0 || !running.CompareAndSwap(false, true) {
+		return
+	}
+
+	opRun := func(_ *operations.Operation) error {
+		defer running.Store(false)
+
+		err := prune()
+		if err != nil {
+			logger.Error("Failed pruning expired "+kind+" snapshots", logger.Ctx{"err": err})
+		} else {
+			logger.Info("Done pruning expired " + kind + " snapshots")
+		}
+
+		return err
+	}
+
+	op, err := operations.OperationCreate(s, "", operations.OperationClassTask, opType, nil, nil, opRun, nil, nil, nil)
+	if err == nil {
+		logger.Info("Pruning expired " + kind + " snapshots")
+		err = op.Start()
+	}
+
+	if err != nil {
+		running.Store(false)
+		logger.Error("Failed starting expired "+kind+" snapshots prune operation", logger.Ctx{"err": err})
+
+		return
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, snapshotExpiryWait)
+	defer cancel()
+
+	_ = op.Wait(waitCtx)
 }
 
 func endOfMinute(t time.Time) time.Time {

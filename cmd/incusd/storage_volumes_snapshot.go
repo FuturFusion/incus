@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flosch/pongo2/v6"
@@ -27,6 +28,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/task"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
@@ -1509,7 +1511,9 @@ func customVolumeSnapshotTaskMember(seed int64, instanceMembers map[string]struc
 }
 
 func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, task.Schedule) {
-	var checked time.Time // Start of the last run that read the schedules.
+	var checked time.Time                             // Start of the last run that read the schedules.
+	var waiting map[customVolumeSnapshotKey]time.Time // End of the last period without a missed snapshot, by volume.
+	var expiring atomic.Bool                          // Whether an expiry still runs.
 
 	f := func(ctx context.Context) {
 		s := d.State()
@@ -1520,14 +1524,18 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 			checked = now.Add(-time.Minute)
 		}
 
-		period := newSnapshotPeriod(now, now.Sub(checked))
-		var volumes, remoteVolumes, expiredSnapshots, expiredRemoteSnapshots []db.StorageVolumeArgs
+		var due map[customVolumeSnapshotKey]time.Time
+		var volumes, remoteVolumes, unassignedVolumes, expiredSnapshots, expiredRemoteSnapshots []db.StorageVolumeArgs
 		var memberCount int
 		var onlineMemberIDs []int64
 		var memberIDs map[string]int64
 		var volumeMembers map[customVolumeSnapshotKey]map[string]struct{}
 
 		err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			// The transaction can be repeated.
+			volumes, remoteVolumes, expiredSnapshots, expiredRemoteSnapshots, onlineMemberIDs = nil, nil, nil, nil, nil
+			due = map[customVolumeSnapshotKey]time.Time{}
+
 			allVolumes, err := tx.GetStoragePoolVolumesWithType(ctx, db.StoragePoolVolumeTypeCustom, true)
 			if err != nil {
 				return fmt.Errorf("Failed getting volumes for auto custom volume snapshot task: %w", err)
@@ -1593,8 +1601,16 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 					continue
 				}
 
+				// Look back to the first run that couldn't take a snapshot of the volume.
+				key := customVolumeSnapshotKeyFor(v)
+				period := newSnapshotPeriod(now, now.Sub(checked))
+				after, ok := waiting[key]
+				if ok {
+					period.after = after
+				}
+
 				// Check if snapshot is scheduled.
-				due, err := period.isDue(schedule, v.ID, func() (time.Time, error) {
+				isDue, err := period.isDue(schedule, v.ID, func() (time.Time, error) {
 					var last time.Time
 
 					// Only read the dates, as there can be many missed volumes to look at in this transaction.
@@ -1619,10 +1635,11 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 					return fmt.Errorf("Failed getting last snapshot of custom volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err)
 				}
 
-				if !due {
+				if !isDue {
 					continue
 				}
 
+				due[key] = period.after
 				if v.NodeID < 0 {
 					// Keep a separate list of remote volumes in order to select a member to
 					// perform the snapshot later.
@@ -1718,6 +1735,7 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 						selectedNodeID, err := customVolumeSnapshotTaskMember(int64(v.ID), volumeMembers[customVolumeSnapshotKeyFor(v)], memberIDs, onlineMemberIDs)
 						if err != nil {
 							logger.Error("Failed scheduling remote auto custom volume snapshot task", logger.Ctx{"volName": v.Name, "project": v.ProjectName, "pool": v.PoolName, "err": err})
+							unassignedVolumes = append(unassignedVolumes, v)
 							continue
 						}
 
@@ -1736,33 +1754,43 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 		// Handle snapshot expiry first before creating new ones to reduce the chances of running out of
 		// disk space.
 		if len(expiredSnapshots) > 0 {
-			opRun := func(op *operations.Operation) error {
+			expireSnapshots(ctx, s, "custom volume", operationtype.CustomVolumeSnapshotsExpire, &expiring, func() error {
 				return pruneExpiredCustomVolumeSnapshots(ctx, s, expiredSnapshots)
-			}
+			})
+		}
 
-			op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.CustomVolumeSnapshotsExpire, nil, nil, opRun, nil, nil, nil)
-			if err != nil {
-				logger.Error("Failed creating expired custom volume snapshots prune operation", logger.Ctx{"err": err})
-			} else {
-				logger.Info("Pruning expired custom volume snapshots")
-				err = op.Start()
-				if err != nil {
-					logger.Error("Failed starting expired custom volume snapshots prune operation", logger.Ctx{"err": err})
-				} else {
-					err = op.Wait(ctx)
-					if err != nil {
-						logger.Error("Failed pruning expired custom volume snapshots", logger.Ctx{"err": err})
-					} else {
-						logger.Info("Done pruning expired custom volume snapshots")
-					}
-				}
+		// Leave out the busy volumes, and forget those that another member takes care of.
+		waited := waiting
+		waiting = map[customVolumeSnapshotKey]time.Time{}
+		for _, v := range unassignedVolumes {
+			key := customVolumeSnapshotKeyFor(v)
+			_, ok := waited[key]
+			if ok {
+				waiting[key] = due[key]
 			}
 		}
+
+		volumes = slices.DeleteFunc(volumes, func(v db.StorageVolumeArgs) bool {
+			key := customVolumeSnapshotKeyFor(v)
+			waiting[key] = due[key]
+
+			err := customVolumeSnapshotsBusy(key)
+			if err == nil {
+				return false
+			}
+
+			_, ok := waited[key]
+			if !ok {
+				logger.Warn("Put off scheduled custom volume snapshot", logger.Ctx{"volName": v.Name, "project": v.ProjectName, "pool": v.PoolName, "err": err})
+			}
+
+			return true
+		})
 
 		// Handle snapshot auto creation.
 		if len(volumes) > 0 {
 			opRun := func(op *operations.Operation) error {
-				return autoCreateCustomVolumeSnapshots(ctx, s, volumes)
+				return autoCreateCustomVolumeSnapshots(ctx, s, volumes, waiting)
 			}
 
 			op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.VolumeSnapshotCreate, nil, nil, opRun, nil, nil, nil)
@@ -1800,6 +1828,17 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 	return f, schedule
 }
 
+// customVolumeSnapshotsBusy returns errSnapshotsBusy if a change of the snapshots of one of the volumes would have to wait.
+func customVolumeSnapshotsBusy(keys ...customVolumeSnapshotKey) error {
+	for _, key := range keys {
+		if storagePools.VolumeSnapshotsLocked(key.poolName, storageDrivers.VolumeTypeCustom, project.StorageVolume(key.projectName, key.volumeName)) {
+			return fmt.Errorf("%w: Custom volume %q on pool %q", errSnapshotsBusy, key.volumeName, key.poolName)
+		}
+	}
+
+	return nil
+}
+
 var customVolSnapshotsPruneRunning = sync.Map{}
 
 func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expiredSnapshots []db.StorageVolumeArgs) error {
@@ -1810,6 +1849,15 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 		err := ctx.Err()
 		if err != nil {
 			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
+		}
+
+		if instancesStarting.Load() > 0 {
+			break // The start of an instance would wait for the deletion.
+		}
+
+		err = customVolumeSnapshotsBusy(customVolumeSnapshotKeyFor(v))
+		if err != nil {
+			continue // Don't wait for other work, a later run prunes the snapshot.
 		}
 
 		_, loaded := customVolSnapshotsPruneRunning.LoadOrStore(v.ID, struct{}{})
@@ -1841,7 +1889,8 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 	return errors.Join(failures...)
 }
 
-func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volumes []db.StorageVolumeArgs) error {
+// autoCreateCustomVolumeSnapshots creates the scheduled snapshots of the volumes, and removes those from waiting that no later run has to do.
+func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volumes []db.StorageVolumeArgs, waiting map[customVolumeSnapshotKey]time.Time) error {
 	var failures []error
 
 	// Make the snapshots sequentially, a failing volume doesn't stop the others.
@@ -1850,6 +1899,15 @@ func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volume
 		if err != nil {
 			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
 		}
+
+		key := customVolumeSnapshotKeyFor(v)
+		err = customVolumeSnapshotsBusy(key)
+		if err != nil {
+			logger.Warn("Put off scheduled custom volume snapshot", logger.Ctx{"volName": v.Name, "project": v.ProjectName, "pool": v.PoolName, "err": err})
+			continue
+		}
+
+		delete(waiting, key)
 
 		snapshotName, err := volumeDetermineNextSnapshotName(ctx, s, v, "snap%d")
 		if err != nil {

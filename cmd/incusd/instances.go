@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	incus "github.com/lxc/incus/v7/client"
@@ -252,6 +253,9 @@ func (slice instanceAutostartList) Swap(i, j int) {
 }
 
 var instancesStartMu sync.Mutex
+
+// instancesStarting counts the runs of instancesStart that wait or start instances.
+var instancesStarting atomic.Int32
 
 // bulkStartInstances splits instances into those that can be started in parallel
 // and those that must be started sequentially.
@@ -536,6 +540,9 @@ func instancesStart(s *state.State, instances []instance.Instance) {
 	if s.ServerClustered && s.DB.Cluster.LocalNodeIsEvacuated() {
 		return
 	}
+
+	instancesStarting.Add(1)
+	defer instancesStarting.Add(-1)
 
 	// Acquire startup lock.
 	instancesStartMu.Lock()

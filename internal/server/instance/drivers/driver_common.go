@@ -1880,10 +1880,20 @@ func (d *common) updateBackupFileLock(ctx context.Context) (locking.UnlockFunc, 
 	return locking.Lock(ctx, fmt.Sprintf("instance_updatebackupfile_%s_%s", d.Project().Name, parentName))
 }
 
+// snapshotsLockName returns the name of the lock that excludes creations and deletions of an instance's snapshots.
+func snapshotsLockName(projectName string, instanceName string) string {
+	return fmt.Sprintf("instance_snapshots_%s", project.Instance(projectName, instanceName))
+}
+
+// SnapshotsLocked returns whether a creation or deletion of the instance's snapshots would have to wait for another one.
+func SnapshotsLocked(projectName string, instanceName string) bool {
+	return locking.Locked(snapshotsLockName(projectName, instanceName))
+}
+
 // lockSnapshots excludes other creations and deletions of the instance's snapshots; waited means that one ran first, so the loaded instance may be outdated.
 func (d *common) lockSnapshots() (unlock locking.UnlockFunc, waited bool, err error) {
 	parentName, _, _ := api.GetParentAndSnapshotName(d.Name())
-	lockName := fmt.Sprintf("instance_snapshots_%s", project.Instance(d.Project().Name, parentName))
+	lockName := snapshotsLockName(d.Project().Name, parentName)
 
 	unlock, _ = locking.TryLock(lockName)
 	if unlock != nil {

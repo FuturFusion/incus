@@ -212,7 +212,7 @@ func (s *instanceMoveTestSuite) TestIssue616ScheduledSnapshots() {
 	}
 
 	restore := issue616FailLoad("broken")
-	err := autoCreateInstanceSnapshots(context.Background(), s.d.State(), listed)
+	err := autoCreateInstanceSnapshots(context.Background(), s.d.State(), listed, nil)
 	restore()
 	s.EqualError(err, `Error loading instance "broken" (project "default") for its scheduled snapshot: Failed to load instance: Injected load failure`)
 

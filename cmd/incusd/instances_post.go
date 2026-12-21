@@ -266,6 +266,11 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 		clusterMoveSourceName = req.Source.Source
 	}
 
+	// Later transfers of the same move are refreshes.
+	if clusterMoveSourceName != "" && !req.Source.Refresh {
+		noteInstanceArrival(projectName, clusterMoveSourceName)
+	}
+
 	// A same-name cluster move keeps the instance's records, its snapshots included.
 	sameNameMove := clusterMoveSourceName != "" && clusterMoveSourceName == req.Name
 

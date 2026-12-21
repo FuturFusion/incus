@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kballard/go-shellquote"
@@ -803,7 +804,79 @@ func loadReservedInstance(s *state.State, projectName string, name string) (inst
 	return inst, nil
 }
 
-func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances []instance.Instance) error {
+var (
+	instanceArrivalsLock sync.Mutex
+
+	// instanceArrivals holds the start of the minute in which the move of an instance to this member began, by project and name, until the snapshot task finds the instance here.
+	instanceArrivals = map[string]time.Time{}
+)
+
+// noteInstanceArrival remembers that an instance is on its way to this member, as its old one refuses its scheduled snapshots during the move.
+func noteInstanceArrival(projectName string, instanceName string) {
+	instanceArrivalsLock.Lock()
+	defer instanceArrivalsLock.Unlock()
+
+	instanceArrivals[project.Instance(projectName, instanceName)] = time.Now().Truncate(time.Minute)
+}
+
+// instanceSnapshotsBusy returns errSnapshotsBusy if the instance, or the parent of a snapshot, isn't in a lasting state or one of the locks that a change of its snapshots takes is held.
+func instanceSnapshotsBusy(inst instance.Instance) error {
+	projectName := inst.Project().Name
+	parentName, _, _ := api.GetParentAndSnapshotName(inst.Name())
+
+	op := operationlock.Get(projectName, parentName)
+	if op != nil && op.ActionMatch(operationlock.ActionCreate, operationlock.ActionStart, operationlock.ActionRestart, operationlock.ActionRestore, operationlock.ActionMove, operationlock.ActionDelete) {
+		return fmt.Errorf("%w: Instance is busy running a %q operation", errSnapshotsBusy, op.Action())
+	}
+
+	if instanceDrivers.SnapshotsLocked(projectName, parentName) {
+		return errSnapshotsBusy
+	}
+
+	_, rootDisk, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	if err == nil {
+		volType, err := storagePools.InstanceTypeToVolumeType(inst.Type())
+		if err == nil && storagePools.VolumeSnapshotsLocked(rootDisk["pool"], volType, project.Instance(projectName, parentName)) {
+			return errSnapshotsBusy
+		}
+	}
+
+	return customVolumeSnapshotsBusy(dependentVolumeKeys(inst)...)
+}
+
+// checkScheduledSnapshot returns whether the instance wants its scheduled snapshot in its current state, or errSnapshotsBusy if a later run has to tell.
+func checkScheduledSnapshot(inst instance.Instance) (bool, error) {
+	config := inst.ExpandedConfig()
+	if config["snapshots.schedule"] == "" {
+		return false, nil
+	}
+
+	release, err := operationlock.ReserveSnapshotCreation(inst.Project().Name, inst.Name(), nil)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errSnapshotsBusy, err)
+	}
+
+	release()
+
+	err = instanceSnapshotsBusy(inst)
+	if err != nil {
+		return false, err
+	}
+
+	if !util.IsFalseOrEmpty(config["snapshots.schedule.stopped"]) || inst.IsRunning() {
+		return true, nil
+	}
+
+	// The turn of the instance may still come.
+	if instancesStarting.Load() > 0 {
+		return false, fmt.Errorf("%w: The server is starting its instances", errSnapshotsBusy)
+	}
+
+	return false, nil
+}
+
+// autoCreateInstanceSnapshots creates the scheduled snapshots of the instances, and removes those from waiting that no later run has to do.
+func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances []instance.Instance, waiting map[string]time.Time) error {
 	var failures []error
 
 	// Make the snapshots sequentially, a failing instance doesn't stop the others.
@@ -814,6 +887,12 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 		}
 
 		err = autoCreateInstanceSnapshot(s, inst.Project().Name, inst.Name())
+		if errors.Is(err, errSnapshotsBusy) || errors.Is(err, operationlock.ErrSnapshotsLocked) {
+			logger.Warn("Put off scheduled instance snapshot", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+			continue
+		}
+
+		delete(waiting, project.Instance(inst.Project().Name, inst.Name()))
 		if err != nil {
 			failures = append(failures, err)
 		}
@@ -822,16 +901,15 @@ func autoCreateInstanceSnapshots(ctx context.Context, s *state.State, instances 
 	return errors.Join(failures...)
 }
 
-// autoCreateInstanceSnapshot creates the scheduled snapshot of an instance, unless the instance left this member or lost its schedule since the listing.
+// autoCreateInstanceSnapshot creates the scheduled snapshot of an instance, unless the instance left this member or lost its schedule since the listing. It returns errSnapshotsBusy or operationlock.ErrSnapshotsLocked instead of waiting for other work.
 func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName string) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "instance": instanceName})
 
-	release, err := operationlock.ReserveSnapshotChange(projectName, instanceName)
+	release, err := operationlock.ReserveSnapshotCreation(projectName, instanceName, nil)
 	if err != nil {
-		// The instance is being moved, migrated or deleted, so leave it to a later run and go on with the others, as the prune does.
+		// The instance is being moved, migrated or deleted.
 		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
-			l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"err": err})
-			return nil
+			return err
 		}
 
 		l.Error("Error reserving instance for its scheduled snapshot", logger.Ctx{"err": err})
@@ -851,8 +929,12 @@ func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName
 		return fmt.Errorf("Error loading instance %q (project %q) for its scheduled snapshot: %w", instanceName, projectName, err)
 	}
 
-	config := inst.ExpandedConfig()
-	if config["snapshots.schedule"] == "" || (util.IsFalseOrEmpty(config["snapshots.schedule.stopped"]) && !inst.IsRunning()) {
+	wanted, err := checkScheduledSnapshot(inst)
+	if err != nil {
+		return err
+	}
+
+	if !wanted {
 		l.Debug("Skipped scheduled snapshot that the instance doesn't want any more")
 		return nil
 	}
@@ -863,7 +945,7 @@ func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName
 		return fmt.Errorf("Error retrieving next snapshot name for instance %q (project %q): %w", instanceName, projectName, err)
 	}
 
-	expiry, err := internalInstance.GetExpiry(time.Now(), config["snapshots.expiry"])
+	expiry, err := internalInstance.GetExpiry(time.Now(), inst.ExpandedConfig()["snapshots.expiry"])
 	if err != nil {
 		l.Error("Error getting snapshots.expiry date", logger.Ctx{"err": err})
 		return fmt.Errorf("Error getting snapshot expiry for instance %q (project %q): %w", instanceName, projectName, err)
@@ -873,8 +955,7 @@ func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName
 	if err != nil {
 		// A delete of the instance isn't refused by the reservation, so it may have started since.
 		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
-			l.Warn("Skipped scheduled snapshot while the instance's snapshots are locked", logger.Ctx{"snapshot": snapshotName, "err": err})
-			return nil
+			return err
 		}
 
 		l.Error("Error creating snapshot", logger.Ctx{"snapshot": snapshotName, "err": err})
@@ -894,6 +975,10 @@ func pruneExpiredInstanceSnapshots(ctx context.Context, s *state.State, snapshot
 		err := ctx.Err()
 		if err != nil {
 			return errors.Join(append(failures, err)...) // Stop if context is cancelled.
+		}
+
+		if instancesStarting.Load() > 0 {
+			break // The start of an instance would wait for the deletion.
 		}
 
 		err = pruneExpiredInstanceSnapshot(s, snapshot)
@@ -946,6 +1031,13 @@ func pruneExpiredInstanceSnapshot(s *state.State, snapshot instance.Instance) er
 		return nil
 	}
 
+	// Don't wait for other work, nor hold up a start of the instance.
+	err = instanceSnapshotsBusy(current)
+	if err != nil {
+		l.Debug("Skipped expired instance snapshot", logger.Ctx{"err": err})
+		return nil
+	}
+
 	releaseVolumes, err := reserveDependentVolumesChange(s, snapshot.Project().Name, parentName)
 	if err != nil {
 		// A dependent volume is being backed up, a later run prunes the snapshot if it's still there.
@@ -969,7 +1061,9 @@ func pruneExpiredInstanceSnapshot(s *state.State, snapshot instance.Instance) er
 }
 
 func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.Schedule) {
-	var checked time.Time // Start of the last run that read the schedules.
+	var checked time.Time            // Start of the last run that read the schedules.
+	var waiting map[string]time.Time // End of the last period without a missed snapshot, by project and name of the instance.
+	var expiring atomic.Bool         // Whether an expiry still runs.
 
 	// `f` prunes the expired instance snapshots and then creates the scheduled ones
 	f := func(ctx context.Context) {
@@ -981,11 +1075,14 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 			checked = now.Add(-time.Minute)
 		}
 
-		period := newSnapshotPeriod(now, now.Sub(checked))
-		var instances, expiredSnapshotInstances []instance.Instance
+		var listed, expiredSnapshotInstances []instance.Instance
+		var arrived []string
+		var due map[string]time.Time
 
 		// Get list of expired instance snapshots for this local member.
 		err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			expiredSnapshotInstances = nil // The transaction can be repeated.
+
 			expiredSnaps, err := tx.GetLocalExpiredInstanceSnapshots(ctx)
 			if err != nil {
 				return fmt.Errorf("Failed loading expired instance snapshots: %w", err)
@@ -1059,7 +1156,26 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 		filter := dbCluster.InstanceFilter{Node: &s.ServerName}
 
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			// The transaction can be repeated.
+			listed, arrived, due = nil, nil, map[string]time.Time{}
+
 			return tx.InstanceList(ctx, func(dbInst db.InstanceArgs, p api.Project) error {
+				// Look back to the first run that couldn't take a snapshot of the instance, or to the start of its move to this member.
+				key := project.Instance(dbInst.Project, dbInst.Name)
+				period := newSnapshotPeriod(now, now.Sub(checked))
+				after, ok := waiting[key]
+				if ok {
+					period.after = after
+				}
+
+				instanceArrivalsLock.Lock()
+				after, ok = instanceArrivals[key]
+				instanceArrivalsLock.Unlock()
+				if ok {
+					period.after = after
+					arrived = append(arrived, key)
+				}
+
 				err = project.AllowSnapshotCreation(&p)
 				if err != nil {
 					return nil
@@ -1077,7 +1193,7 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 				}
 
 				// Check if snapshot is scheduled.
-				due, err := period.isDue(schedule, int64(inst.ID()), func() (time.Time, error) {
+				isDue, err := period.isDue(schedule, int64(inst.ID()), func() (time.Time, error) {
 					snapshots, err := dbCluster.GetInstanceSnapshots(ctx, tx.Tx(), dbCluster.InstanceSnapshotFilter{Project: &dbInst.Project, Instance: &dbInst.Name})
 					if err != nil {
 						return time.Time{}, fmt.Errorf("Failed loading snapshots of instance %q (project %q): %w", dbInst.Name, dbInst.Project, err)
@@ -1096,17 +1212,12 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 					return err
 				}
 
-				if !due {
+				if !isDue {
 					return nil
 				}
 
-				// If snapshot should only be taken if instance is running, check if running.
-				if util.IsFalseOrEmpty(inst.ExpandedConfig()["snapshots.schedule.stopped"]) && !inst.IsRunning() {
-					return nil
-				}
-
-				logger.Debug("Scheduling auto instance snapshot", logger.Ctx{"instance": inst.Name(), "project": inst.Project().Name})
-				instances = append(instances, inst)
+				due[key] = period.after
+				listed = append(listed, inst)
 
 				return nil
 			}, filter)
@@ -1117,38 +1228,53 @@ func pruneExpiredAndAutoCreateInstanceSnapshotsTask(d *Daemon) (task.Func, task.
 		}
 
 		checked = now
+		waited := waiting
+		waiting = due
+
+		instanceArrivalsLock.Lock()
+		for _, key := range arrived {
+			delete(instanceArrivals, key)
+		}
+
+		instanceArrivalsLock.Unlock()
 
 		// Handle snapshot expiry first before creating new ones to reduce the chances of running out of
 		// disk space.
 		if len(expiredSnapshotInstances) > 0 {
-			opRun := func(op *operations.Operation) error {
+			expireSnapshots(ctx, s, "instance", operationtype.SnapshotsExpire, &expiring, func() error {
 				return pruneExpiredInstanceSnapshots(ctx, s, expiredSnapshotInstances)
-			}
+			})
+		}
 
-			op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.SnapshotsExpire, nil, nil, opRun, nil, nil, nil)
+		// Leave out the instances that are busy or don't want the snapshot in their current state.
+		var instances []instance.Instance
+		for _, inst := range listed {
+			key := project.Instance(inst.Project().Name, inst.Name())
+			l := logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+
+			wanted, err := checkScheduledSnapshot(inst)
 			if err != nil {
-				logger.Error("Failed creating instance snapshots expiry operation", logger.Ctx{"err": err})
-			} else {
-				logger.Info("Pruning expired instance snapshots")
-
-				err = op.Start()
-				if err != nil {
-					logger.Error("Failed starting instance snapshots expiry operation", logger.Ctx{"err": err})
-				} else {
-					err = op.Wait(ctx)
-					if err != nil {
-						logger.Error("Failed pruning instance snapshots", logger.Ctx{"err": err})
-					} else {
-						logger.Info("Done pruning expired instance snapshots")
-					}
+				_, ok := waited[key]
+				if !ok {
+					l.Warn("Put off scheduled instance snapshot", logger.Ctx{"err": err})
 				}
+
+				continue
 			}
+
+			if !wanted {
+				delete(waiting, key)
+				continue
+			}
+
+			l.Debug("Scheduling auto instance snapshot")
+			instances = append(instances, inst)
 		}
 
 		// Handle snapshot auto creation.
 		if len(instances) > 0 {
 			opRun := func(op *operations.Operation) error {
-				return autoCreateInstanceSnapshots(ctx, s, instances)
+				return autoCreateInstanceSnapshots(ctx, s, instances, waiting)
 			}
 
 			op, err := operations.OperationCreate(s, "", operations.OperationClassTask, operationtype.SnapshotCreate, nil, nil, opRun, nil, nil, nil)

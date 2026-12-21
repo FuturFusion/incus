@@ -16,14 +16,12 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
-	"github.com/lxc/incus/v7/internal/server/locking"
 	"github.com/lxc/incus/v7/internal/server/operations"
-	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/response"
-	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/task"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 )
 
 type storageVolumesSnapshotTestSuite struct {
@@ -611,7 +609,7 @@ func (s *storageVolumesSnapshotTestSuite) TestAutoCreateCustomVolumeSnapshotsIte
 	s.Require().NoError(os.WriteFile(filepath.Join(volumePath, "root.img"), make([]byte, 8192), 0o600))
 
 	err := s.withoutMockMode(func() error {
-		return autoCreateCustomVolumeSnapshots(context.Background(), s.d.State(), volumes)
+		return autoCreateCustomVolumeSnapshots(context.Background(), s.d.State(), volumes, nil)
 	})
 
 	s.EqualError(err, `Error loading pool for volume "vola" (project "default", pool "testrunPool"): Unknown driver`+"\n"+
@@ -702,12 +700,13 @@ func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskMissedMinu
 
 		add(tests...)
 
-		// The list of a first run at 01:00 fails, then the prune of the second run waits for the snapshots of volb from 02:00 to 12:00.
-		unlock, err := locking.Lock(context.Background(), storageDrivers.OperationLockName("VolumeSnapshots", "dirpool", storageDrivers.VolumeTypeCustom, "", project.StorageVolume(api.ProjectDefaultName, "volb")))
-		s.Require().NoError(err)
+		// The list of a first run at 01:00 fails, then the snapshots of the second run last from 02:00 to 12:00.
+		slowLog := &snapshotTaskSlowLog{Logger: logger.Log, wait: 10 * time.Minute}
+		logger.Log = slowLog
+		defer func() { logger.Log = slowLog.Logger }()
 
 		run, schedule := pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(s.d)
-		err = s.withoutMockMode(func() error {
+		err := s.withoutMockMode(func() error {
 			cancelled, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -733,11 +732,8 @@ func (s *storageVolumesSnapshotTestSuite) TestCustomVolumeSnapshotTaskMissedMinu
 				return nil
 			})
 
-			time.Sleep(6*time.Minute + 30*time.Second)
-			unlock()
-
 			// A schedule set at 12:30 doesn't count for the minutes that the run at 12:00 handled.
-			time.Sleep(30 * time.Second)
+			time.Sleep(7 * time.Minute)
 			tests = append(tests, test{name: "new", schedule: "7 * * * *"})
 			add(tests[len(tests)-1])
 
@@ -909,7 +905,7 @@ func (s *storageVolumesSnapshotTestSuite) TestAutoCreateCustomVolumeSnapshotsNam
 			expectedError, ok := expected[location{project: v.ProjectName, pool: v.PoolName}]
 			s.Require().True(ok)
 
-			err := autoCreateCustomVolumeSnapshots(ctx, st, []db.StorageVolumeArgs{v})
+			err := autoCreateCustomVolumeSnapshots(ctx, st, []db.StorageVolumeArgs{v}, nil)
 			if expectedError == "" {
 				s.NoError(err)
 			} else {

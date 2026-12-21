@@ -648,7 +648,7 @@ func (s *instanceMoveTestSuite) TestLiveMoveScheduledSnapshotsContinue() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	err = autoCreateInstanceSnapshots(ctx, st, []instance.Instance{first, second})
+	err = autoCreateInstanceSnapshots(ctx, st, []instance.Instance{first, second}, nil)
 	s.NoError(err)
 	s.requireSnapshotsUnchanged("c1")
 	snaps, err := second.Snapshots()

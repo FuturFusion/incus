@@ -4574,7 +4574,7 @@ func (b *backend) mountDiskLayer(disk snapshotDisk, layer drivers.Volume, regist
 
 	// An interrupted snapshot deletion can leave a layer under its temporary name. Creations and deletions of the snapshots rename the same volumes, a busy lock leaves it there.
 	renamed := false
-	unlock, _ := locking.TryLock(drivers.OperationLockName("VolumeSnapshots", b.name, disk.vol.Type(), "", disk.vol.Name()))
+	unlock, _ := locking.TryLock(volumeSnapshotsLockName(b.name, disk.vol.Type(), disk.vol.Name()))
 	if unlock == nil {
 		l.Warn("Not repairing the names of qcow2 layers while the snapshots are in use")
 	} else {
@@ -5012,9 +5012,19 @@ func (b *backend) getInstanceDisk(inst instance.Instance) (string, error) {
 	return diskPath, nil
 }
 
+// volumeSnapshotsLockName returns the name of the lock that lockVolumeSnapshots takes.
+func volumeSnapshotsLockName(poolName string, volType drivers.VolumeType, volStorageName string) string {
+	return drivers.OperationLockName("VolumeSnapshots", poolName, volType, "", volStorageName)
+}
+
 // lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots and renames of the volume, as each can replace its head and relies on the order of its snapshots.
 func (b *backend) lockVolumeSnapshots(volType drivers.VolumeType, volStorageName string) (locking.UnlockFunc, error) {
-	return locking.Lock(context.TODO(), drivers.OperationLockName("VolumeSnapshots", b.name, volType, "", volStorageName))
+	return locking.Lock(context.TODO(), volumeSnapshotsLockName(b.name, volType, volStorageName))
+}
+
+// VolumeSnapshotsLocked returns whether a creation or deletion of the volume's snapshots would have to wait.
+func VolumeSnapshotsLocked(poolName string, volType drivers.VolumeType, volStorageName string) bool {
+	return locking.Locked(volumeSnapshotsLockName(poolName, volType, volStorageName))
 }
 
 // CreateInstanceSnapshot creates a snapshot of an instance volume.
