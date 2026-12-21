@@ -80,6 +80,9 @@ const DiskIOUring = "io_uring"
 // DiskLoopBacked is used to indicate disk is backed onto a loop device.
 const DiskLoopBacked = "loop"
 
+// sysClassBlock is where the kernel lists the block devices of the host.
+var sysClassBlock = "/sys/class/block"
+
 // IsSpecialDisk checks whether the provided source is a special disk.
 func IsSpecialDisk(source string) bool {
 	return slices.Contains([]string{diskSourceCloudInit, diskSourceAgent, diskSourceTmpfs, diskSourceTmpfsOverlay}, source)
@@ -3028,6 +3031,11 @@ func (d *disk) postStop() error {
 	return nil
 }
 
+// blockDeviceVanished checks whether reading a listed block device failed because it was removed meanwhile.
+func blockDeviceVanished(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV)
+}
+
 // getDiskLimits calculates Block I/O limits.
 func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 	result := map[string]diskBlockLimit{}
@@ -3036,13 +3044,13 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 	validBlocks := []string{}
 	parentBlocks := map[string]string{}
 
-	dents, err := os.ReadDir("/sys/class/block/")
+	dents, err := os.ReadDir(sysClassBlock)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, f := range dents {
-		fPath := filepath.Join("/sys/class/block/", f.Name())
+		fPath := filepath.Join(sysClassBlock, f.Name())
 
 		// Ignore partitions.
 		if util.PathExists(fmt.Sprintf("%s/partition", fPath)) {
@@ -3056,18 +3064,26 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 
 		block, err := os.ReadFile(fmt.Sprintf("%s/dev", fPath))
 		if err != nil {
+			if blockDeviceVanished(err) {
+				continue
+			}
+
+			return nil, err
+		}
+
+		// Look for partitions.
+		subDents, err := os.ReadDir(fPath)
+		if err != nil {
+			if blockDeviceVanished(err) {
+				continue
+			}
+
 			return nil, err
 		}
 
 		// Add the block to the list.
 		blockIdentifier := strings.TrimSuffix(string(block), "\n")
 		validBlocks = append(validBlocks, blockIdentifier)
-
-		// Look for partitions.
-		subDents, err := os.ReadDir(fPath)
-		if err != nil {
-			return nil, err
-		}
 
 		for _, sub := range subDents {
 			// Skip files.
@@ -3083,6 +3099,10 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 			// Get the block identifier for the partition.
 			partition, err := os.ReadFile(filepath.Join(fPath, sub.Name(), "dev"))
 			if err != nil {
+				if blockDeviceVanished(err) {
+					continue
+				}
+
 				return nil, err
 			}
 
