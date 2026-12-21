@@ -3135,6 +3135,15 @@ func (d *lxc) start(stateful bool, op *operationlock.InstanceOperation) error {
 		}
 	}
 
+	// Refuse to start on volumes whose content is being replaced, which can take hours.
+	releaseVolumes, err := storagePools.ReserveAttachedVolumes(d)
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
+	// The instance only counts as running once its operation is done, so this runs last.
+	defer releaseVolumes()
 	defer op.Done(nil)
 
 	if !daemon.SharedMountsSetup {

@@ -1796,6 +1796,15 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 		return err
 	}
 
+	if dstVol != nil && mode != customVolumeRefreshCheck {
+		release, err := ReserveCustomVolumeOverwrite(b.name, projectName, volName)
+		if err != nil {
+			return err
+		}
+
+		defer release()
+	}
+
 	if dstVol != nil && mode != customVolumeRefreshPrechecked {
 		err = CheckCustomVolumeRefresh(b.state, b.name, projectName, &dstVol.StorageVolume)
 		if err != nil {
@@ -8009,6 +8018,13 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 
 	// A refresh must not write into a volume that a running instance uses.
 	if args.Refresh {
+		release, err := ReserveCustomVolumeOverwrite(b.name, projectName, args.Name)
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		err = CheckCustomVolumeRefresh(b.state, b.name, projectName, &dbVol.StorageVolume)
 		if err != nil {
 			return err
@@ -9533,7 +9549,15 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 		return errors.New("Invalid snapshot name")
 	}
 
-	// Keep other changes of the volume's snapshots, and the start of an instance using it, out until the volume is complete.
+	// A start would have to wait for the whole restore, so refuse one instead.
+	release, err := ReserveCustomVolumeOverwrite(b.name, projectName, volName)
+	if err != nil {
+		return err
+	}
+
+	defer release()
+
+	// Keep other changes of the volume's snapshots out until the volume is complete.
 	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, project.StorageVolume(projectName, volName))
 	if err != nil {
 		return err

@@ -406,16 +406,16 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 	// Only a volume this transfer creates may be removed when the source fails.
 	createsVolume := !c.refresh
 
+	// Keep backups and changes of the volume's snapshots out until the transfer has ended. A new volume has its snapshot schedule before it has its data.
+	release, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
+	if err != nil {
+		c.sendControl(err)
+		return err
+	}
+
+	defer release()
+
 	if c.refresh {
-		// Keep backups and changes of the volume's snapshots out until the transfer has ended.
-		release, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
-		if err != nil {
-			c.sendControl(err)
-			return err
-		}
-
-		defer release()
-
 		// A refresh of a missing volume creates it.
 		_, err = storagePools.VolumeDBGet(pool, projectName, req.Name, storageDrivers.VolumeTypeCustom)
 		if err != nil && !response.IsNotFoundError(err) {

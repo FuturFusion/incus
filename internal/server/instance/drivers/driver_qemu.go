@@ -2562,6 +2562,14 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		op.Done(retErr)
 	}()
 
+	// Refuse to start on volumes whose content is being replaced, which can take hours.
+	releaseVolumes, err := storagePools.ReserveAttachedVolumes(d)
+	if err != nil {
+		return err
+	}
+
+	diskLocks.Add(revert.Hook(releaseVolumes))
+
 	// Record (or load) boot state.
 	bs := &qemuBootState{
 		Version:   qemuBootStateVersion,

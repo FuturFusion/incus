@@ -100,6 +100,7 @@ See the {ref}`storage-drivers` documentation for more information about those co
 You can restore a custom storage volume to the state of any of its snapshots.
 
 To do so, you must first stop all instances that use the storage volume.
+They can't be started on the same cluster member until the restore ends.
 Then use the following command:
 
     incus storage volume snapshot restore <pool_name> <volume_name> <snapshot_name>

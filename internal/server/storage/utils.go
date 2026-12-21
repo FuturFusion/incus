@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -1063,8 +1064,69 @@ func VolumeUsedByInstanceDevices(s *state.State, poolName string, projectName st
 	})
 }
 
+type customVolumeKey struct{ pool, project, name string }
+
+var (
+	customVolumeUseLock sync.Mutex
+
+	// customVolumeUse counts per custom volume the instances being started with it, or as a negative number its refreshes, restores and moves, which exclude each other.
+	customVolumeUse = map[customVolumeKey]int{}
+)
+
+// reserveCustomVolumeUse adds count to the volumes, or refuses if one of them has a use of the other kind, and returns the release.
+func reserveCustomVolumeUse(count int, refusal string, keys ...customVolumeKey) (func(), error) {
+	customVolumeUseLock.Lock()
+	defer customVolumeUseLock.Unlock()
+
+	for _, key := range keys {
+		if customVolumeUse[key]*count < 0 {
+			return nil, api.StatusErrorf(http.StatusConflict, refusal, key.name, key.pool)
+		}
+	}
+
+	for _, key := range keys {
+		customVolumeUse[key] += count
+	}
+
+	return sync.OnceFunc(func() {
+		customVolumeUseLock.Lock()
+		defer customVolumeUseLock.Unlock()
+
+		for _, key := range keys {
+			customVolumeUse[key] -= count
+		}
+	}), nil
+}
+
+// ReserveCustomVolumeOverwrite keeps the instances that use a custom volume from starting while the volume is refreshed, restored or moved, until the returned function is called.
+// Check for running instances after it, as one could start in between otherwise.
+func ReserveCustomVolumeOverwrite(poolName string, projectName string, volName string) (func(), error) {
+	return reserveCustomVolumeUse(-1, "Custom volume %q on pool %q can't be refreshed, restored or moved while an instance that uses it is starting", customVolumeKey{poolName, projectName, volName})
+}
+
+// ReserveAttachedVolumes keeps the custom volumes attached to an instance from being refreshed, restored or moved while the instance starts. The caller calls the returned function once the instance counts as running, or its start has failed.
+func ReserveAttachedVolumes(inst instance.Instance) (func(), error) {
+	instProject := inst.Project()
+	projectName := project.StorageVolumeProjectFromRecord(&instProject, db.StoragePoolVolumeTypeCustom)
+
+	var keys []customVolumeKey
+	for _, dev := range inst.ExpandedDevices().Sorted() {
+		if dev.Config["type"] == "disk" && dev.Config["pool"] != "" && !internalInstance.IsRootDiskDevice(dev.Config) {
+			volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+			keys = append(keys, customVolumeKey{dev.Config["pool"], projectName, volName})
+		}
+	}
+
+	return reserveCustomVolumeUse(1, "Can't start the instance while its custom volume %q on pool %q is being refreshed, restored or moved", keys...)
+}
+
 // CheckCustomVolumeRefresh refuses a refresh into a custom volume that a running instance uses, on any cluster member.
 func CheckCustomVolumeRefresh(s *state.State, poolName string, projectName string, vol *api.StorageVolume) error {
+	return CheckCustomVolumeUnused(s, poolName, projectName, vol, "refresh")
+}
+
+// CheckCustomVolumeUnused refuses the action ("refresh" or "move") on a custom volume that a running instance uses, on any cluster member.
+func CheckCustomVolumeUnused(s *state.State, poolName string, projectName string, vol *api.StorageVolume, action string) error {
 	type consumer struct {
 		inst    db.InstanceArgs
 		project api.Project
@@ -1092,10 +1154,10 @@ func CheckCustomVolumeRefresh(s *state.State, poolName string, projectName strin
 		}
 
 		if member != "" {
-			return api.StatusErrorf(http.StatusConflict, "Cannot refresh custom volume %q in project %q on pool %q while it is used by running instance %q in project %q on cluster member %q", vol.Name, projectName, poolName, c.inst.Name, c.inst.Project, member)
+			return api.StatusErrorf(http.StatusConflict, "Cannot %s custom volume %q in project %q on pool %q while it is used by running instance %q in project %q on cluster member %q", action, vol.Name, projectName, poolName, c.inst.Name, c.inst.Project, member)
 		}
 
-		return api.StatusErrorf(http.StatusConflict, "Cannot refresh custom volume %q in project %q on pool %q while it is used by running instance %q in project %q", vol.Name, projectName, poolName, c.inst.Name, c.inst.Project)
+		return api.StatusErrorf(http.StatusConflict, "Cannot %s custom volume %q in project %q on pool %q while it is used by running instance %q in project %q", action, vol.Name, projectName, poolName, c.inst.Name, c.inst.Project)
 	}
 
 	return nil

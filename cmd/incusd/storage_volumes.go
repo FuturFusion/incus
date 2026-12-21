@@ -1377,6 +1377,14 @@ func doVolumeCreateOrCopy(s *state.State, r *http.Request, requestProjectName st
 
 		defer releaseSource()
 
+		// The new volume has its snapshot schedule before it has its data.
+		release, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		// Without a config the copy would take its source's, including the dependent flag.
 		config := req.Config
 		if config == nil {

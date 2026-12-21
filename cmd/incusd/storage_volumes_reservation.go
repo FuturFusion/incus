@@ -23,7 +23,7 @@ var (
 	// customVolumeChanges counts the restores, snapshot deletions and snapshot renames in progress per custom volume.
 	customVolumeChanges = map[customVolumeSnapshotKey]int{}
 
-	// customVolumeRefreshes counts the refreshes in progress per custom volume.
+	// customVolumeRefreshes counts the refreshes and first copies writing a custom volume.
 	customVolumeRefreshes = map[customVolumeSnapshotKey]int{}
 
 	// customVolumeSnapshotCreations counts the snapshot creations in progress per custom volume.
@@ -67,7 +67,7 @@ func reserveCustomVolumeChange(keys ...customVolumeSnapshotKey) (func(), error) 
 		customVolumeConflict{customVolumeRefreshes, "Custom volume %q on pool %q is being refreshed, it can't be restored and its snapshots can't be deleted or renamed"})
 }
 
-// reserveCustomVolumeRefresh reserves the volumes that are refreshed against backups, copies, restores and all changes of their snapshots and returns the release.
+// reserveCustomVolumeRefresh reserves the volumes that a refresh or their first copy writes against backups, copies, restores and all changes of their snapshots and returns the release.
 func reserveCustomVolumeRefresh(keys ...customVolumeSnapshotKey) (func(), error) {
 	return reserveCustomVolumes(customVolumeRefreshes, keys,
 		customVolumeConflict{customVolumeBackups, customVolumeBackupRefusal},
@@ -78,7 +78,7 @@ func reserveCustomVolumeRefresh(keys ...customVolumeSnapshotKey) (func(), error)
 
 // reserveCustomVolumeSnapshotCreation reserves the volumes that a snapshot is created of against refreshes and returns the release. Other changes of the snapshots are waited for instead.
 func reserveCustomVolumeSnapshotCreation(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeSnapshotCreations, keys, customVolumeConflict{customVolumeRefreshes, "Snapshots of custom volume %q on pool %q can't be created while it's being refreshed"})
+	return reserveCustomVolumes(customVolumeSnapshotCreations, keys, customVolumeConflict{customVolumeRefreshes, "Snapshots of custom volume %q on pool %q can't be created while a copy or refresh writes to it"})
 }
 
 // reserveCustomVolumes counts all of the volumes in counts, or none of them if one is counted by a conflict, and returns the release.

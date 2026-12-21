@@ -94,7 +94,7 @@ func (s *issue525Suite) issue696Refused(client incus.InstanceServer) {
 	req := s.Require()
 	const refusal = `Custom volume "v" on pool "dirpool" is being refreshed, it can't be restored and its snapshots can't be deleted or renamed`
 	req.EqualError(liveMoveWait(client.CreateStoragePoolVolumeSnapshot(issue525Pool, "custom", "v", api.StorageVolumeSnapshotsPost{Name: "manual"})),
-		`Snapshots of custom volume "v" on pool "dirpool" can't be created while it's being refreshed`)
+		`Snapshots of custom volume "v" on pool "dirpool" can't be created while a copy or refresh writes to it`)
 	req.EqualError(liveMoveWait(client.DeleteStoragePoolVolumeSnapshot(issue525Pool, "custom", "v", "own")), refusal)
 	req.EqualError(liveMoveWait(client.RenameStoragePoolVolumeSnapshot(issue525Pool, "custom", "v", "own", api.StorageVolumeSnapshotPost{Name: "renamed"})), refusal)
 	req.EqualError(client.UpdateStoragePoolVolume(issue525Pool, "custom", "v", api.StorageVolumePut{Restore: "own"}, ""), refusal)
@@ -142,7 +142,7 @@ func (s *issue525Suite) TestIssue696VolumeRefresh() {
 		s.realStorage(func() {
 			op, src := s.startSink("v", true)
 			req.EqualError(liveMoveWait(client.CreateStoragePoolVolumeSnapshot(issue525Pool, "custom", "v", api.StorageVolumeSnapshotsPost{Name: "manual"})),
-				`Snapshots of custom volume "v" on pool "dirpool" can't be created while it's being refreshed`)
+				`Snapshots of custom volume "v" on pool "dirpool" can't be created while a copy or refresh writes to it`)
 
 			// A transfer that fails lets the snapshots go on.
 			req.NoError(src.ctrl.Close())
@@ -303,7 +303,7 @@ func (s *issue190Suite) TestIssue696InstanceRefresh() {
 	for name, change := range changes {
 		refusal := `Custom volume "v1" on pool "spool" is being refreshed, it can't be restored and its snapshots can't be deleted or renamed`
 		if name == "create" {
-			refusal = `Snapshots of custom volume "v1" on pool "spool" can't be created while it's being refreshed`
+			refusal = `Snapshots of custom volume "v1" on pool "spool" can't be created while a copy or refresh writes to it`
 		}
 
 		req.EqualError(change(), refusal, name)
