@@ -1565,8 +1565,24 @@ func diskVolumeReattached(removed deviceConfig.Device, added deviceConfig.Device
 	return false
 }
 
-// devicesUpdate applies device changes to an instance.
-func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool) (cleanup revert.Hook, kept []string, retErr error) {
+// attachedVolumeWait is how long attaching a volume to a running instance waits for a change of the volume's snapshots, as the instance can't be stopped meanwhile.
+var attachedVolumeWait = time.Minute
+
+// lockAttachedDevice keeps the snapshots of a disk's volume unchanged until the returned function is called.
+func (d *common) lockAttachedDevice(inst instance.Instance, dev deviceConfig.DeviceNamed) (locking.UnlockFunc, error) {
+	ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, attachedVolumeWait)
+	defer cancel()
+
+	unlock, err := storagePools.LockAttachedVolumes(ctx, d.state, inst, deviceConfig.Devices{dev.Name: dev.Config})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("The snapshots of the volume of device %q are still being changed, try again later", dev.Name)
+	}
+
+	return unlock, err
+}
+
+// devicesUpdate applies device changes to an instance. It leaves the locks on the snapshots of volumes attached to a running instance in volumeLocks, if given, for the caller to release once the update is recorded.
+func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfig.Devices, addDevices deviceConfig.Devices, updateDevices deviceConfig.Devices, oldExpandedDevices deviceConfig.Devices, instanceRunning bool, userRequested bool, volumeLocks *revert.Reverter) (cleanup revert.Hook, kept []string, retErr error) {
 	reverter := revert.New()
 	defer func() {
 		reverter.Fail()
@@ -1686,9 +1702,18 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		}
 	}
 
+	lockedDevices := map[string]string{}
+
 	// Add devices in sorted order, this ensures that device mounts are added in path order.
 	for _, entry := range addDevices.Sorted() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
+
+		// Adding a dependent disk can create snapshots of its volume, which would wait for the lock kept for the volume's other device.
+		volume := entry.Config["pool"] + "/" + entry.Config["source"]
+		if lockedDevices[volume] != "" && entry.Config["path"] == "" && util.IsTrue(entry.Config["dependent"]) {
+			return nil, kept, fmt.Errorf("Failed to add device %q: Its volume is already attached as device %q", entry.Name, lockedDevices[volume])
+		}
+
 		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
 		if err == nil {
 			err = deviceCheckAddresses(dev)
@@ -1729,6 +1754,18 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			reverter.Add(func() {
 				logger.WarnOnError(func() error { return d.deviceRemove(dev, instanceRunning, true) }, "Failed to revert device add", logger.Ctx{"device": dev.Name()})
 			})
+		}
+
+		if instanceRunning && volumeLocks != nil {
+			unlock, err := d.lockAttachedDevice(inst, entry)
+			if err != nil {
+				return nil, kept, fmt.Errorf("Failed to start device %q: %w", dev.Name(), err)
+			}
+
+			// Adding and removing a dependent disk changes its snapshots, so a revert releases the lock in between.
+			reverter.Add(revert.Hook(unlock))
+			volumeLocks.Add(revert.Hook(unlock))
+			lockedDevices[volume] = entry.Name
 		}
 
 		if instanceRunning {

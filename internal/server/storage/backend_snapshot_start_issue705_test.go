@@ -174,7 +174,7 @@ func TestIssue705StartRepairsAttachedVolume(t *testing.T) {
 
 				var unlock locking.UnlockFunc
 				if starting {
-					unlock, err = f.b.lockAttachedVolume(f.vm, f.vol.Name())
+					unlock, err = f.b.lockAttachedVolume(context.Background(), f.vm, f.vol.Name())
 				} else {
 					unlock, err = f.b.lockVolumeSnapshots(drivers.VolumeTypeCustom, f.vol.Name())
 				}
@@ -193,7 +193,7 @@ func TestIssue705StartRepairsAttachedVolume(t *testing.T) {
 
 				// The lock is free again, and a second release leaves the next start's lock alone.
 				unlock()
-				next, err := f.b.lockAttachedVolume(f.vm, f.vol.Name())
+				next, err := f.b.lockAttachedVolume(context.Background(), f.vm, f.vol.Name())
 				require.NoError(t, err)
 				unlock()
 				lockName := drivers.OperationLockName("VolumeSnapshots", f.b.name, drivers.VolumeTypeCustom, "", f.vol.Name())

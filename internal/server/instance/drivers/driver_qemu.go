@@ -2477,7 +2477,7 @@ func (d *qemu) startupSnapshot() error {
 
 // checkAttachedVolumes mounts each attached volume once.
 func (d *qemu) checkAttachedVolumes() error {
-	unlock, err := storagePools.LockAttachedVolumes(d.state, d)
+	unlock, err := storagePools.LockAttachedVolumes(d.state.ShutdownCtx, d.state, d, d.expandedDevices)
 	if err != nil {
 		return fmt.Errorf("Failed locking the snapshots of the attached volumes: %w", err)
 	}
@@ -2664,7 +2664,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	}
 
 	// The snapshots of attached volumes can be changed on their own.
-	unlockVolumes, err := storagePools.LockAttachedVolumes(d.state, d)
+	unlockVolumes, err := storagePools.LockAttachedVolumes(d.state.ShutdownCtx, d.state, d, d.expandedDevices)
 	if err != nil {
 		err = fmt.Errorf("Failed locking the snapshots of the attached volumes: %w", err)
 		op.Done(err)
@@ -9608,8 +9608,12 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		}()
 	}
 
+	// Keep the snapshots of volumes attached to the running VM unchanged until it's recorded as their user, or doesn't use them any more.
+	volumeLocks := revert.New()
+	defer volumeLocks.Fail()
+
 	// Use the device interface to apply update changes.
-	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested, volumeLocks)
 	if err != nil {
 		return err
 	}
@@ -9819,6 +9823,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	// The committed device config remains authoritative if a later step fails.
 	devicesReverter.Success()
 	kept = nil
+	volumeLocks.Fail()
 
 	err = d.UpdateBackupFile()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

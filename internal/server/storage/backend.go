@@ -4579,7 +4579,7 @@ func (b *backend) mountDiskLayer(disk snapshotDisk, layer drivers.Volume, regist
 	unlock, _ := locking.TryLock(lockName)
 	_, starting := attachedVolumeLocks.Load(lockName)
 	if unlock == nil && starting {
-		// The instance that is being started with the volume holds the lock for this mount.
+		// The instance that is being started with the volume, or gets it attached, holds the lock for this mount.
 		unlock = func() {}
 	}
 
@@ -5036,18 +5036,18 @@ func VolumeSnapshotsLocked(poolName string, volType drivers.VolumeType, volStora
 	return locking.Locked(volumeSnapshotsLockName(poolName, volType, volStorageName))
 }
 
-// attachedVolumeLocks holds the names of the volume locks that starting instances hold, whose mounts may repair a volume's layers under them.
+// attachedVolumeLocks holds the names of the volume locks that instances hold to mount their volumes, whose mounts may repair a volume's layers under them.
 var attachedVolumeLocks sync.Map
 
-// lockAttachedVolume is lockVolumeSnapshots for the start of an instance, whose wait ends with the daemon.
-func (b *backend) lockAttachedVolume(inst instance.Instance, volStorageName string) (locking.UnlockFunc, error) {
+// lockAttachedVolume is lockVolumeSnapshots for an instance that mounts the volume, whose wait ends with the context.
+func (b *backend) lockAttachedVolume(ctx context.Context, inst instance.Instance, volStorageName string) (locking.UnlockFunc, error) {
 	lockName := volumeSnapshotsLockName(b.name, drivers.VolumeTypeCustom, volStorageName)
 	unlock, _ := locking.TryLock(lockName)
 	if unlock == nil {
-		b.logger.Info("Waiting for a change of an attached volume's snapshots before the start", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volume": volStorageName})
+		b.logger.Info("Waiting for a change of an attached volume's snapshots before its use", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volume": volStorageName})
 
 		var err error
-		unlock, err = locking.Lock(b.state.ShutdownCtx, lockName)
+		unlock, err = locking.Lock(ctx, lockName)
 		if err != nil {
 			return nil, err
 		}
@@ -5061,15 +5061,15 @@ func (b *backend) lockAttachedVolume(inst instance.Instance, volStorageName stri
 	}), nil
 }
 
-// LockAttachedVolumes keeps the snapshots of the qcow2 volumes attached to an instance unchanged until the returned function is called, as a change replaces the volumes that a start has looked up or opened. It waits for changes in progress.
-func LockAttachedVolumes(s *state.State, inst instance.Instance) (locking.UnlockFunc, error) {
+// LockAttachedVolumes keeps the snapshots of the qcow2 volumes among an instance's devices unchanged until the returned function is called, as a change replaces the volumes that a start or an attach has looked up or opened. It waits for changes in progress until the context ends.
+func LockAttachedVolumes(ctx context.Context, s *state.State, inst instance.Instance, devices deviceConfig.Devices) (locking.UnlockFunc, error) {
 	type attachedVolume struct {
 		pool        *backend
 		storageName string
 	}
 
 	volumes := []attachedVolume{}
-	for _, dev := range inst.ExpandedDevices().Sorted() {
+	for _, dev := range devices.Sorted() {
 		if dev.Config["type"] != "disk" || dev.Config["pool"] == "" || internalInstance.IsRootDiskDevice(dev.Config) {
 			continue
 		}
@@ -5116,7 +5116,7 @@ func LockAttachedVolumes(s *state.State, inst instance.Instance) (locking.Unlock
 
 	unlocks := revert.New()
 	for _, vol := range volumes {
-		unlock, err := vol.pool.lockAttachedVolume(inst, vol.storageName)
+		unlock, err := vol.pool.lockAttachedVolume(ctx, inst, vol.storageName)
 		if err != nil {
 			unlocks.Fail()
 			return nil, err

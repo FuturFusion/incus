@@ -5547,7 +5547,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	isRunning := d.IsRunning()
 
 	// Use the device interface to apply update changes.
-	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	devicesRevert, kept, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested, nil)
 	if err != nil {
 		return err
 	}
