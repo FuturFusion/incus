@@ -155,6 +155,11 @@ func (d *btrfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Op
 				return err
 			}
 		}
+
+		err = d.setStateQuota(vol, "", op)
+		if err != nil {
+			return err
+		}
 	} else if vol.contentType == ContentTypeFS {
 		// Set initial quota for filesystem volumes.
 		err := d.SetVolumeQuota(vol, vol.ConfigSize(), false, op)
@@ -480,6 +485,13 @@ func (d *btrfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bo
 	// Resize volume to the size specified. Only uses volume "size" property and does not use pool/defaults
 	// to give the caller more control over the size being used.
 	err = d.SetVolumeQuota(vol, vol.config["size"], false, op)
+	if err != nil {
+		return err
+	}
+
+	// The copy has taken over the quota of its source, but its disk file can have another size.
+	limit, _ := d.getQGroupLimit(target)
+	err = d.setStateQuota(vol, limit, op)
 	if err != nil {
 		return err
 	}
@@ -849,6 +861,11 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		}
 	}
 
+	err = d.setStateQuota(vol, "", op)
+	if err != nil {
+		return err
+	}
+
 	reverter.Success()
 	return nil
 }
@@ -881,6 +898,9 @@ func (d *btrfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, 
 		srcSubvolPath := filepath.Join(GetPoolMountPath(src.pool), fmt.Sprintf("%s-snapshots/%s", src.volType, src.name))
 		targetSubvolPath := filepath.Join(GetPoolMountPath(target.pool), fmt.Sprintf("%s-snapshots/%s", target.volType, target.name))
 		originSubvolPath := filepath.Join(GetPoolMountPath(origin.pool), fmt.Sprintf("%s-snapshots/%s", origin.volType, origin.name))
+
+		// The received subvolume takes over the quota of the origin, which the new data may not fit in. A snapshot doesn't need one.
+		_, _ = subprocess.RunCommand("btrfs", "qgroup", "limit", "none", originSubvolPath)
 
 		receiver := exec.Command("btrfs", "receive", targetSubvolPath)
 		sender = exec.Command("btrfs", "send", "-p", originSubvolPath, srcSubvolPath)
@@ -993,11 +1013,6 @@ func (d *btrfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, 
 		return err
 	}
 
-	err = d.deleteSubvolume(vol.MountPath(), false)
-	if err != nil {
-		return err
-	}
-
 	targetSnap, err := vol.NewSnapshot(snapUUID)
 	if err != nil {
 		return err
@@ -1006,6 +1021,17 @@ func (d *btrfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, 
 	// Set readonly to false on the temporary snapshot, otherwise moving/renaming it won't be
 	// possible.
 	err = d.setSubvolumeReadonlyProperty(targetSnap.MountPath(), false)
+	if err != nil {
+		return err
+	}
+
+	err = d.keepVolumeQuota(vol, op)(targetSnap)
+	if err != nil {
+		_ = d.deleteSubvolume(targetSnap.MountPath(), true)
+		return err
+	}
+
+	err = d.deleteSubvolume(vol.MountPath(), false)
 	if err != nil {
 		return err
 	}
@@ -1391,6 +1417,19 @@ func (d *btrfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, 
 	}
 
 	return nil
+}
+
+// setStateQuota sets the quota of a VM's new subvolume to the size of its state and of its disk file, as it holds both.
+// Without a "size.state", it only renews a quota that there was, as the writes to a disk file can exceed one after a snapshot.
+// In a user namespace, quotas can't be set.
+func (d *btrfs) setStateQuota(vol Volume, limit string, op *operations.Operation) error {
+	if d.state.OS.RunningInUserNS || vol.volType != VolumeTypeVM || vol.contentType != ContentTypeBlock || (vol.config["size.state"] == "" && (limit == "" || limit == "none")) {
+		return nil
+	}
+
+	fsVol := vol.NewVMBlockFilesystemVolume()
+
+	return d.SetVolumeQuota(fsVol, fsVol.ConfigSize(), false, op)
 }
 
 // GetVolumeDiskPath returns the location and file format of a disk volume.
@@ -2218,6 +2257,8 @@ func (d *btrfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Op
 
 	target := vol.MountPath()
 
+	setQuota := d.keepVolumeQuota(vol, op)
+
 	// Create a backup so we can revert.
 	backupSubvolume := fmt.Sprintf("%s%s", target, tmpVolSuffix)
 	err = os.Rename(target, backupSubvolume)
@@ -2249,6 +2290,11 @@ func (d *btrfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Op
 				return err
 			}
 		}
+	}
+
+	err = setQuota(vol)
+	if err != nil {
+		return err
 	}
 
 	reverter.Success()

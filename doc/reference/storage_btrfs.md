@@ -48,6 +48,9 @@ Therefore, you should never use VMs with Btrfs storage pools.
 
 If you really need to use VMs with Btrfs storage pools, set the instance root disk's [`size.state`](devices-disk) property to twice the size of the root disk's size.
 This configuration allows all blocks in the disk image file to be rewritten without reaching the qgroup quota.
+When you create a VM without setting `size.state`, it normally has no such quota.
+A copy can inherit a quota from its source.
+With a configured root disk size, resizing the disk, restoring a snapshot or importing a backup applies the default `size.state` if none is set.
 The per-volume `btrfs.compression` option can also help with this quota issue, as enabling compression reduces the maximum extent size so that block rewrites don't cause as much storage to be double-tracked.
 It does however prevent Incus from disabling copy-on-write on the volume, since the two are mutually exclusive.
 Set `btrfs.compression=none` to keep copy-on-write disabled.

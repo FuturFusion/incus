@@ -117,6 +117,7 @@ A size that comes from a profile isn't part of the snapshot, so the profile's cu
 If the disk cannot be changed to that size, the instance keeps its current size and a warning is logged.
 This is the case on local LVM pools without a thin pool and for containers on clustered LVM pools, where a volume that has snapshots cannot be shrunk.
 When you restore only the disk with the `--diskonly` flag, the instance keeps its current root disk size and the disk is resized to match it where possible.
+In a project with limits, such a restore is checked with the instance's own configuration, but with the size of the snapshot's root disk if that is larger.
 
 (instances-backup-export)=
 ## Use export files for instance backup

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -230,13 +231,7 @@ func CheckLimits(tx *db.ClusterTx, projectName string) error {
 		}
 	}
 
-	aggregateKeys := []string{}
-	for key := range info.Project.Config {
-		if slices.Contains(allAggregateLimits, key) || strings.HasPrefix(key, projectLimitDiskPool) {
-			aggregateKeys = append(aggregateKeys, key)
-		}
-	}
-
+	aggregateKeys := aggregateLimitKeys(info.Project)
 	if len(aggregateKeys) == 0 {
 		return nil
 	}
@@ -248,7 +243,19 @@ func CheckLimits(tx *db.ClusterTx, projectName string) error {
 
 	info.Instances = instances
 
-	return checkAggregateLimits(info, aggregateKeys)
+	return checkAggregateLimits(info, aggregateKeys, false)
+}
+
+// aggregateLimitKeys returns the limits of the project that apply to the sum of its instances and volumes.
+func aggregateLimitKeys(project api.Project) []string {
+	keys := []string{}
+	for key := range project.Config {
+		if slices.Contains(allAggregateLimits, key) || strings.HasPrefix(key, projectLimitDiskPool) {
+			keys = append(keys, key)
+		}
+	}
+
+	return keys
 }
 
 // AllowInstanceMigrationSource checks that the project restrictions allow the migration source of the request.
@@ -750,7 +757,7 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 		}
 	}
 
-	err = checkAggregateLimits(aggregateInfo, aggregateKeys)
+	err = checkAggregateLimits(aggregateInfo, aggregateKeys, false)
 	if err != nil {
 		return err
 	}
@@ -806,12 +813,15 @@ func getAggregateLimits(info *projectInfo, aggregateKeys []string) (map[string]a
 	return result, nil
 }
 
-func checkAggregateLimits(info *projectInfo, aggregateKeys []string) error {
+// checkAggregateLimits returns an error if the project exceeds one of its limits.
+// A change of a project that exceeds a limit already is only refused if it raises the total, so that the project can get back under the limit.
+// With skipUnset, instances and volumes whose use of a resource isn't configured are left out.
+func checkAggregateLimits(info *projectInfo, aggregateKeys []string, skipUnset bool) error {
 	if len(aggregateKeys) == 0 {
 		return nil
 	}
 
-	totals, err := getTotalsAcrossProjectEntities(info, aggregateKeys, false)
+	totals, err := getTotalsAcrossProjectEntities(info, aggregateKeys, skipUnset)
 	if err != nil {
 		return fmt.Errorf("Failed getting usage of project entities: %w", err)
 	}
@@ -830,9 +840,26 @@ func checkAggregateLimits(info *projectInfo, aggregateKeys []string) error {
 			return err
 		}
 
-		if totals[key] > limit {
-			return fmt.Errorf("Reached maximum aggregate value %q for %q in project %q", info.Project.Config[key], key, info.Project.Name)
+		if totals[key] <= limit {
+			continue
 		}
+
+		// A total at the highest value says nothing about the change.
+		if info.Before != nil && totals[key] < math.MaxInt64 {
+			before := *info.Before
+
+			before.Instances, err = expandInstancesConfigAndDevices(before.Instances, before.Profiles)
+			if err != nil {
+				return err
+			}
+
+			oldTotals, err := getTotalsAcrossProjectEntities(&before, []string{key}, skipUnset)
+			if err == nil && totals[key] <= oldTotals[key] {
+				continue
+			}
+		}
+
+		return fmt.Errorf("Reached maximum aggregate value %q for %q in project %q", info.Project.Config[key], key, info.Project.Name)
 	}
 
 	return nil
@@ -1353,17 +1380,23 @@ func isVMLowLevelOptionForbidden(key string) bool {
 }
 
 // AllowInstanceUpdate returns an error if any project-specific limit or
-// restriction is violated when updating an existing instance.
+// restriction is violated when updating an existing instance, also as part of a move.
 func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, false)
+	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, false, false)
+}
+
+// AllowInstanceUpdateInPlace is like AllowInstanceUpdate for an instance that stays on its member and pool.
+// As the change is complete, a limit that the project exceeds already is only violated if the change raises the project's total.
+func AllowInstanceUpdateInPlace(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
+	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, false, true)
 }
 
 // AllowSnapshotRestore checks project limits and restrictions for a snapshot restore, replacing unsafe volatile.* keys in req.Config.
 func AllowSnapshotRestore(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
-	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, true)
+	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, true, true)
 }
 
-func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string, restore bool) error {
+func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string, restore bool, inPlace bool) error {
 	var updatedInstance *api.Instance
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
@@ -1417,6 +1450,10 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 				return fmt.Errorf("Removing %q from %s %q in project %q is forbidden", key, instType, updatedInstance.Name, info.Project.Name)
 			}
 		}
+	}
+
+	if inPlace {
+		info.Before = &projectInfo{Project: info.Project, Profiles: info.Profiles, Instances: oldInstances, Volumes: info.Volumes}
 	}
 
 	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
@@ -1553,8 +1590,34 @@ func AllowProfileCreation(tx *db.ClusterTx, projectName string, req api.Profiles
 }
 
 // AllowProfileUpdate checks that project limits and restrictions are not
-// violated when changing a profile.
+// violated when changing a profile. A profile of the default project is also checked against the limits of the projects that use it.
 func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut) error {
+	err := allowProfileUpdate(tx, projectName, profileName, req, false)
+	if err != nil || projectName != api.ProjectDefaultName {
+		return err
+	}
+
+	// Projects without their own profiles use the ones of the default project.
+	instances, err := tx.GetInstancesWithProfile(context.Background(), projectName, profileName)
+	if err != nil {
+		return fmt.Errorf("Failed getting the instances that use profile %q: %w", profileName, err)
+	}
+
+	delete(instances, projectName)
+
+	for _, name := range slices.Sorted(maps.Keys(instances)) {
+		err = allowProfileUpdate(tx, name, profileName, req, true)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// allowProfileUpdate checks the change of a profile against one project whose instances use it.
+// A shared profile is only checked against the limits, as a restricted project has its own profiles.
+func allowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req api.ProfilePut, shared bool) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -1565,8 +1628,7 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 	}
 
 	// Change the profile being updated.
-	oldInstances := info.Instances
-	oldProfiles := slices.Clone(info.Profiles)
+	info.Before = &projectInfo{Project: info.Project, Profiles: slices.Clone(info.Profiles), Instances: info.Instances, Volumes: info.Volumes}
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
 			continue
@@ -1576,12 +1638,58 @@ func AllowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 		info.Profiles[i].Devices = req.Devices
 	}
 
-	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
+	if shared {
+		err = checkSharedProfileLimits(info)
+	} else {
+		err = checkRestrictionsAndAggregateLimits(tx, info, -1)
+	}
+
 	if err != nil {
 		return fmt.Errorf("Failed checking if profile update allowed: %w", err)
 	}
 
-	return checkRootDiskSizes(info.Project, info.Instances, oldInstances, oldProfiles, false)
+	return checkRootDiskSizes(info.Project, info.Instances, info.Before.Instances, info.Before.Profiles, false)
+}
+
+// checkSharedProfileLimits checks a change of a profile of the default project against the limits of another project that uses it.
+// Its errors don't name instances or volumes, as whoever may change the profile may not be allowed to see them.
+func checkSharedProfileLimits(info *projectInfo) error {
+	before := *info.Before
+
+	var err error
+	before.Instances, err = expandInstancesConfigAndDevices(before.Instances, before.Profiles)
+	if err != nil {
+		return err
+	}
+
+	info.Instances, err = expandInstancesConfigAndDevices(info.Instances, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	for _, key := range aggregateLimitKeys(info.Project) {
+		keys := []string{key}
+
+		// An instance or a volume without a size, for example from before the limit was set, must not block the profile, but the change must not add one.
+		_, err = getTotalsAcrossProjectEntities(info, keys, true)
+		unknown := err != nil
+		for i, inst := range info.Instances {
+			_, errAfter := getInstanceLimits(inst, keys, false)
+			_, errBefore := getInstanceLimits(before.Instances[i], keys, false)
+			unknown = unknown || (errAfter != nil && errBefore == nil)
+		}
+
+		if unknown {
+			return fmt.Errorf("The use of %q in project %q can't be determined with this profile", key, info.Project.Name)
+		}
+
+		err = checkAggregateLimits(info, keys, true)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // AllowProjectUpdate checks the new config to be set on a project is valid.
@@ -1776,6 +1884,9 @@ type projectInfo struct {
 	Profiles  []api.Profile
 	Instances []api.Instance
 	Volumes   []db.StorageVolumeArgs
+
+	// The project before a change of its instances or profiles, not set for one that adds something.
+	Before *projectInfo
 }
 
 // Fetch the given project from the database along with its profiles, instances

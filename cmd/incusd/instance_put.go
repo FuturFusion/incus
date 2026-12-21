@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/osarch"
 	"github.com/lxc/incus/v7/shared/revert"
+	"github.com/lxc/incus/v7/shared/units"
 )
 
 // swagger:operation PUT /1.0/instances/{name} instances instance_put
@@ -183,7 +185,7 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 				apiProfiles = append(apiProfiles, *apiProfile)
 			}
 
-			return projecthelpers.AllowInstanceUpdate(tx, projectName, name, configRaw, inst.LocalConfig())
+			return projecthelpers.AllowInstanceUpdateInPlace(tx, projectName, name, configRaw, inst.LocalConfig())
 		})
 		if err != nil {
 			return response.SmartError(err)
@@ -250,6 +252,46 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
+// snapshotRestoreConfig returns the configuration that the instance has after the restore of a snapshot.
+// A disk-only restore keeps the instance's own one, but its root disk can keep the size of the snapshot where that is larger.
+func snapshotRestoreConfig(inst instance.Instance, source instance.Instance, diskOnly bool) api.InstancePut {
+	kept := source
+	if diskOnly {
+		kept = inst
+	}
+
+	restored := api.InstancePut{
+		Config:   kept.LocalConfig(),
+		Devices:  kept.LocalDevices().CloneNative(),
+		Profiles: make([]string, 0, len(kept.Profiles())),
+	}
+
+	for _, profile := range kept.Profiles() {
+		restored.Profiles = append(restored.Profiles, profile.Name)
+	}
+
+	if !diskOnly {
+		return restored
+	}
+
+	name, root, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	if err != nil {
+		return restored
+	}
+
+	_, sourceRoot, _ := internalInstance.GetRootDiskDevice(source.ExpandedDevices().CloneNative())
+	for key, current := range map[string]string{"size": root["size"], "size.state": cmp.Or(root["size.state"], deviceConfig.DefaultVMBlockFilesystemSize)} {
+		size, _ := units.ParseByteSizeString(current)
+		sourceSize, _ := units.ParseByteSizeString(sourceRoot[key])
+		if sourceSize > size {
+			root[key] = sourceRoot[key]
+			restored.Devices[name] = root
+		}
+	}
+
+	return restored
+}
+
 func instanceSnapRestore(s *state.State, projectName string, name string, snap string, stateful bool, diskOnly bool, op *operations.Operation) error {
 	// Keep backups out of the whole restore, as the instance's own restore lock ends before it does.
 	release, err := operationlock.ReserveSnapshotRestore(projectName, name)
@@ -302,18 +344,11 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 		}
 	}
 
-	// Ensure restoring the snapshot's config doesn't violate project restrictions, adjusting its volatile.* keys as needed.
-	profiles := make([]string, 0, len(source.Profiles()))
-	for _, profile := range source.Profiles() {
-		profiles = append(profiles, profile.Name)
-	}
+	// Ensure the restored config doesn't violate project limits and restrictions, adjusting the volatile.* keys of a snapshot as needed.
+	restored := snapshotRestoreConfig(inst, source, diskOnly)
 
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return projecthelpers.AllowSnapshotRestore(tx, projectName, name, api.InstancePut{
-			Config:   source.LocalConfig(),
-			Devices:  source.LocalDevices().CloneNative(),
-			Profiles: profiles,
-		}, inst.LocalConfig())
+		return projecthelpers.AllowSnapshotRestore(tx, projectName, name, restored, inst.LocalConfig())
 	})
 	if err != nil {
 		return err

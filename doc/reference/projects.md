@@ -44,6 +44,10 @@ For example, if you set the project's {config:option}`project-limits:limits.memo
 
 Similarly, setting the project's {config:option}`project-limits:limits.cpu` configuration key to `100` means that the sum of individual {config:option}`instance-resource-limits:limits.cpu` values will be kept below 100.
 
+If a project uses the profiles of the `default` project, a change of such a profile is also checked against the limits of the project.
+
+If a project exceeds a limit already, for example because the limit was lowered, a change of an instance or a profile is accepted as long as it doesn't increase the project's use of that resource.
+
 When using project limits, the following conditions must be fulfilled:
 
 - When you set one of the `limits.*` configurations and there is a corresponding configuration for the instance, all instances in the project must have the corresponding configuration defined (either directly or via a profile).

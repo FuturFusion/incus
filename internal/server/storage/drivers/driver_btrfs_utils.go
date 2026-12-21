@@ -22,6 +22,7 @@ import (
 
 	"github.com/lxc/incus/v7/internal/linux"
 	"github.com/lxc/incus/v7/internal/server/backup"
+	"github.com/lxc/incus/v7/internal/server/operations"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/ioprogress"
@@ -344,6 +345,45 @@ func (d *btrfs) getQGroup(path string) (string, int64, error) {
 	}
 
 	return qgroup, usage, nil
+}
+
+// getQGroupLimit returns the limit of the referenced data of a subvolume in bytes, or "none".
+func (d *btrfs) getQGroupLimit(path string) (string, error) {
+	output, err := subprocess.RunCommand("btrfs", "qgroup", "show", "-r", "-f", "--raw", path)
+	if err != nil {
+		return "", err
+	}
+
+	for line := range strings.SplitSeq(output, "\n") {
+		// The columns are the ID, the referenced and the exclusive data and the limit, some versions add the path.
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && strings.HasPrefix(fields[0], "0/") {
+			return fields[3], nil
+		}
+	}
+
+	return "", errBtrfsNoQGroup
+}
+
+// keepVolumeQuota reads the quota of a volume whose subvolume is about to be replaced, and returns a function that sets it on the new one.
+// A new subvolume takes over the quota of the snapshot that it is made from.
+func (d *btrfs) keepVolumeQuota(vol Volume, op *operations.Operation) func(newVol Volume) error {
+	limit, err := d.getQGroupLimit(vol.MountPath())
+	if err != nil && !d.state.OS.RunningInUserNS && !strings.Contains(err.Error(), "not enabled") {
+		// Some versions report a pool without quotas in another way, so this can't stop the operation.
+		d.logger.Warn("Failed getting the quota to keep", logger.Ctx{"volName": vol.name, "err": err})
+	}
+
+	return func(newVol Volume) error {
+		if limit != "" {
+			_, err := subprocess.RunCommand("btrfs", "qgroup", "limit", limit, newVol.MountPath())
+			if err != nil {
+				return fmt.Errorf("Failed keeping the quota of %q: %w", vol.name, err)
+			}
+		}
+
+		return d.setStateQuota(newVol, limit, op)
+	}
 }
 
 func (d *btrfs) sendSubvolume(path string, parent string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTracker) error {
