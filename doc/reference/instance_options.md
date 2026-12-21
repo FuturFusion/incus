@@ -107,11 +107,14 @@ Exceeding that limit require the instance be stopped, its `memory.limit` updated
 Decreasing memory is not done through hot remove as that has a high risk of causing guest issues.
 Instead the memory balloon device is used, causing memory pressure inside the guest and causing memory to be released.
 
-This is a pretty slow process, so it is common for a memory reduction to fail to meet the requested value.
-When that happens, re-applying the lower value will trigger another attempt.
+This can be a slow process, so Incus only waits a few seconds for it.
+If the guest comes within 1% of the new limit or at least 1MiB closer to it in that time, the new limit is applied
+and the guest continues toward it without another request.
 
-As each attempt will cause the effective memory available to the guest to be reduced,
-it should eventually succeed and lead to the guest having the desired memory limit applied.
+Otherwise, for example because the guest has no balloon driver or no memory to spare,
+the change fails and the previous limit is put back.
+
+The limit of a running virtual machine can't be unset unless a profile provides one, set it to the desired value instead.
 
 ### CPU limits
 

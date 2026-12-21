@@ -4203,8 +4203,19 @@ func (d *qemu) deviceAttachPath(deviceName string, configCopy map[string]string,
 		return fmt.Errorf("Failed to query memory backends: %w", err)
 	}
 
+	// Older versions added memory without sharing it.
+	dimms, err := monitor.GetDimmDevices()
+	if err != nil {
+		return fmt.Errorf("Failed to query memory devices: %w", err)
+	}
+
+	inUse := []string{"mem0", qemuDefaultRAMObject(d.architecture)}
+	for _, dimm := range dimms {
+		inUse = append(inUse, filepath.Base(dimm.Memdev))
+	}
+
 	for _, memDev := range memDevs {
-		if memDev.ID != "mem0" && memDev.ID != qemuDefaultRAMObject(d.architecture) {
+		if !slices.Contains(inUse, memDev.ID) {
 			continue
 		}
 
@@ -9444,6 +9455,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			if !isLiveUpdatable(key) {
 				return fmt.Errorf("Key %q cannot be updated when VM is running", key)
 			}
+
+			// The default would take nearly all memory of a large guest at once.
+			if key == "limits.memory" && d.expandedConfig[key] == "" {
+				return fmt.Errorf("Key %q cannot be unset when VM is running, set a size instead", key)
+			}
 		}
 	}
 
@@ -9554,12 +9570,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 				}
 
 			case "limits.memory":
-				err = d.updateMemoryLimit(value)
+				err = d.updateMemoryLimit(oldExpandedConfig[key], value, devicesReverter)
 				if err != nil {
-					if err != nil {
-						return fmt.Errorf("Failed updating memory limit: %w", err)
-					}
+					return fmt.Errorf("Failed updating memory limit: %w", err)
 				}
+
 			case "security.csm":
 				// Defer rebuilding nvram until next start.
 				d.localConfig["volatile.apply_nvram"] = "true"
@@ -9763,11 +9778,8 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 }
 
 // updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
-func (d *qemu) updateMemoryLimit(newLimit string) error {
-	if newLimit == "" {
-		return nil
-	}
-
+// If the change doesn't last, the reverter gives the guest back the memory of its old limit.
+func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *revert.Reverter) error {
 	if util.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
 		return errors.New("Cannot live update memory limit when using huge pages")
 	}
@@ -9798,11 +9810,30 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 		return err
 	}
 
-	curSizeMB := curSizeBytes / 1024 / 1024
+	initialSizeBytes := curSizeBytes
+	targetSet := false
+	reverter.Add(func() {
+		if !targetSet {
+			// The guest may have more than its old limit, so a change refused before it began must not touch it.
+			sizeBytes, err := monitor.GetMemorySizeBytes()
+			if err != nil || sizeBytes == installedSizeBytes {
+				return
+			}
+		}
 
-	if curSizeMB == newSizeMB {
-		return nil
-	} else if installedSizeMB < newSizeMB {
+		// Without an old limit, the guest goes back to what it had.
+		oldSizeBytes, err := ParseMemoryStr(oldLimit)
+		if err != nil || oldSizeBytes <= 0 {
+			oldSizeBytes = initialSizeBytes
+		}
+
+		err = monitor.SetMemoryBalloonSizeBytes(oldSizeBytes)
+		if err != nil {
+			d.logger.Error("Failed restoring the memory of the previous limit", logger.Ctx{"err": err, "limit": oldLimit})
+		}
+	})
+
+	if installedSizeMB < newSizeMB {
 		if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
 			return fmt.Errorf("Memory hotplug feature is disabled")
 		}
@@ -9854,49 +9885,65 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 		if hotplugErr != nil {
 			return hotplugErr
 		}
+
+		// Added memory counts as the guest's at once.
+		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
+		if err != nil {
+			return err
+		}
 	}
 
-	// Set effective memory size.
+	distance := func(sizeBytes int64) int64 {
+		return max(sizeBytes-newSizeBytes, newSizeBytes-sizeBytes)
+	}
+
+	startDistance := distance(curSizeBytes)
+
+	// Set effective memory size, also when the guest has it already as an earlier change may still be underway.
 	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
+
+	// QEMU may still act on a command that it didn't answer in time.
+	targetSet = err == nil || (errors.Is(err, qmp.ErrMonitorTimeout) && !errors.Is(err, qmp.ErrMonitorBusy))
 	if err != nil {
 		return err
 	}
 
 	// Changing the memory balloon can take time, so poll the effective size to check it has shrunk within 1%
 	// of the target size, which we then take as success (it may still continue to shrink closer to target).
-	for range 10 {
+	for i := range 11 {
+		if i > 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+
 		curSizeBytes, err = monitor.GetMemoryBalloonSizeBytes()
 		if err != nil {
 			return err
 		}
 
-		curSizeMB = curSizeBytes / 1024 / 1024
-
-		var diff int64
-		if curSizeMB < newSizeMB {
-			diff = newSizeMB - curSizeMB
-		} else {
-			diff = curSizeMB - newSizeMB
-		}
-
-		if diff <= (newSizeMB / 100) {
+		if distance(curSizeBytes) <= newSizeBytes/100 {
 			return nil // We reached to within 1% of our target size.
 		}
-
-		time.Sleep(500 * time.Millisecond)
 	}
 
-	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeMB)
+	// A guest that is still adjusting goes on without another request, a few pages don't count.
+	if startDistance-distance(curSizeBytes) >= 1024*1024 {
+		d.logger.Info("The guest is still adjusting to its new memory limit", logger.Ctx{"target": newSizeBytes, "current": curSizeBytes})
+		return nil
+	}
+
+	return fmt.Errorf("Failed setting memory to %dMiB (currently %dMiB) as it was taking too long", newSizeMB, curSizeBytes/1024/1024)
 }
 
 // memoryObjects returns the memory objects that add the given size to a running VM, one for each of its NUMA nodes,
-// respecting hugepages.
-func (d *qemu) memoryObjects(cpuInfo *qemuCPUTopology, sizeBytes int64) ([]map[string]any, error) {
+// respecting hugepages and whether the VM's memory is shared.
+func (d *qemu) memoryObjects(cpuInfo *qemuCPUTopology, sizeBytes int64, shared bool) ([]map[string]any, error) {
 	// Fetch memory configuration
 	cpuOpts, err := d.getCPUOpts(cpuInfo, sizeBytes)
 	if err != nil {
 		return nil, err
 	}
+
+	cpuOpts.sharedMemory = shared
 
 	cpuFixedTopology := cpuInfo.VCPUs != nil || cpuInfo.Explicit
 
@@ -9927,11 +9974,79 @@ func (d *qemu) addDIMM(monitor *qmp.Monitor, memObj map[string]any, memDev map[s
 	return monitor.AddDevice(memDev)
 }
 
-// hotplugMemory adds memory to a running VM, spread evenly over its NUMA nodes.
-func (d *qemu) hotplugMemory(monitor *qmp.Monitor, cpuInfo *qemuCPUTopology, sizeBytes int64) error {
-	memoryObjects, err := d.memoryObjects(cpuInfo, sizeBytes)
+// sharedMemory returns whether the memory a running VM was started with is shared with vhost-user devices.
+func (d *qemu) sharedMemory(monitor *qmp.Monitor) (bool, error) {
+	memDevs, err := monitor.GetMemdev()
+	if err != nil {
+		return false, err
+	}
+
+	for _, memDev := range memDevs {
+		if memDev.ID == "mem0" || memDev.ID == qemuDefaultRAMObject(d.architecture) {
+			return memDev.Share, nil
+		}
+	}
+
+	return false, errors.New("Failed to find the memory the VM was started with")
+}
+
+// checkMemoryRoom refuses memory objects that QEMU would only add in part.
+func checkMemoryRoom(monitor *qmp.Monitor, memoryObjects []map[string]any) error {
+	total, maxSize, slots, err := monitor.MemoryConfiguration()
 	if err != nil {
 		return err
+	}
+
+	dimms, err := monitor.GetDimmDevices()
+	if err != nil {
+		return err
+	}
+
+	for _, dimm := range dimms {
+		total += dimm.Size
+	}
+
+	for _, memObj := range memoryObjects {
+		size, ok := memObj["size"].(int64)
+		if !ok {
+			return errors.New("Invalid memory object size")
+		}
+
+		total += size
+	}
+
+	if total > maxSize {
+		return fmt.Errorf("Requested memory total of %s, rounded up for each NUMA node, exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(total, 2), units.GetByteSizeStringIEC(maxSize, 2))
+	}
+
+	if int64(len(dimms)+len(memoryObjects)) > slots {
+		return fmt.Errorf("Not enough free memory slots for %d NUMA nodes, restart required", len(memoryObjects))
+	}
+
+	return nil
+}
+
+// hotplugMemory adds memory to a running VM, spread evenly over its NUMA nodes.
+func (d *qemu) hotplugMemory(monitor *qmp.Monitor, cpuInfo *qemuCPUTopology, sizeBytes int64) error {
+	shared, err := d.sharedMemory(monitor)
+	if err != nil {
+		return err
+	}
+
+	memoryObjects, err := d.memoryObjects(cpuInfo, sizeBytes, shared)
+	if err != nil {
+		return err
+	}
+
+	if len(memoryObjects) == 0 {
+		return errors.New("Memory can't be added to a running VM on this architecture")
+	}
+
+	if len(memoryObjects) > 1 {
+		err = checkMemoryRoom(monitor, memoryObjects)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Find first available memory object index.
@@ -9976,7 +10091,16 @@ func (d *qemu) restoreMemory(monitor *qmp.Monitor, cpuInfo *qemuCPUTopology, top
 		return nil
 	}
 
-	memoryObjects, err := d.memoryObjects(cpuInfo, 0)
+	if len(topology.DIMMs) == 0 {
+		return nil
+	}
+
+	shared, err := d.sharedMemory(monitor)
+	if err != nil {
+		return err
+	}
+
+	memoryObjects, err := d.memoryObjects(cpuInfo, 0, shared)
 	if err != nil {
 		return err
 	}

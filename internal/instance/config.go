@@ -283,6 +283,10 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 				return errors.New("Memory limit can't be 0%")
 			}
 
+			if num < 0 {
+				return errors.New("Memory limit can't be a negative percentage")
+			}
+
 			return nil
 		}
 

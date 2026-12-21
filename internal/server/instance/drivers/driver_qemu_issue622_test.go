@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 // issue622Record is the part of the boot state that describes the memory.
@@ -47,8 +48,8 @@ func TestIssue622MemoryRecord(t *testing.T) {
 	t.Run("one-node", func(t *testing.T) {
 		d, _ := newIssue629VM(t, "one-node", issue629GiB)
 		d.localConfig["volatile.vm.boot_state"] = issue622BootState(false, issue629GiB, "null")
-		require.NoError(t, d.updateMemoryLimit("2GiB"))
-		require.NoError(t, d.updateMemoryLimit("2560MiB"))
+		require.NoError(t, d.updateMemoryLimit("", "2GiB", revert.New()))
+		require.NoError(t, d.updateMemoryLimit("", "2560MiB", revert.New()))
 
 		// The sizes are all that an older version needs here.
 		record := issue622ReadRecord(t, d)
@@ -63,7 +64,7 @@ func TestIssue622MemoryRecord(t *testing.T) {
 		d, memory := newIssue629VM(t, "partial", issue629GiB)
 		d.localConfig["volatile.vm.boot_state"] = issue622BootState(false, issue629GiB, "null")
 		memory.lateError = true
-		require.ErrorContains(t, d.updateMemoryLimit("2GiB"), "late error")
+		require.ErrorContains(t, d.updateMemoryLimit("", "2GiB", revert.New()), "late error")
 		require.Equal(t, []map[string]int{{"mem": 1, "size": 1 << 30, "node": 0, "slot": 0, "addr": 4 << 30}}, issue622ReadRecord(t, d).MemoryTopology.DIMMs)
 	})
 
@@ -75,7 +76,7 @@ func TestIssue622MemoryRecord(t *testing.T) {
 		require.NoError(t, memory.plug(map[string]any{"id": "own1", "memdev": "own"}))
 		memory.dimms[0].Hotplugged = false
 		memory.dimms[1].Hotplugged = false
-		require.NoError(t, d.updateMemoryLimit("4GiB"))
+		require.NoError(t, d.updateMemoryLimit("", "4GiB", revert.New()))
 
 		// The next QEMU gets that memory from raw.qemu again.
 		require.Equal(t, []map[string]int{{"mem": 6, "size": 1 << 30, "node": 0, "slot": 2, "addr": 6 << 30}}, issue622ReadRecord(t, d).MemoryTopology.DIMMs)
@@ -85,7 +86,7 @@ func TestIssue622MemoryRecord(t *testing.T) {
 		d, memory := newIssue629VM(t, "two-nodes", issue629GiB)
 		memory.objects = []issue629Object{{ID: "mem0", Size: issue629GiB / 2}, {ID: "mem1", Size: issue629GiB / 2}}
 		d.localConfig["volatile.vm.boot_state"] = issue622BootState(true, issue629GiB, "null")
-		require.NoError(t, d.updateMemoryLimit("2GiB"))
+		require.NoError(t, d.updateMemoryLimit("", "2GiB", revert.New()))
 
 		// An older version would add each size to both nodes, so it gets none and QEMU refuses the guest there.
 		record := issue622ReadRecord(t, d)
@@ -96,7 +97,7 @@ func TestIssue622MemoryRecord(t *testing.T) {
 	t.Run("unknown-topology", func(t *testing.T) {
 		d, _ := newIssue629VM(t, "no-topology", issue629GiB)
 		d.localConfig["volatile.vm.boot_state"] = `{"version":1,"machine_type":"pc-q35-11.1","memory_topology":{"base":1073741824,"max":274877906944,"extra":null}}`
-		require.NoError(t, d.updateMemoryLimit("2GiB"))
+		require.NoError(t, d.updateMemoryLimit("", "2GiB", revert.New()))
 
 		// Nobody knows the nodes, so an older version must not get a size to spread over them.
 		record := issue622ReadRecord(t, d)
@@ -108,8 +109,8 @@ func TestIssue622MemoryRecord(t *testing.T) {
 		d, memory := newIssue629VM(t, "refused", issue629GiB)
 		d.localConfig["volatile.vm.boot_state"] = issue622BootState(false, issue629GiB, "null")
 		memory.max = 1200 * issue629MiB
-		require.ErrorContains(t, d.updateMemoryLimit("1200MiB"), "not enough space")
-		require.NoError(t, d.updateMemoryLimit("1152MiB"))
+		require.ErrorContains(t, d.updateMemoryLimit("", "1200MiB", revert.New()), "not enough space")
+		require.NoError(t, d.updateMemoryLimit("", "1152MiB", revert.New()))
 
 		// The object of the refused device is still there but isn't memory of the guest.
 		require.Len(t, memory.objects, 3)
@@ -206,7 +207,7 @@ func newIssue622Offline(t *testing.T) (*qemu, string) {
 // TestIssue622RecordLimits checks that a project's limits hold for the memory that a received record adds.
 func TestIssue622RecordLimits(t *testing.T) {
 	d, _ := newIssue622Offline(t)
-	d.project.Config = map[string]string{"restricted": "true"}
+	d.project.Config = map[string]string{"restricted": "true", "limits.memory": "2GiB"}
 	d.expandedConfig["limits.memory"] = "2GiB"
 
 	for _, tc := range []struct {

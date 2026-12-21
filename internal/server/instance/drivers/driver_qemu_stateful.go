@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"path"
 	"reflect"
 	"regexp"
@@ -13,9 +14,9 @@ import (
 	"strings"
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
-	"github.com/lxc/incus/v7/internal/server/instance/drivers/qemudefault"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
 	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/units"
 	"github.com/lxc/incus/v7/shared/util"
 )
 
@@ -341,21 +342,30 @@ func (d *qemu) checkBootStateLimits(bs *qemuBootState) error {
 	}
 
 	if bs.MemoryTopology != nil {
-		memSize := d.expandedConfig["limits.memory"]
-		if memSize == "" {
-			memSize = qemudefault.MemSize
+		// Lowering or rounding leaves more installed than limits.memory, so the project's own limit is the cap.
+		limit := int64(math.MaxInt64)
+		if d.project.Config["limits.memory"] != "" {
+			var err error
+
+			limit, err = units.ParseByteSizeString(d.project.Config["limits.memory"])
+			if err != nil {
+				return err
+			}
 		}
 
-		limit, err := ParseMemoryStr(memSize)
-		if err != nil {
-			return err
-		}
-
-		sizes := bs.MemoryTopology.Extra
+		sizes := []int64{}
 		if bs.MemoryTopology.DIMMs != nil {
-			sizes = []int64{}
 			for _, dimm := range bs.MemoryTopology.DIMMs {
 				sizes = append(sizes, dimm.Size)
+			}
+		} else {
+			// Memory without a recorded place is rounded up when it's added back.
+			for _, size := range bs.MemoryTopology.Extra {
+				if size > math.MaxInt64-memoryBlockSize {
+					return errors.New("Invalid hotplugged memory size in the boot state")
+				}
+
+				sizes = append(sizes, roundUpToBlockSize(size/1024/1024*1024*1024, memoryBlockSize))
 			}
 		}
 
