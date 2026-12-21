@@ -1563,20 +1563,8 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 					}
 				}()
 
-				var unfreezeFS func() error
-				sourcePath := srcVol.MountPath()
-				if !allowInconsistent && srcVol.contentType == ContentTypeFS && srcVol.IsBlockBacked() && linux.IsMountPoint(sourcePath) {
-					unfreezeFS, err = d.filesystemFreeze(sourcePath)
-					if err != nil {
-						return err
-					}
-				}
-
-				err = d.CreateVolumeSnapshot(copySource, op)
-				if unfreezeFS != nil {
-					_ = unfreezeFS()
-				}
-
+				// A mounted source is frozen while its snapshot is taken, unless inconsistent copies are allowed.
+				err = d.createVolumeSnapshot(copySource, allowInconsistent, op)
 				if err != nil {
 					return err
 				}
@@ -1806,7 +1794,7 @@ func (d *zfs) RefreshVolume(vol Volume, srcVol Volume, srcSnapshots []Volume, al
 		}
 	}()
 
-	err = d.CreateVolumeSnapshot(srcSnap, op)
+	err = d.createVolumeSnapshot(srcSnap, allowInconsistent, op)
 	if err != nil {
 		return err
 	}
@@ -3665,6 +3653,13 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, bas
 
 // CreateVolumeSnapshot creates a snapshot of a volume.
 func (d *zfs) CreateVolumeSnapshot(vol Volume, op *operations.Operation) error {
+	return d.createVolumeSnapshot(vol, false, op)
+}
+
+// createVolumeSnapshot creates a snapshot of a volume. Unless inconsistent copies are allowed, a mounted filesystem on a
+// ZFS volume is synced and frozen while the snapshot is taken: the ZFS volume only holds what the filesystem has written
+// to it, and an ext4 snapshot is later mounted with noload, which ignores its journal.
+func (d *zfs) createVolumeSnapshot(vol Volume, allowInconsistent bool, op *operations.Operation) error {
 	parentName, _, _ := api.GetParentAndSnapshotName(vol.name)
 
 	// Revert handling.
@@ -3683,13 +3678,28 @@ func (d *zfs) CreateVolumeSnapshot(vol Volume, op *operations.Operation) error {
 		return err
 	}
 
+	// Freeze a mounted filesystem on a ZFS volume for the duration of the snapshot.
+	unfreezeFS := func() error { return nil }
+	parentMountPath := GetVolumeMountPath(d.name, vol.volType, parentName)
+	if !allowInconsistent && vol.contentType == ContentTypeFS && d.isBlockBacked(vol) && linux.IsMountPoint(parentMountPath) {
+		unfreezeFS, err = d.filesystemFreeze(parentMountPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Make the snapshot.
 	_, err = subprocess.RunCommand("zfs", "snapshot", "-r", d.dataset(vol, false))
+	errUnfreeze := unfreezeFS()
 	if err != nil {
 		return err
 	}
 
 	reverter.Add(func() { _ = d.DeleteVolumeSnapshot(vol, op) })
+
+	if errUnfreeze != nil {
+		return errUnfreeze
+	}
 
 	// For VM images, create a filesystem volume too.
 	if vol.IsVMBlock() {
