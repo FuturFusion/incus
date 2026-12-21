@@ -231,6 +231,10 @@ func (s *containerTestSuite) TestIssue700Busy() {
 		{name: "start", busy: issue700Operation(operationlock.ActionStart), running: true, taken: []string{"05:00"}},
 		{name: "restart", busy: issue700Operation(operationlock.ActionRestart), running: true, taken: []string{"05:00"}},
 		{name: "restore", busy: issue700Operation(operationlock.ActionRestore), taken: []string{"05:00"}},
+		{name: "refresh", busy: issue700Reservation(operationlock.ReserveRefresh), taken: []string{"05:00"}},
+		{name: "dependent-refresh", busy: func(name string) (func(), error) {
+			return reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: api.ProjectDefaultName, poolName: daemonTestSuiteDefaultStoragePool, volumeName: name + "-data"})
+		}, taken: []string{"05:00"}},
 		{name: "instance-lock", busy: instanceLock, taken: []string{"05:00"}},
 		{name: "root-lock", busy: rootLock, taken: []string{"05:00"}},
 		{name: "dependent-lock", busy: dependentLock, taken: []string{"05:00"}},
@@ -598,7 +602,7 @@ func (s *storageVolumesSnapshotTestSuite) TestIssue700CustomVolumes() {
 		}
 
 		// The run at 02:00 takes the snapshots for minute 3, and the old ones expire at 01:40.
-		names := []string{"a-busy", "a-covered", "a-fails", "a-expires", "b-expires", "b-free"}
+		names := []string{"a-busy", "a-covered", "a-fails", "a-expires", "a-refreshed", "b-expires", "b-free"}
 		inPool(func(ctx context.Context, tx *db.ClusterTx, poolID int64) error {
 			for _, name := range names {
 				volumePath := filepath.Join(os.Getenv("INCUS_DIR"), "storage-pools", "dirpool", "custom", "default_"+name)
@@ -659,13 +663,18 @@ func (s *storageVolumesSnapshotTestSuite) TestIssue700CustomVolumes() {
 				releases = append(releases, unlock)
 			}
 
+			refreshed, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: api.ProjectDefaultName, poolName: "dirpool", volumeName: "a-refreshed"})
+			s.Require().NoError(err)
+			releases = append(releases, refreshed)
+
 			time.Sleep(151 * time.Second)
 			s.Zero(issue700Creations(operationtype.VolumeSnapshotCreate, known), "Operations of the run at 04:00")
 			s.Equal([]string{"02:00", "03:00"}, taken("b-free"))
 			s.Empty(taken("a-busy"))
+			s.Empty(taken("a-refreshed"))
 			s.Len(taken("a-expires"), 1)
 			s.Empty(taken("b-expires"))
-			s.Equal(int32(3), log.putOff.Load())
+			s.Equal(int32(4), log.putOff.Load())
 
 			time.Sleep(29 * time.Second)
 			for _, release := range releases {
@@ -694,6 +703,7 @@ func (s *storageVolumesSnapshotTestSuite) TestIssue700CustomVolumes() {
 		}))
 
 		s.Equal([]string{"05:00"}, taken("a-busy"))
+		s.Equal([]string{"05:00"}, taken("a-refreshed"))
 		s.Equal([]string{"04:30"}, taken("a-covered"))
 		s.Empty(taken("a-fails"))
 		s.Empty(taken("a-expires"))

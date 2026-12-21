@@ -228,8 +228,12 @@ func TestSnapshotDeletionAndBackups(t *testing.T) {
 	})
 }
 
-// TestRefreshExclusion checks that refreshes and backups refuse each other until they end, and that a restore refuses prunes.
+// TestRefreshExclusion checks that refreshes refuse backups and changes of the instance's snapshots until they end and the other way round, and that a restore refuses prunes.
 func TestRefreshExclusion(t *testing.T) {
+	create := func(projectName string, instanceName string) (func(), error) {
+		return ReserveSnapshotCreation(projectName, instanceName, nil)
+	}
+
 	for _, tt := range []struct {
 		name     string
 		holder   backupExclusionReservation
@@ -237,6 +241,14 @@ func TestRefreshExclusion(t *testing.T) {
 		want     string
 		sentinel error
 	}{
+		{"creation during refresh", ReserveRefresh, create, "Instance snapshots can't be changed while the instance is being refreshed", ErrSnapshotsLocked},
+		{"deletion during refresh", ReserveRefresh, ReserveSnapshotDeletion, "Instance snapshots can't be changed while the instance is being refreshed", ErrSnapshotsLocked},
+		{"prune during refresh", ReserveRefresh, ReserveSnapshotPrune, "Instance snapshots can't be changed while the instance is being refreshed", ErrSnapshotsLocked},
+		{"restore during refresh", ReserveRefresh, ReserveSnapshotRestore, "Instance snapshots can't be restored while the instance is being refreshed", ErrRestoresLocked},
+		{"refresh during creation", create, ReserveRefresh, "Instance can't be refreshed while the instance is busy changing its snapshots", ErrRefreshesLocked},
+		{"refresh during deletion", ReserveSnapshotDeletion, ReserveRefresh, "Instance can't be refreshed while the instance is busy deleting or renaming snapshots", ErrRefreshesLocked},
+		{"refresh during prune", ReserveSnapshotPrune, ReserveRefresh, "Instance can't be refreshed while the instance is busy deleting snapshots", ErrRefreshesLocked},
+		{"refresh during restore", ReserveSnapshotRestore, ReserveRefresh, "Instance can't be refreshed while the instance is being restored from a snapshot", ErrRefreshesLocked},
 		{"backup first", ReserveBackupCreation, ReserveRefresh, "Instance can't be refreshed while the instance is busy creating backups", ErrRefreshesLocked},
 		{"refresh first", ReserveRefresh, ReserveBackupCreation, "Instance backups can't be created while the instance is being refreshed", ErrBackupsLocked},
 		{"restore and prune", ReserveSnapshotRestore, ReserveSnapshotPrune, "Instance snapshots can't be changed while the instance is being restored from a snapshot", ErrSnapshotsLocked},
@@ -257,6 +269,11 @@ func TestRefreshExclusion(t *testing.T) {
 			require.NoError(t, refused(tt.other("default", "c1")))
 		})
 	}
+
+	// A change of a snapshot's properties is allowed during a refresh.
+	releaseRefresh := backupExclusionAcquire(t, ReserveRefresh, "default", "c1")
+	require.NoError(t, refused(ReserveSnapshotChange("default", "c1")))
+	releaseRefresh()
 
 	// The deletion of another snapshot can take long, so it doesn't refuse a restore.
 	for _, deletion := range []backupExclusionReservation{ReserveSnapshotDeletion, ReserveSnapshotPrune} {

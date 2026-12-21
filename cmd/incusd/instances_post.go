@@ -390,8 +390,8 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 
 			reverter.Add(releaseRefresh)
 
-			// The refresh also writes the instance's dependent volumes, so none of them may be backed up meanwhile.
-			releaseVolumes, err := reserveDependentVolumesChange(s, inst.Project().Name, inst.Name())
+			// The refresh also writes the instance's dependent volumes, so none of them may be backed up or changed meanwhile.
+			releaseVolumes, err := reserveDependentVolumesRefresh(s, inst.Project().Name, inst.Name())
 			if err != nil {
 				return response.SmartError(fmt.Errorf("Failed getting exclusive access to instance: %w", err))
 			}
@@ -770,6 +770,9 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 
 		runReverter.Success()
 		stopOnFailure = false
+
+		// The refresh is complete, and a snapshot at the start would be refused during it.
+		releaseRefresh()
 
 		err = instanceCreateFinish(s, req, args, op)
 		if err != nil {

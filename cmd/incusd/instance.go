@@ -480,8 +480,8 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 		defer release()
 
-		// The refresh also writes the target's dependent volumes, so none of them may be backed up meanwhile.
-		releaseVolumes, err := reserveDependentVolumesChange(s, inst.Project().Name, inst.Name())
+		// The refresh also writes the target's dependent volumes, so none of them may be backed up or changed meanwhile.
+		releaseVolumes, err := reserveDependentVolumesRefresh(s, inst.Project().Name, inst.Name())
 		if err != nil {
 			return nil, fmt.Errorf("Failed getting exclusive access to target instance: %w", err)
 		}
@@ -938,6 +938,13 @@ func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName
 		l.Debug("Skipped scheduled snapshot that the instance doesn't want any more")
 		return nil
 	}
+
+	releaseVolumes, err := reserveCustomVolumeSnapshotCreation(dependentVolumeKeys(inst)...)
+	if err != nil {
+		return fmt.Errorf("%w: %w", operationlock.ErrSnapshotsLocked, err)
+	}
+
+	defer releaseVolumes()
 
 	snapshotName, err := instance.NextSnapshotName(s, inst, "snap%d")
 	if err != nil {

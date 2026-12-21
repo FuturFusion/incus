@@ -109,6 +109,7 @@ Incus resizes the restored volume to its configured size where possible and logs
 
 On the same cluster member, Incus refuses to restore or refresh a volume, or to delete or rename its snapshots, while the volume is being backed up.
 It also refuses to start a backup while any of these operations is in progress.
+While a volume is refreshed, its snapshots can't be created, deleted, renamed or restored either, and a refresh is refused during such a change.
 The same holds while a volume is copied or moved, or another volume is refreshed from it: it can't be restored or refreshed and its snapshots can't be deleted or renamed until the copy ends, and an expired snapshot is deleted by a later run of the expiry.
 If instances on only one cluster member use the volume and all cluster members share its storage pool, the backup and these operations run on that member, unless you name another one.
 If no instance or instances on several cluster members use the volume, or if you refresh it from a volume that an instance uses or from a storage pool that isn't shared, name the same cluster member for both: use `--target` for the backup and `--destination-target` for the refresh.

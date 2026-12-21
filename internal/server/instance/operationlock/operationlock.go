@@ -230,21 +230,24 @@ func ReserveSnapshotChange(projectName string, instanceName string) (func(), err
 	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, nil)
 }
 
-// ReserveSnapshotCreation registers a snapshot creation by apiOp like ReserveSnapshotChange, also allowed for the operation moving the instance to another member.
+// ReserveSnapshotCreation registers a snapshot creation by apiOp like ReserveSnapshotChange, also refused during a refresh and allowed for the operation moving the instance to another member.
 func ReserveSnapshotCreation(projectName string, instanceName string, apiOp *operations.Operation) (func(), error) {
-	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp)
+	return reserveChange(snapshotChanges, ErrSnapshotsLocked, projectName, instanceName, true, apiOp,
+		changeConflict{instanceRefreshes, "being refreshed"})
 }
 
-// ReserveSnapshotDeletion registers an API snapshot deletion or rename and returns its release; refused during a backup, copy, move, live migration or delete.
+// ReserveSnapshotDeletion registers an API snapshot deletion or rename and returns its release; refused during a refresh, backup, copy, move, live migration or delete.
 func ReserveSnapshotDeletion(projectName string, instanceName string) (func(), error) {
 	return reserveChange(snapshotDeletions, ErrSnapshotsLocked, projectName, instanceName, true, nil,
+		changeConflict{instanceRefreshes, "being refreshed"},
 		changeConflict{backupCreations, "busy creating backups"},
 		changeConflict{copySources, "being copied"})
 }
 
-// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a move to another member, a live migration, a snapshot restore, or while backups or copies of the instance are created.
+// ReserveSnapshotPrune registers the deletion of an expired snapshot of the instance and returns its release; refused during a refresh, a move to another member, a live migration, a snapshot restore, or while backups or copies of the instance are created.
 func ReserveSnapshotPrune(projectName string, instanceName string) (func(), error) {
 	return reserveChange(snapshotPrunes, ErrSnapshotsLocked, projectName, instanceName, false, nil,
+		changeConflict{instanceRefreshes, "being refreshed"},
 		changeConflict{backupCreations, "busy creating backups"},
 		changeConflict{copySources, "being copied"},
 		changeConflict{snapshotRestores, "being restored from a snapshot"})
@@ -259,16 +262,21 @@ func ReserveBackupCreation(projectName string, instanceName string) (func(), err
 		changeConflict{instanceRefreshes, "being refreshed"})
 }
 
-// ReserveRefresh registers a refresh of the existing instance and returns its release; refused while backups or copies of the instance are created, or during a move to another member or a live migration.
+// ReserveRefresh registers a refresh of the existing instance and returns its release; refused while the instance's snapshots are changed, deleted or restored, while backups or copies of it are created, or during a move to another member or a live migration.
 func ReserveRefresh(projectName string, instanceName string) (func(), error) {
 	return reserveChange(instanceRefreshes, ErrRefreshesLocked, projectName, instanceName, false, nil,
+		changeConflict{snapshotChanges, "busy changing its snapshots"},
+		changeConflict{snapshotDeletions, "busy deleting or renaming snapshots"},
+		changeConflict{snapshotPrunes, "busy deleting snapshots"},
+		changeConflict{snapshotRestores, "being restored from a snapshot"},
 		changeConflict{backupCreations, "busy creating backups"},
 		changeConflict{copySources, "being copied"})
 }
 
-// ReserveSnapshotRestore registers a snapshot restore of the instance and returns its release; refused while backups or copies of the instance are created, or during a move to another member or a live migration.
+// ReserveSnapshotRestore registers a snapshot restore of the instance and returns its release; refused during a refresh, while backups or copies of the instance are created, or during a move to another member or a live migration.
 func ReserveSnapshotRestore(projectName string, instanceName string) (func(), error) {
 	return reserveChange(snapshotRestores, ErrRestoresLocked, projectName, instanceName, false, nil,
+		changeConflict{instanceRefreshes, "being refreshed"},
 		changeConflict{backupCreations, "busy creating backups"},
 		changeConflict{copySources, "being copied"})
 }

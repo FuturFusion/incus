@@ -294,6 +294,13 @@ func storagePoolVolumeSnapshotsTypePost(d *Daemon, r *http.Request) response.Res
 
 	// Create the snapshot.
 	snapshot := func(op *operations.Operation) error {
+		release, err := reserveCustomVolumeSnapshotCreation(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: volumeName})
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
 		return pool.CreateCustomVolumeSnapshot(projectName, volumeName, req.Name, expiry, false, op)
 	}
 
@@ -1828,8 +1835,15 @@ func pruneExpiredAndAutoCreateCustomVolumeSnapshotsTask(d *Daemon) (task.Func, t
 	return f, schedule
 }
 
-// customVolumeSnapshotsBusy returns errSnapshotsBusy if a change of the snapshots of one of the volumes would have to wait.
+// customVolumeSnapshotsBusy returns errSnapshotsBusy if a change of the snapshots of one of the volumes would be refused during a refresh or would have to wait.
 func customVolumeSnapshotsBusy(keys ...customVolumeSnapshotKey) error {
+	release, err := reserveCustomVolumeSnapshotCreation(keys...)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errSnapshotsBusy, err)
+	}
+
+	release()
+
 	for _, key := range keys {
 		if storagePools.VolumeSnapshotsLocked(key.poolName, storageDrivers.VolumeTypeCustom, project.StorageVolume(key.projectName, key.volumeName)) {
 			return fmt.Errorf("%w: Custom volume %q on pool %q", errSnapshotsBusy, key.volumeName, key.poolName)
@@ -1907,6 +1921,7 @@ func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volume
 			continue
 		}
 
+		after := waiting[key]
 		delete(waiting, key)
 
 		snapshotName, err := volumeDetermineNextSnapshotName(ctx, s, v, "snap%d")
@@ -1927,7 +1942,14 @@ func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volume
 			continue
 		}
 
+		release, err := reserveCustomVolumeSnapshotCreation(key)
+		if err != nil {
+			waiting[key] = after // A refresh began since the check above.
+			continue
+		}
+
 		err = pool.CreateCustomVolumeSnapshot(v.ProjectName, v.Name, snapshotName, expiry, false, nil)
+		release()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("Error creating snapshot for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
 		}

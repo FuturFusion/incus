@@ -81,6 +81,7 @@ To delete a snapshot, use the following command:
     incus snapshot delete <instance_name> <snapshot_name>
 
 While an instance is backed up, copied or moved, or another instance is refreshed from it, it can't be refreshed and its snapshots can't be deleted, renamed or restored on that cluster member; an expired snapshot is deleted by a later run of the expiry.
+While an instance is refreshed (`incus copy --refresh`), its own snapshots can't be created, deleted, renamed or restored on that cluster member, and a refresh is refused during such a change.
 
 ### Schedule instance snapshots
 

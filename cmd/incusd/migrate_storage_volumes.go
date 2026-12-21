@@ -407,8 +407,8 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 	createsVolume := !c.refresh
 
 	if c.refresh {
-		// Keep backups out until the transfer has ended.
-		release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
+		// Keep backups and changes of the volume's snapshots out until the transfer has ended.
+		release, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
 		if err != nil {
 			c.sendControl(err)
 			return err

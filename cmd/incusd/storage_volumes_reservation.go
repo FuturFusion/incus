@@ -20,8 +20,14 @@ var (
 	// customVolumeBackups counts the backups in progress per custom volume.
 	customVolumeBackups = map[customVolumeSnapshotKey]int{}
 
-	// customVolumeChanges counts the restores, refreshes, snapshot deletions and snapshot renames in progress per custom volume.
+	// customVolumeChanges counts the restores, snapshot deletions and snapshot renames in progress per custom volume.
 	customVolumeChanges = map[customVolumeSnapshotKey]int{}
+
+	// customVolumeRefreshes counts the refreshes in progress per custom volume.
+	customVolumeRefreshes = map[customVolumeSnapshotKey]int{}
+
+	// customVolumeSnapshotCreations counts the snapshot creations in progress per custom volume.
+	customVolumeSnapshotCreations = map[customVolumeSnapshotKey]int{}
 
 	// customVolumeCopies counts the copies, moves and refreshes reading a custom volume.
 	customVolumeCopies = map[customVolumeSnapshotKey]int{}
@@ -35,19 +41,44 @@ type customVolumeConflict struct {
 
 // reserveCustomVolumeBackup reserves the volumes against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
 func reserveCustomVolumeBackup(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeBackups, keys, customVolumeConflict{customVolumeChanges, "Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed"})
+	const refusal = "Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed"
+
+	return reserveCustomVolumes(customVolumeBackups, keys, customVolumeConflict{customVolumeChanges, refusal}, customVolumeConflict{customVolumeRefreshes, refusal})
 }
 
 // reserveCustomVolumeCopy reserves the volumes that a copy, move or refresh reads against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
 func reserveCustomVolumeCopy(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeCopies, keys, customVolumeConflict{customVolumeChanges, "Custom volume %q on pool %q can't be copied while it's being restored or refreshed, or its snapshots are being deleted or renamed"})
+	const refusal = "Custom volume %q on pool %q can't be copied while it's being restored or refreshed, or its snapshots are being deleted or renamed"
+
+	return reserveCustomVolumes(customVolumeCopies, keys, customVolumeConflict{customVolumeChanges, refusal}, customVolumeConflict{customVolumeRefreshes, refusal})
 }
 
-// reserveCustomVolumeChange reserves the volumes against backups and copies and returns the release.
+// Refusals of a change or refresh of a custom volume.
+const (
+	customVolumeBackupRefusal = "Custom volume %q on pool %q is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed"
+	customVolumeCopyRefusal   = "Custom volume %q on pool %q is being copied, it can't be restored or refreshed and its snapshots can't be deleted or renamed"
+)
+
+// reserveCustomVolumeChange reserves the volumes that are restored, or whose snapshots are deleted or renamed, against backups, copies and refreshes and returns the release.
 func reserveCustomVolumeChange(keys ...customVolumeSnapshotKey) (func(), error) {
 	return reserveCustomVolumes(customVolumeChanges, keys,
-		customVolumeConflict{customVolumeBackups, "Custom volume %q on pool %q is being backed up, it can't be restored or refreshed and its snapshots can't be deleted or renamed"},
-		customVolumeConflict{customVolumeCopies, "Custom volume %q on pool %q is being copied, it can't be restored or refreshed and its snapshots can't be deleted or renamed"})
+		customVolumeConflict{customVolumeBackups, customVolumeBackupRefusal},
+		customVolumeConflict{customVolumeCopies, customVolumeCopyRefusal},
+		customVolumeConflict{customVolumeRefreshes, "Custom volume %q on pool %q is being refreshed, it can't be restored and its snapshots can't be deleted or renamed"})
+}
+
+// reserveCustomVolumeRefresh reserves the volumes that are refreshed against backups, copies, restores and all changes of their snapshots and returns the release.
+func reserveCustomVolumeRefresh(keys ...customVolumeSnapshotKey) (func(), error) {
+	return reserveCustomVolumes(customVolumeRefreshes, keys,
+		customVolumeConflict{customVolumeBackups, customVolumeBackupRefusal},
+		customVolumeConflict{customVolumeCopies, customVolumeCopyRefusal},
+		customVolumeConflict{customVolumeChanges, "Custom volume %q on pool %q can't be refreshed while it's being restored, or its snapshots are being deleted or renamed"},
+		customVolumeConflict{customVolumeSnapshotCreations, "Custom volume %q on pool %q can't be refreshed while a snapshot of it is being created"})
+}
+
+// reserveCustomVolumeSnapshotCreation reserves the volumes that a snapshot is created of against refreshes and returns the release. Other changes of the snapshots are waited for instead.
+func reserveCustomVolumeSnapshotCreation(keys ...customVolumeSnapshotKey) (func(), error) {
+	return reserveCustomVolumes(customVolumeSnapshotCreations, keys, customVolumeConflict{customVolumeRefreshes, "Snapshots of custom volume %q on pool %q can't be created while it's being refreshed"})
 }
 
 // reserveCustomVolumes counts all of the volumes in counts, or none of them if one is counted by a conflict, and returns the release.
@@ -96,7 +127,7 @@ func dependentVolumeKeys(inst instance.Instance) []customVolumeSnapshotKey {
 	return keys
 }
 
-// reserveDependentVolumesChange reserves the instance's current dependent volumes, whose snapshots go with the instance's, against backups.
+// reserveDependentVolumesChange reserves the instance's current dependent volumes, whose snapshots go with the instance's, against backups, copies and refreshes.
 func reserveDependentVolumesChange(s *state.State, projectName string, instanceName string) (func(), error) {
 	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
 	if err != nil {
@@ -104,6 +135,16 @@ func reserveDependentVolumesChange(s *state.State, projectName string, instanceN
 	}
 
 	return reserveCustomVolumeChange(dependentVolumeKeys(inst)...)
+}
+
+// reserveDependentVolumesRefresh reserves the instance's current dependent volumes, which are refreshed with the instance, against everything else that changes or reads them.
+func reserveDependentVolumesRefresh(s *state.State, projectName string, instanceName string) (func(), error) {
+	inst, err := instance.LoadByProjectAndName(s, projectName, instanceName)
+	if err != nil {
+		return nil, err
+	}
+
+	return reserveCustomVolumeRefresh(dependentVolumeKeys(inst)...)
 }
 
 // reserveInstanceCopySource reserves an instance, the parent of a snapshot, that a copy, move or refresh reads, with the dependent volumes it copies, against

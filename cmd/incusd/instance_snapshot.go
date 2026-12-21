@@ -354,7 +354,7 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 
 	snapshot := func(op *operations.Operation) error {
 		// Refuse before a stateful snapshot saves the instance's state.
-		release, err := operationlock.ReserveSnapshotChange(inst.Project().Name, inst.Name())
+		release, err := operationlock.ReserveSnapshotCreation(inst.Project().Name, inst.Name(), op)
 		if err != nil {
 			return err
 		}
@@ -365,6 +365,13 @@ func instanceSnapshotsPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return err
 		}
+
+		releaseVolumes, err := reserveCustomVolumeSnapshotCreation(dependentVolumeKeys(inst)...)
+		if err != nil {
+			return err
+		}
+
+		defer releaseVolumes()
 
 		inst.SetOperation(op)
 		return inst.Snapshot(req.Name, expiry, req.Stateful)

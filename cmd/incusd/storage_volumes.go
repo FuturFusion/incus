@@ -1292,7 +1292,7 @@ func doCustomVolumeRefresh(s *state.State, r *http.Request, requestProjectName s
 		}
 
 		destination := customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name}
-		release, err := reserveCustomVolumeChange(destination)
+		release, err := reserveCustomVolumeRefresh(destination)
 		if err != nil {
 			return err
 		}
