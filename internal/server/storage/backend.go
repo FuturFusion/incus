@@ -13025,15 +13025,26 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 				return err
 			}
 
+			// The new head depends on the snapshot, so a revert makes the snapshot the head again.
+			reverter.Add(func() { _ = b.driver.Qcow2DeletionCleanup(snapVol, vol.Name()) })
+
 			_, err = b.qcow2CreateSnapshot(vol, snapVol, projectName, nil, "", false, nil, op)
 			if err != nil {
 				return err
 			}
 
-			// Setup the revert.
-			reverter.Add(func() {
-				_ = b.driver.DeleteVolumeSnapshot(snapVol, op)
-			})
+			if vol.IsVMBlock() {
+				reverter.Add(func() {
+					fsVol := vol.NewVMBlockFilesystemVolume()
+					fsSnapVol := snapVol.NewVMBlockFilesystemVolume()
+
+					err := drivers.Qcow2RestoreConfigSnapshot(fsVol, fsSnapVol, nil)
+					if err == nil {
+						_ = drivers.Qcow2DeleteConfigSnapshot(fsVol, fsSnapVol, nil)
+					}
+				})
+			}
+
 			return nil
 		}, op)
 		if err != nil {
