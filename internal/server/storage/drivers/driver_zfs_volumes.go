@@ -172,15 +172,8 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 			return err
 		}
 	} else {
-		var opts []string
-
-		if vol.contentType == ContentTypeFS {
-			// Use volmode=dev so volume is visible as we need to run makeFSType.
-			opts = []string{"volmode=dev"}
-		} else {
-			// Use volmode=none so volume is invisible until mounted.
-			opts = []string{"volmode=none"}
-		}
+		// Use volmode=none so volume is invisible until mounted.
+		opts := []string{"volmode=none"}
 
 		// Add custom property incus:content_type which allows distinguishing between regular volumes, block_mode enabled volumes, and ISO volumes.
 		if vol.volType == VolumeTypeCustom {
@@ -235,24 +228,10 @@ func (d *zfs) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.Oper
 		reverter.Add(func() { _ = d.DeleteVolume(vol, op) })
 
 		if vol.contentType == ContentTypeFS {
-			// Wait up to 30 seconds for the device to appear.
-			ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, 30*time.Second)
-			defer cancel()
-
-			devPath, err := d.tryGetVolumeDiskPathFromDataset(ctx, d.dataset(vol, false))
-			if err != nil {
+			err = d.ActivateTask(vol, func(devPath string, _ *operations.Operation) error {
+				_, err := makeFSType(devPath, vol.ConfigBlockFilesystem(), &mkfsOptions{ExtraArgs: vol.ExpandedConfig("block.create_options")})
 				return err
-			}
-
-			zfsFilesystem := vol.ConfigBlockFilesystem()
-			volCreateOptions := vol.ExpandedConfig("block.create_options")
-
-			_, err = makeFSType(devPath, zfsFilesystem, &mkfsOptions{ExtraArgs: volCreateOptions})
-			if err != nil {
-				return err
-			}
-
-			err = d.setDatasetProperties(d.dataset(vol, false), "volmode=none")
+			}, op)
 			if err != nil {
 				return err
 			}
@@ -2568,28 +2547,68 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 	return nil
 }
 
-// tryGetVolumeDiskPathFromDataset attempts to find the path of the block device for the given dataset.
+// tryOpenVolumeDevice attempts to open the block device of the given dataset, see openVolumeDevice.
 // It keeps retrying every half a second until the context is canceled or expires.
-func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
+func (d *zfs) tryOpenVolumeDevice(ctx context.Context, dataset string) (*os.File, error) {
 	for {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
+			return nil, fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
 		}
 
-		diskPath, err := d.getVolumeDiskPathFromDataset(dataset)
+		device, err := d.openVolumeDevice(dataset)
 		if err == nil {
-			return diskPath, nil
+			return device, nil
 		}
 
 		time.Sleep(500 * time.Millisecond)
 	}
 }
 
+// tryGetVolumeDiskPathFromDataset attempts to find the path of the block device for the given dataset.
+// It keeps retrying every half a second until the context is canceled or expires.
+func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
+	device, err := d.tryOpenVolumeDevice(ctx, dataset)
+	if err != nil {
+		return "", err
+	}
+
+	defer logger.WarnOnError(device.Close, "Failed to close file")
+
+	return device.Name(), nil
+}
+
 func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
+	device, err := d.openVolumeDevice(dataset)
+	if err != nil {
+		return "", err
+	}
+
+	defer logger.WarnOnError(device.Close, "Failed to close file")
+
+	return device.Name(), nil
+}
+
+// zvolDataset returns the dataset of an open ZFS volume device, or an empty string for any other file.
+func zvolDataset(device *os.File) string {
+	buf := [256]byte{}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, device.Fd(), linux.IoctlBlkZname, uintptr(unsafe.Pointer(&buf)))
+	if errno != 0 {
+		return ""
+	}
+
+	return string(bytes.Trim(buf[:], "\x00"))
+}
+
+// errZvolNotFound is returned when none of the devices belongs to the dataset.
+var errZvolNotFound = errors.New("Could not locate a zvol")
+
+// openVolumeDevice opens the block device of the given dataset. ZFS neither removes the device of an open volume nor gives its number
+// to another volume, so the path of the returned file is the dataset's until the file is closed.
+func (d *zfs) openVolumeDevice(dataset string) (*os.File, error) {
 	// Read all the top-level /dev entries.
 	entries, err := os.ReadDir("/dev/")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	// Filter only the relevant ZFS entries.
@@ -2644,36 +2663,27 @@ func (d *zfs) getVolumeDiskPathFromDataset(dataset string) (string, error) {
 		return -1
 	})
 
-	zfsDataset := func(devPath string) string {
-		// Open the device.
-		r, err := os.OpenFile(devPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return ""
-		}
-
-		defer logger.WarnOnError(r.Close, "Failed to close file")
-
-		// Perform the BLKZNAME ioctl.
-		buf := [256]byte{}
-		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(r.Fd()), linux.IoctlBlkZname, uintptr(unsafe.Pointer(&buf)))
-		if errno != 0 {
-			return ""
-		}
-
-		return string(bytes.Trim(buf[:], "\x00"))
-	}
-
 	// Check each entry for a dataset match.
 	for _, entry := range zfsEntries {
-		// Check if it's our dataset.
-		zfsDev := "/dev/" + entry.Name()
+		device, err := os.OpenFile("/dev/"+entry.Name(), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			// Without file descriptors none of the devices can be checked. Any other error is about this device only.
+			if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+				return nil, err
+			}
 
-		if zfsDataset(zfsDev) == dataset {
-			return zfsDev, nil
+			continue
 		}
+
+		// Check if it's our dataset.
+		if zvolDataset(device) == dataset {
+			return device, nil
+		}
+
+		_ = device.Close()
 	}
 
-	return "", fmt.Errorf("Could not locate a zvol for %s", dataset)
+	return nil, fmt.Errorf("%w for %s", errZvolNotFound, dataset)
 }
 
 // GetVolumeDiskPath returns the location of a root disk block device.
@@ -2837,7 +2847,7 @@ func (d *zfs) activateVolume(vol Volume) (bool, error) {
 
 	if current != "dev" {
 		// For block backed volumes, we make their associated device appear.
-		err = d.setDatasetProperties(dataset, "volmode=dev")
+		err = d.showDevice(dataset)
 		if err != nil {
 			return false, err
 		}
@@ -2848,7 +2858,7 @@ func (d *zfs) activateVolume(vol Volume) (bool, error) {
 		ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, 30*time.Second)
 		defer cancel()
 
-		_, err := d.tryGetVolumeDiskPathFromDataset(ctx, dataset)
+		_, err = d.tryGetVolumeDiskPathFromDataset(ctx, dataset)
 		if err != nil {
 			return false, fmt.Errorf("Failed to activate volume: %v", err)
 		}
@@ -2882,7 +2892,7 @@ func (d *zfs) deactivateVolume(vol Volume) (bool, error) {
 			return false, fmt.Errorf("Failed locating zvol for deactivation: %w", err)
 		}
 
-		err = d.deactivateDevice(dataset, "volmode=none", devPath)
+		err = d.deactivateDevice(dataset, "volmode=none", dataset, devPath)
 		if err != nil {
 			return false, err
 		}
@@ -2894,8 +2904,25 @@ func (d *zfs) deactivateVolume(vol Volume) (bool, error) {
 	return false, nil
 }
 
-// deactivateDevice applies the property hiding a zvol and waits for its device node to disappear.
-func (d *zfs) deactivateDevice(dataset string, property string, devPath string) error {
+// showDevice makes the device of a hidden volume appear. ZFS creates a device before it applies "-o volmode=none" to a new volume, and
+// removes or replaces a device only later. The number of an old device can then go to another volume while its path is in use, so wait
+// until the volume has none before it gets its final one.
+func (d *zfs) showDevice(dataset string) error {
+	oldPath, err := d.getVolumeDiskPathFromDataset(dataset)
+	if err == nil {
+		err = d.deactivateDevice(dataset, "volmode=none", dataset, oldPath)
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, errZvolNotFound) {
+		return err
+	}
+
+	return d.setDatasetProperties(dataset, "volmode=dev")
+}
+
+// deactivateDevice applies the property hiding the zvol of the given owner and waits for its device node to disappear.
+func (d *zfs) deactivateDevice(dataset string, property string, owner string, devPath string) error {
 	// We cannot wait longer than the operationlock.TimeoutShutdown to avoid continuing
 	// the unmount process beyond the ongoing request.
 	waitDuration := time.Minute * 5
@@ -2911,6 +2938,18 @@ func (d *zfs) deactivateDevice(dataset string, property string, devPath string) 
 		// ZFS removes the minor asynchronously, a later activation could match the stale device.
 		if !util.PathExists(devPath) {
 			return nil
+		}
+
+		// The path may be another volume's by now. Don't look at once, as ZFS keeps an open device.
+		if i > 1 {
+			device, err := os.OpenFile(devPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err == nil {
+				newOwner := zvolDataset(device)
+				_ = device.Close()
+				if newOwner != "" && newOwner != owner {
+					return nil
+				}
+			}
 		}
 
 		if time.Now().After(waitUntil) {
@@ -3003,10 +3042,16 @@ func (d *zfs) MountVolume(vol Volume, op *operations.Operation) error {
 		}
 
 		if !IsContentBlock(vol.contentType) && d.isBlockBacked(vol) && !linux.IsMountPoint(mountPath) {
-			volPath, err := d.GetVolumeDiskPath(vol)
+			// Wait up to 30 seconds for the device to appear, and keep it open so that its path can't become another volume's.
+			ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, 30*time.Second)
+			defer cancel()
+
+			device, err := d.tryOpenVolumeDevice(ctx, dataset)
 			if err != nil {
 				return err
 			}
+
+			defer logger.WarnOnError(device.Close, "Failed to close file")
 
 			err = vol.EnsureMountPath(false)
 			if err != nil {
@@ -3015,7 +3060,7 @@ func (d *zfs) MountVolume(vol Volume, op *operations.Operation) error {
 
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
 
-			err = TryMount(volPath, mountPath, vol.ConfigBlockFilesystem(), mountFlags, mountOptions)
+			err = TryMount(device.Name(), mountPath, vol.ConfigBlockFilesystem(), mountFlags, mountOptions)
 			if err != nil {
 				return err
 			}
@@ -3928,7 +3973,7 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				dataset = fmt.Sprintf("%s_%s%s", parentDataset, snapshotOnlyName, tmpVolSuffix)
 
 				// Clone snapshot.
-				_, err = subprocess.RunCommand("zfs", "clone", snapshotDataset, dataset)
+				_, err = subprocess.RunCommand("zfs", "clone", "-o", "volmode=none", snapshotDataset, dataset)
 				if err != nil {
 					return nil, err
 				}
@@ -3936,15 +3981,12 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				// Delete on revert.
 				reverter.Add(func() { _ = d.deleteDatasetRecursive(dataset) })
 
-				err := d.setDatasetProperties(dataset, "volmode=dev")
+				err := d.showDevice(dataset)
 				if err != nil {
 					return nil, err
 				}
 
 				reverter.Add(func() { _ = d.setDatasetProperties(dataset, "volmode=none") })
-
-				// Wait half a second to give udev a chance to kick in.
-				time.Sleep(500 * time.Millisecond)
 
 				d.logger.Debug("Activated ZFS volume", logger.Ctx{"dev": dataset})
 
@@ -3952,10 +3994,18 @@ func (d *zfs) mountVolumeSnapshot(snapVol Volume, snapshotDataset string, mountP
 				mountVol = tmpVol
 			}
 
-			volPath, err := d.getVolumeDiskPathFromDataset(dataset)
+			// Wait up to 30 seconds for the device to appear, and keep it open so that its path can't become another volume's.
+			ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, 30*time.Second)
+			defer cancel()
+
+			device, err := d.tryOpenVolumeDevice(ctx, dataset)
 			if err != nil {
 				return nil, err
 			}
+
+			defer logger.WarnOnError(device.Close, "Failed to close file")
+
+			volPath := device.Name()
 
 			tmpVolFsType := mountVol.ConfigBlockFilesystem()
 
@@ -4174,7 +4224,7 @@ func (d *zfs) UnmountVolumeSnapshot(snapVol Volume, op *operations.Operation) (b
 			// The device may never have appeared, in which case there is nothing to wait for.
 			devPath, _ := d.getVolumeDiskPathFromDataset(snapshotDataset)
 
-			err := d.deactivateDevice(parentDataset, "snapdev=hidden", devPath)
+			err := d.deactivateDevice(parentDataset, "snapdev=hidden", snapshotDataset, devPath)
 			if err != nil {
 				return false, err
 			}
@@ -4488,14 +4538,19 @@ func (d *zfs) ActivateTask(vol Volume, task func(devPath string, op *operations.
 		return errors.New("Volume is already active, can't run exclusive activation task")
 	}
 
-	// Get the device path.
-	volDevPath, err := d.GetVolumeDiskPath(vol)
+	// Wait up to 30 seconds for the device to appear.
+	ctx, cancel := context.WithTimeout(d.state.ShutdownCtx, 30*time.Second)
+	defer cancel()
+
+	device, err := d.tryOpenVolumeDevice(ctx, d.dataset(vol, false))
 	if err != nil {
+		_ = d.setDatasetProperties(d.dataset(vol, false), "volmode=none")
 		return err
 	}
 
-	// Run the task.
-	taskErr := task(volDevPath, op)
+	// Run the task. The device stays open meanwhile, so that its path can't become another volume's.
+	taskErr := task(device.Name(), op)
+	_ = device.Close()
 
 	// Deactivate the volume.
 	_, err = d.deactivateVolume(vol)
