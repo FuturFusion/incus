@@ -1436,7 +1436,21 @@ func (d *common) deviceValidate(inst instance.Instance, deviceName string, oldCo
 		return nil, nil
 	}
 
+	if err == nil {
+		err = deviceCheckAddresses(dev)
+	}
+
 	return dev, err
+}
+
+// deviceCheckAddresses checks that no other device holds an address of the device. Its error counts as a validation failure.
+func deviceCheckAddresses(dev device.Device) error {
+	checker, ok := dev.(device.AddressChecker)
+	if !ok {
+		return nil
+	}
+
+	return checker.CheckAddresses()
 }
 
 // deviceAdd loads a new device and calls its Add() function.
@@ -1470,6 +1484,10 @@ func (d *common) devicesAdd(inst instance.Instance, instanceRunning bool, partia
 
 	for _, entry := range d.expandedDevices.Sorted() {
 		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, partialValidation)
+		if err == nil {
+			err = deviceCheckAddresses(dev)
+		}
+
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1672,6 +1690,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 	for _, entry := range addDevices.Sorted() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
 		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
+		if err == nil {
+			err = deviceCheckAddresses(dev)
+		}
+
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).
@@ -1745,6 +1767,10 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 	for _, entry := range updateDevices.Sorted() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
 		dev, err := d.deviceLoad(inst, entry.Name, entry.Config, false)
+		if err == nil {
+			err = deviceCheckAddresses(dev)
+		}
+
 		if err != nil {
 			if errors.Is(err, device.ErrUnsupportedDevType) {
 				continue // Skip unsupported device (allows for mixed instance type profiles).

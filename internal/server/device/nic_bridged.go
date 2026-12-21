@@ -52,6 +52,8 @@ type nicBridged struct {
 	deviceCommon
 
 	network network.Network // Populated in validateConfig().
+
+	incompleteEntry bool // Set in PreStartCheck() when our DHCP entry lacks a configured address.
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running. Returns true.
@@ -942,6 +944,19 @@ func (d *nicBridged) PreStartCheck() error {
 		return api.StatusErrorf(http.StatusServiceUnavailable, "Network %q unavailable on this server", d.network.Name())
 	}
 
+	// A detached NIC doesn't use its addresses.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil
+	}
+
+	// Another NIC may hold a configured address, such as after a move to this member.
+	incomplete, err := d.checkAllocatedAddress()
+	if err != nil {
+		return err
+	}
+
+	d.incompleteEntry = incomplete
+
 	return nil
 }
 
@@ -999,11 +1014,12 @@ func (d *nicBridged) Start() (*deviceConfig.RunConfig, error) {
 	networkVethFillFromVolatile(d.config, saveData)
 
 	// Rebuild dnsmasq config if parent is a managed bridge network using dnsmasq and static lease file is
-	// missing.
+	// missing, lacks a configured address or holds another MAC address (such as after a change of volatile.<nic>.hwaddr).
 	bridgeNet, ok := d.network.(bridgeNetwork)
 	if ok && d.network.IsManaged() && bridgeNet.UsesDNSMasq() {
-		deviceStaticFileName := dnsmasq.DHCPStaticAllocationPath(d.network.Name(), dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name()))
-		if !util.PathExists(deviceStaticFileName) {
+		entryMAC, _, _, _ := dnsmasq.DHCPStaticAllocation(d.network.Name(), dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name()))
+		ourMAC, _ := net.ParseMAC(d.config["hwaddr"])
+		if d.incompleteEntry || !bytes.Equal(entryMAC, ourMAC) {
 			err = d.rebuildDnsmasqEntry(nil)
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating DHCP static allocation: %w", err)
@@ -1418,25 +1434,18 @@ func (d *nicBridged) rebuildDnsmasqEntry(stoppedConfig deviceConfig.Device) erro
 		return dnsmasq.RemoveStaticEntry(d.config["parent"], d.inst.Project().Name, d.inst.Name(), d.Name())
 	}
 
-	ipv4Address := d.config["ipv4.address"]
-	ipv6Address := d.config["ipv6.address"]
-
-	// If address is set to none treat it the same as not being specified
-	if ipv4Address == "none" {
-		ipv4Address = ""
+	// If address is set to none treat it the same as not being specified.
+	// An in-instance (CIDR) address is configured inside the container, its entry only reserves it.
+	ipv4Address := ""
+	ipv4 := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	if ipv4 != nil {
+		ipv4Address = ipv4.String()
 	}
 
-	if ipv6Address == "none" {
-		ipv6Address = ""
-	}
-
-	// Static in-instance addresses (CIDR form) are configured inside the container, not via DHCP.
-	if strings.Contains(ipv4Address, "/") {
-		ipv4Address = ""
-	}
-
-	if strings.Contains(ipv6Address, "/") {
-		ipv6Address = ""
+	ipv6Address := ""
+	ipv6 := net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
+	if ipv6 != nil {
+		ipv6Address = ipv6.String()
 	}
 
 	// Preserve automatic allocations without restoring static addresses removed from a stopped NIC.
@@ -1470,6 +1479,126 @@ func (d *nicBridged) rebuildDnsmasqEntry(stoppedConfig deviceConfig.Device) erro
 	}
 
 	return nil
+}
+
+// CheckAddresses checks that no other NIC holds one of this NIC's configured addresses in its DHCP entry on this member,
+// such as an address that IP filtering allocated to it, which checkAddressConflict can't see.
+// Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
+func (d *nicBridged) CheckAddresses() error {
+	_, err := d.checkAllocatedAddress()
+
+	return err
+}
+
+// checkAllocatedAddress implements CheckAddresses. Also returns whether this NIC's own entry lacks a configured address.
+// Only then the other entries are read: for a new or changed address, or before the first start on this member.
+func (d *nicBridged) checkAllocatedAddress() (bool, error) {
+	bridgeNet, ok := d.network.(bridgeNetwork)
+	if !ok || !d.network.IsManaged() || !bridgeNet.UsesDNSMasq() {
+		return false, nil
+	}
+
+	ourIPv4 := net.ParseIP(nicAddressIP(d.config["ipv4.address"]))
+	ourIPv6 := net.ParseIP(nicAddressIP(d.config["ipv6.address"]))
+
+	ownEntry := dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), d.Name())
+	_, ownIPv4, ownIPv6, _ := dnsmasq.DHCPStaticAllocation(d.network.Name(), ownEntry)
+	if (ourIPv4 == nil || ourIPv4.Equal(ownIPv4.IP)) && (ourIPv6 == nil || ourIPv6.Equal(ownIPv6.IP)) {
+		return false, nil
+	}
+
+	// A rebuild of all entries removes them first.
+	dnsmasq.ConfigMutex.Lock()
+	defer dnsmasq.ConfigMutex.Unlock()
+
+	entries, err := os.ReadDir(internalUtil.VarPath("networks", d.network.Name(), "dnsmasq.hosts"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return true, err
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == ownEntry {
+			continue
+		}
+
+		_, entryIPv4, entryIPv6, err := dnsmasq.DHCPStaticAllocation(d.network.Name(), entry.Name())
+		if err != nil {
+			continue // An entry that can't be read, or was removed meanwhile, holds no address.
+		}
+
+		for family, address := range map[string]net.IP{"ipv4": entryIPv4.IP, "ipv6": entryIPv6.IP} {
+			if address == nil || (!address.Equal(ourIPv4) && !address.Equal(ourIPv6)) {
+				continue
+			}
+
+			other, err := d.isOtherNICEntry(entry.Name(), family)
+			if err != nil {
+				return true, err
+			}
+
+			if other {
+				return true, api.StatusErrorf(http.StatusConflict, "IP address %q already allocated to another NIC", address.String())
+			}
+		}
+	}
+
+	return true, nil
+}
+
+// isOtherNICEntry returns whether a DHCP entry holding one of this NIC's addresses belongs to another NIC that keeps it.
+func (d *nicBridged) isOtherNICEntry(entryName string, family string) (bool, error) {
+	// The other NICs of this instance follow its config, which checkAddressConflict checks: an update may move the address
+	// between them. Only an address that IP filtering allocated stays, while the NIC is on this network.
+	if strings.HasPrefix(entryName, dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), "")) {
+		for name, config := range d.inst.ExpandedDevices() {
+			if entryName == dnsmasq.StaticAllocationFileName(d.inst.Project().Name, d.inst.Name(), name) {
+				allocated := util.IsTrue(config["security."+family+"_filtering"]) && config[family+".address"] == ""
+
+				return allocated && slices.Contains([]string{config["network"], config["parent"]}, d.network.Name()), nil
+			}
+		}
+
+		return false, nil
+	}
+
+	// A move on this member briefly has two records of the instance. A project move keeps the name, a pool move the addresses.
+	mac, _ := net.ParseMAC(d.configOrVolatile("hwaddr"))
+	address := strings.ToLower(nicAddressIP(d.config[family+".address"]))
+
+	var candidateIDs []int
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		candidateIDs, err = tx.GetNICConflictCandidateIDs(ctx, d.inst.Location(), d.inst.Name(), mac.String(), []string{address})
+
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+
+	if len(candidateIDs) == 0 {
+		return true, nil
+	}
+
+	filters := make([]cluster.InstanceFilter, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		filters = append(filters, cluster.InstanceFilter{ID: &id})
+	}
+
+	other := true
+	err = network.UsedByInstanceDevices(d.state, api.ProjectDefaultName, d.network.Name(), "bridge", func(inst db.InstanceArgs, nicName string, _ map[string]string) error {
+		if nicName == d.Name() && instance.IsSameLogicalInstance(d.inst, &inst) && entryName == dnsmasq.StaticAllocationFileName(inst.Project, inst.Name, nicName) {
+			other = false
+		}
+
+		return nil
+	}, filters...)
+	if err != nil {
+		return false, err
+	}
+
+	return other, nil
 }
 
 // setupHostFilters applies any host side network filters.

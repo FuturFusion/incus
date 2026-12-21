@@ -82,6 +82,11 @@ type device interface {
 	validateConfig(instance.ConfigReader, bool) error
 }
 
+// AddressChecker checks, before a device's new config is applied, that no other device holds its addresses.
+type AddressChecker interface {
+	CheckAddresses() error
+}
+
 // NICState provides the ability to access NIC state.
 type NICState interface {
 	State() (*api.InstanceStateNetwork, error)

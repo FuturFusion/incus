@@ -481,6 +481,50 @@ func DefaultGatewaySubnetV4() (*net.IPNet, string, error) {
 	return subnet, ifaceName, nil
 }
 
+// RemoveDNSMasqStatic removes the DHCP host entries of the instance's NICs on this member and reloads dnsmasq where one
+// was removed, as when the instance has moved to another member.
+func RemoveDNSMasqStatic(inst instance.Instance) error {
+	dnsmasq.ConfigMutex.Lock()
+	defer dnsmasq.ConfigMutex.Unlock()
+
+	// Only a bridged NIC on a managed bridge has an entry, so any other NIC finds no file.
+	var errs []error
+	var reload []string
+	for deviceName, d := range inst.ExpandedDevices() {
+		networkName := d["parent"]
+		if d["network"] != "" {
+			networkName = d["network"]
+		}
+
+		if d["type"] != "nic" || networkName == "" {
+			continue
+		}
+
+		if !util.PathExists(dnsmasq.DHCPStaticAllocationPath(networkName, dnsmasq.StaticAllocationFileName(inst.Project().Name, inst.Name(), deviceName))) {
+			continue
+		}
+
+		err := dnsmasq.RemoveStaticEntry(networkName, inst.Project().Name, inst.Name(), deviceName)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		if !slices.Contains(reload, networkName) {
+			reload = append(reload, networkName)
+		}
+	}
+
+	for _, networkName := range reload {
+		err := dnsmasq.Kill(networkName, true)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
 // UpdateDNSMasqStatic rebuilds the DNSMasq static allocations.
 func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 	// We don't want to race with ourselves here.
@@ -513,6 +557,7 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 
 	// Build a list of dhcp host entries.
 	entries := map[string][][]string{}
+	allocations := map[string]string{} // Network and address that IP filtering allocated, and the entry holding it.
 	for _, inst := range insts {
 		// Go through all its devices (including profiles).
 		for deviceName, d := range inst.ExpandedDevices() {
@@ -542,10 +587,16 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 				continue
 			}
 
-			// Treat "none" and static in-instance (CIDR) addresses as not set for DHCP purposes.
+			// IP filtering allocates an address where none is configured.
+			allocatesIPv4 := util.IsTrue(d["security.ipv4_filtering"]) && d["ipv4.address"] == ""
+			allocatesIPv6 := util.IsTrue(d["security.ipv6_filtering"]) && d["ipv6.address"] == ""
+
+			// Treat "none" as not set. An in-instance (CIDR) address is configured inside the instance, its entry only reserves it.
 			for _, key := range []string{"ipv4.address", "ipv6.address"} {
-				if d[key] == "none" || strings.Contains(d[key], "/") {
-					d[key] = ""
+				address := net.ParseIP(nicAddressIP(d[key]))
+				d[key] = ""
+				if address != nil {
+					d[key] = address.String()
 				}
 			}
 
@@ -555,19 +606,21 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 				entries[d["parent"]] = [][]string{}
 			}
 
-			if (util.IsTrue(d["security.ipv4_filtering"]) && d["ipv4.address"] == "") || (util.IsTrue(d["security.ipv6_filtering"]) && d["ipv6.address"] == "") {
+			if allocatesIPv4 || allocatesIPv6 {
 				deviceStaticFileName := dnsmasq.StaticAllocationFileName(inst.Project().Name, inst.Name(), deviceName)
 				_, curIPv4, curIPv6, err := dnsmasq.DHCPStaticAllocation(d["parent"], deviceStaticFileName)
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
 
-				if d["ipv4.address"] == "" && curIPv4.IP != nil {
+				if allocatesIPv4 && curIPv4.IP != nil {
 					d["ipv4.address"] = curIPv4.IP.String()
+					allocations[d["parent"]+"/"+d["ipv4.address"]] = deviceStaticFileName
 				}
 
-				if d["ipv6.address"] == "" && curIPv6.IP != nil {
+				if allocatesIPv6 && curIPv6.IP != nil {
 					d["ipv6.address"] = curIPv6.IP.String()
+					allocations[d["parent"]+"/"+d["ipv6.address"]] = deviceStaticFileName
 				}
 			}
 
@@ -603,6 +656,17 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 			err = os.Remove(internalUtil.VarPath("networks", network, "dnsmasq.hosts", entry.Name()))
 			if err != nil {
 				return err
+			}
+		}
+
+		// An address that IP filtering allocated to a NIC stays with it when another NIC has it configured.
+		for _, entry := range entries {
+			for _, i := range []int{3, 4} {
+				holder := allocations[network+"/"+entry[i]]
+				if holder != "" && holder != dnsmasq.StaticAllocationFileName(entry[1], entry[2], entry[5]) {
+					logger.Warn("Leaving out a DHCP address allocated to another NIC", logger.Ctx{"network": network, "project": entry[1], "instance": entry[2], "device": entry[5], "address": entry[i]})
+					entry[i] = ""
+				}
 			}
 		}
 

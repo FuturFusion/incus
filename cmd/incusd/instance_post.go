@@ -23,6 +23,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v7/internal/server/network"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -1495,6 +1496,14 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// The instance now belongs to the target member, so restarting the source is no longer the right thing to do on failure.
 		nearLiveReverter.Success()
+
+		// The DHCP entries of its NICs don't belong here any more. A project change removes them with the source record below.
+		if req.Project == "" && sourceMemberInfo.Name == s.ServerName {
+			err = network.RemoveDNSMasqStatic(inst)
+			if err != nil {
+				logger.Warn("Failed removing DHCP entries on source member", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+			}
+		}
 
 		// A project change leaves a full instance record behind on the source member.
 		if req.Project != "" {
