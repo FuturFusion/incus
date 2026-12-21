@@ -434,13 +434,24 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 	reverter := revert.New()
 	defer reverter.Fail()
 
-	// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
-	releaseSource, err := reserveInstanceCopySource(s, opts.sourceInstance)
-	if err != nil {
-		return nil, err
-	}
+	sourceParentName, _, sourceIsSnapshot := api.GetParentAndSnapshotName(opts.sourceInstance.Name())
+	if opts.refresh && sourceIsSnapshot && sourceParentName == opts.targetInstance.Name && opts.sourceInstance.Project().Name == opts.targetInstance.Project {
+		// The refresh holds the instance below, so only lock its snapshot against its deletion, as a restore does.
+		snapOp, err := operationlock.Create(opts.targetInstance.Project, opts.sourceInstance.Name(), op, operationlock.ActionRestoreSource, false, false)
+		if err != nil {
+			return nil, fmt.Errorf("Snapshot %q can't be copied: %w", opts.sourceInstance.Name(), err)
+		}
 
-	defer releaseSource()
+		defer snapOp.Done(nil)
+	} else {
+		// Keep the source and its snapshots unchanged while they are read, as a backup does.
+		releaseSource, err := reserveInstanceCopySource(opts.sourceInstance)
+		if err != nil {
+			return nil, err
+		}
+
+		defer releaseSource()
+	}
 
 	if opts.refresh {
 		// Load the target instance.

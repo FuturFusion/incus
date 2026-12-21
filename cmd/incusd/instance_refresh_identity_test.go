@@ -366,14 +366,12 @@ func (s *containerTestSuite) TestRefreshNextToSource() {
 		}
 	})
 
-	s.Run("onto-itself", func() {
+	s.Run("from-own-snapshot", func() {
 		inst := s.refreshIdentityCreate("src-itself")
 		s.Require().NoError(inst.Snapshot("snap0", time.Time{}, false))
 		want := maps.Clone(s.refreshIdentityLoad(api.ProjectDefaultName, "src-itself").LocalConfig())
-		for _, source := range []string{"src-itself", "src-itself/snap0"} {
-			s.refreshIdentityRun(source, api.ProjectDefaultName, "src-itself", nil, false)
-			s.Equal(want, s.refreshIdentityLoad(api.ProjectDefaultName, "src-itself").LocalConfig(), source)
-		}
+		s.refreshIdentityRun("src-itself/snap0", api.ProjectDefaultName, "src-itself", nil, false)
+		s.Equal(want, s.refreshIdentityLoad(api.ProjectDefaultName, "src-itself").LocalConfig())
 	})
 }
 

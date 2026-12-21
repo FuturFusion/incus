@@ -104,7 +104,7 @@ var (
 	// snapshotPrunes counts the expired snapshot deletions in progress per instance, using the keys of instanceOperations.
 	snapshotPrunes = make(map[string]int)
 
-	// copySources counts the copies, moves and refreshes reading the instance's qcow2 layers, using the keys of instanceOperations.
+	// copySources counts the copies, moves and refreshes reading the instance, using the keys of instanceOperations.
 	copySources = make(map[string]int)
 )
 
@@ -273,7 +273,7 @@ func ReserveSnapshotRestore(projectName string, instanceName string) (func(), er
 		changeConflict{copySources, "being copied"})
 }
 
-// ReserveCopySource registers a copy, move or refresh that reads the instance's qcow2 layers and returns its release; refused while the instance's snapshots are deleted or restored, or while it is refreshed.
+// ReserveCopySource registers a copy, move or refresh that reads the instance and returns its release; refused while the instance's snapshots are deleted or restored, or while it is refreshed.
 // Moves, migrations and deletions of the instance are not checked: they keep its snapshots unchanged themselves, and their own transfer takes this reservation.
 func ReserveCopySource(projectName string, instanceName string) (func(), error) {
 	if projectName == "" || instanceName == "" {

@@ -959,6 +959,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		req.Source.Type = "copy"
 	}
 
+	// A snapshot has no snapshots itself, so a refresh from one keeps the volume's own snapshots instead of deleting them all.
+	if req.Source.Refresh && internalInstance.IsSnapshot(req.Source.Name) {
+		req.Source.VolumeOnly = true
+	}
+
 	// A cluster member only sends the dependent flag for a volume it moves along with its instance.
 	memberTransfer := req.Source.Type == "migration" && req.Source.Mode == "pull" && isClusterNotification(r)
 
@@ -1035,6 +1040,11 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		srcProjectName, srcPoolName, err = storageVolumeCopySourceCheck(s, r, projectName, poolName, req.Source)
 		if err != nil {
 			return response.SmartError(err)
+		}
+
+		// A refresh clears the volume it writes into before it reads its source.
+		if dbVolume != nil && srcProjectName == projectName && srcPoolName == poolName && req.Source.Name == req.Name {
+			return response.BadRequest(fmt.Errorf("Custom volume %q can't be refreshed from itself", req.Name))
 		}
 
 		// A volume or snapshot attached to an instance on another member may be locked by it, so copy it through that member, also when the client named a member.

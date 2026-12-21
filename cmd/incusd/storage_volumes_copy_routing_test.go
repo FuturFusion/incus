@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,6 +179,11 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			return err
 		}
 
+		_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, "free", "", db.StoragePoolVolumeTypeCustom, poolIDs["shared2"], nil, db.StoragePoolVolumeContentTypeFS, time.Now())
+		if err != nil {
+			return err
+		}
+
 		for _, name := range []string{"attached/snap0", "free/snap0", "local-attached/snap0"} {
 			_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, name, "", db.StoragePoolVolumeTypeCustom, poolIDs["shared"], nil, time.Now(), time.Time{})
 			if err != nil {
@@ -271,6 +277,7 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		destination string // The existing volume a refresh writes into, "existing" when empty.
 		mode        string
 		fromMember  bool // The request comes from another member, which routed it already.
+		withSnaps   bool // The request asks for the snapshots of the source too.
 		unavailable string
 		want        string
 		wantLoc     string
@@ -333,6 +340,20 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		{name: "refresh-attached-destination-from-member", source: "free", refresh: true, destination: "existing-attached", fromMember: true, want: "local"},
 		{name: "refresh-attached-destination-member-local-source", srcPool: "dirpool", source: "dirvol", refresh: true, destination: "existing-attached", want: "local"},
 		{name: "migration-refresh-member-local-destination-on-two-members", pool: "dirpool", sourceType: "migration", mode: "push", refresh: true, destination: "dup", want: "local"},
+
+		// A refresh from a snapshot, also from the volume's own, keeps the volume's snapshots on every route.
+		{name: "refresh-from-own-snapshot", source: "free/snap0", destination: "free", refresh: true, withSnaps: true, want: "local"},
+		{name: "refresh-from-snapshot-forward", source: "attached/snap0", refresh: true, withSnaps: true, want: "forward"},
+		{name: "refresh-with-snapshots-forward", refresh: true, withSnaps: true, want: "forward"},
+		{name: "migration-refresh-from-snapshot", source: "free/snap0", sourceType: "migration", mode: "push", refresh: true, destination: "existing-attached", withSnaps: true, want: "forward"},
+
+		// A refresh from itself is refused on every route, but a volume of the same name in another pool or in another member's own pool is another volume.
+		{name: "refresh-itself", source: "free", destination: "free", refresh: true, want: "itself"},
+		{name: "refresh-itself-other-member", source: "free", destination: "free", location: thirdName, refresh: true, want: "itself"},
+		{name: "refresh-itself-own-member", pool: "dirpool", srcPool: "dirpool", source: "dup", destination: "dup", location: localName, refresh: true, want: "itself"},
+		{name: "refresh-itself-attached", source: "attached", destination: "attached", refresh: true, want: "itself"},
+		{name: "refresh-namesake-other-pool", pool: "shared2", source: "free", destination: "free", refresh: true, want: "local"},
+		{name: "refresh-namesake-other-member", pool: "dirpool", srcPool: "dirpool", source: "dup", destination: "dup", location: memberName, refresh: true, want: "pull", wantLoc: memberName},
 	}
 
 	for _, tc := range cases {
@@ -393,7 +414,7 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 					Name:                source,
 					Pool:                srcPool,
 					Location:            tc.location,
-					VolumeOnly:          true,
+					VolumeOnly:          !tc.withSnaps,
 					Refresh:             tc.refresh,
 					RefreshExcludeOlder: tc.refresh,
 					Mode:                tc.mode,
@@ -457,6 +478,8 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				wantCode = http.StatusInternalServerError
 			case "notfound":
 				wantCode = http.StatusNotFound
+			case "itself":
+				wantCode = http.StatusBadRequest
 			}
 
 			require.Equal(wantCode, resp.Code())
@@ -476,6 +499,10 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			case "notfound":
 				require.Equal(http.StatusNotFound, recorder.Code)
 				require.Equal("Cluster member not found", result.Error)
+				require.Empty(requests)
+				return
+			case "itself":
+				require.Equal(fmt.Sprintf("Custom volume %q can't be refreshed from itself", payload.Name), result.Error)
 				require.Empty(requests)
 				return
 			}
@@ -498,6 +525,7 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				}
 
 				payload.Source.Location = ""
+				payload.Source.VolumeOnly = !tc.withSnaps || strings.Contains(source, "/")
 				require.Equal(payload, forwarded)
 			case "pull":
 				parent, snapshot, isSnapshot := api.GetParentAndSnapshotName(source)

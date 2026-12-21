@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net/http"
 	"sync"
 
@@ -9,12 +8,9 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
-	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/project"
-	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
-	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/shared/api"
 )
 
@@ -110,49 +106,17 @@ func reserveDependentVolumesChange(s *state.State, projectName string, instanceN
 	return reserveCustomVolumeChange(dependentVolumeKeys(inst)...)
 }
 
-// reserveInstanceCopySource reserves an instance, the parent of a snapshot, whose qcow2 layers a copy, move or refresh reads, with the qcow2 volumes among
-// the dependent volumes it copies, against deletions, renames and restores of their snapshots, and returns the release. Without qcow2 volumes nothing is reserved.
-func reserveInstanceCopySource(s *state.State, inst instance.Instance) (func(), error) {
-	if inst.Type() != instancetype.VM {
-		return func() {}, nil
-	}
-
-	// A snapshot has the root disk of its parent.
-	_, rootDisk, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
-	if err != nil {
-		return nil, err
-	}
-
-	projectName := inst.Project().Name
+// reserveInstanceCopySource reserves an instance, the parent of a snapshot, that a copy, move or refresh reads, with the dependent volumes it copies, against
+// restores, refreshes, deletions and renames of their snapshots, and returns the release.
+func reserveInstanceCopySource(inst instance.Instance) (func(), error) {
 	parentName, _, _ := api.GetParentAndSnapshotName(inst.Name())
-	qcow2, err := volumeUsesQcow2(s, rootDisk["pool"], projectName, db.StoragePoolVolumeTypeVM, parentName)
+	releaseInstance, err := operationlock.ReserveCopySource(inst.Project().Name, parentName)
 	if err != nil {
 		return nil, err
 	}
 
 	// A snapshot is copied with the dependent volumes it has itself.
-	var volumes []customVolumeSnapshotKey
-	for _, key := range dependentVolumeKeys(inst) {
-		qcow2Volume, err := volumeUsesQcow2(s, key.poolName, key.projectName, db.StoragePoolVolumeTypeCustom, key.volumeName)
-		if err != nil {
-			return nil, err
-		}
-
-		if qcow2Volume {
-			volumes = append(volumes, key)
-		}
-	}
-
-	if !qcow2 && len(volumes) == 0 {
-		return func() {}, nil
-	}
-
-	releaseInstance, err := operationlock.ReserveCopySource(projectName, parentName)
-	if err != nil {
-		return nil, err
-	}
-
-	releaseVolumes, err := reserveCustomVolumeCopy(volumes...)
+	releaseVolumes, err := reserveCustomVolumeCopy(dependentVolumeKeys(inst)...)
 	if err != nil {
 		releaseInstance()
 		return nil, err
@@ -170,29 +134,4 @@ func reserveCustomVolumeCopySource(projectName string, poolName string, volName 
 	parentName, _, _ := api.GetParentAndSnapshotName(volName)
 
 	return reserveCustomVolumeCopy(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: parentName})
-}
-
-// volumeUsesQcow2 returns whether the record of a volume says that it is a qcow2 volume.
-func volumeUsesQcow2(s *state.State, poolName string, projectName string, volType int, volName string) (bool, error) {
-	var vol *db.StorageVolume
-	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		poolID, err := tx.GetStoragePoolID(ctx, poolName)
-		if err != nil {
-			return err
-		}
-
-		vol, err = tx.GetStoragePoolVolume(ctx, poolID, projectName, volType, volName, true)
-		return err
-	})
-
-	// Without a record there is nothing to copy, and the copy reports that itself.
-	if response.IsNotFoundError(err) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, err
-	}
-
-	return vol.Config["block.type"] == storageDrivers.BlockVolumeTypeQcow2, nil
 }

@@ -783,8 +783,8 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 		resources["instances_snapshots"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", parentName, "snapshots", snapName)}
 
 		run := func(op *operations.Operation) error {
-			// Keep the snapshots unchanged while the qcow2 layers are sent, as a backup does.
-			release, err := reserveInstanceCopySource(s, snapInst)
+			// Keep the instance and its snapshots unchanged while the snapshot is sent, as a backup does.
+			release, err := reserveInstanceCopySource(snapInst)
 			if err != nil {
 				_ = ws.Cancel(op)
 				return err

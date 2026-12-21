@@ -985,6 +985,16 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 		return response.SmartError(err)
 	}
 
+	// A refresh clears the instance it writes into before it reads its source.
+	if req.Source.Refresh && source.Project().Name == targetProject && source.Name() == req.Name {
+		return response.BadRequest(fmt.Errorf("Instance %q can't be refreshed from itself", req.Name))
+	}
+
+	// A snapshot has no snapshots itself, so a refresh from one keeps the instance's own snapshots instead of deleting them all.
+	if req.Source.Refresh && source.IsSnapshot() {
+		req.Source.InstanceOnly = true
+	}
+
 	// An existing refresh target keeps its own devices, so the request's devices are put aside for it.
 	var (
 		refreshExisting bool
