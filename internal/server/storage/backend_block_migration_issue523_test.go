@@ -73,7 +73,7 @@ func (d *issue523Qcow2Driver) CreateVolume(vol drivers.Volume, _ *drivers.Volume
 	return drivers.Qcow2Create(d.imagePath(vol.Name()), "", size)
 }
 
-// CreateVolumeSnapshot moves the received head into its snapshot image.
+// CreateVolumeSnapshot moves the received head into its snapshot image and creates a new head on it.
 func (d *issue523Qcow2Driver) CreateVolumeSnapshot(vol drivers.Volume, _ *operations.Operation) error {
 	err := vol.EnsureMountPath(false)
 	if err != nil {
@@ -81,7 +81,12 @@ func (d *issue523Qcow2Driver) CreateVolumeSnapshot(vol drivers.Volume, _ *operat
 	}
 
 	parent, _, _ := api.GetParentAndSnapshotName(vol.Name())
-	return os.Rename(d.imagePath(parent), d.imagePath(vol.Name()))
+	err = os.Rename(d.imagePath(parent), d.imagePath(vol.Name()))
+	if err != nil {
+		return err
+	}
+
+	return drivers.Qcow2Create(d.imagePath(parent), d.imagePath(vol.Name()), 0)
 }
 
 // GetVolumeDiskPath returns the canonical image path.

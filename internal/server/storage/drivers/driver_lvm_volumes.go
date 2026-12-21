@@ -1328,6 +1328,17 @@ func (d *lvm) MountVolume(vol Volume, op *operations.Operation) error {
 
 	// Activate LVM volume if needed.
 	activated, err := d.activateVolume(vol)
+	if err != nil && d.clustered && IsQcow2Block(vol) && !vol.IsSnapshot() {
+		finished, finishErr := d.qcow2FinishSnapshot(vol)
+		if finishErr != nil {
+			return finishErr
+		}
+
+		if finished {
+			activated, err = d.activateVolume(vol)
+		}
+	}
+
 	if err != nil {
 		return err
 	}
@@ -1709,6 +1720,22 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 
 		defer releaseParent()
 
+		// The new head is complete before anything is renamed, so whenever incusd ends, the disk's name never belongs to a volume without an image or without its backing file.
+		newVolPath, err := d.qcow2PrepareHead(parentVol, snapVol)
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() { _ = d.removeLogicalVolume(newVolPath) })
+
+		// The mounts of the disk wait until a volume has its name again.
+		unlock, err := parentVol.MountLock()
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(func() { unlock() })
+
 		err = d.renameLogicalVolume(parentVolPath, snapVolPath)
 		if err != nil {
 			return fmt.Errorf("Error temporarily renaming original LVM logical volume: %w", err)
@@ -1735,22 +1762,14 @@ func (d *lvm) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 
 		defer releaseSnap()
 
-		err = d.createLogicalVolume(d.config["lvm.vg_name"], d.thinpoolName(), parentVol, d.usesThinpool())
+		err = d.renameLogicalVolume(newVolPath, parentVolPath)
 		if err != nil {
-			return fmt.Errorf("Error creating LVM logical volume: %w", err)
+			return fmt.Errorf("Error renaming new LVM logical volume: %w", err)
 		}
 
-		reverter.Add(func() {
-			releaseParent, err := d.acquireExclusive(parentVol)
-			if err != nil {
-				return
-			}
-
-			_ = d.removeLogicalVolume(parentVolPath)
-			releaseParent()
-		})
-
 		reverter.Success()
+		unlock()
+
 		return nil
 	}
 
@@ -2742,6 +2761,90 @@ func (d *lvm) qcow2TemporaryPath(vol Volume, name string) string {
 	return fmt.Sprintf("%s/%s", d.config["lvm.vg_name"], strings.Replace(d.lvmFullVolumeName(vol.volType, vol.contentType, name), "_", ".", 1))
 }
 
+// qcow2NewHeadPath returns where the new head of a qcow2 disk is prepared. Like the temporary path it's skipped by listings, but never holds data that could be needed.
+func (d *lvm) qcow2NewHeadPath(vol Volume) string {
+	return fmt.Sprintf("%s/%s", d.config["lvm.vg_name"], strings.Replace(d.lvmFullVolumeName(vol.volType, vol.contentType, vol.name), "_", "+", 1))
+}
+
+// qcow2PrepareHead creates the new head of a disk, which is backed by the snapshot the disk's volume is about to become, and returns its temporary path.
+func (d *lvm) qcow2PrepareHead(vol Volume, snapVol Volume) (string, error) {
+	volDevPath, err := d.lvmDevPath(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name))
+	if err != nil {
+		return "", err
+	}
+
+	imgInfo, err := Qcow2Info(volDevPath)
+	if err != nil {
+		return "", err
+	}
+
+	if imgInfo.Format != BlockVolumeTypeQcow2 {
+		return "", fmt.Errorf("Volume %q holds no qcow2 image", vol.name)
+	}
+
+	// The disk is in place, so a new head already there was left by a creation that ended before its renames.
+	newVolPath := d.qcow2NewHeadPath(vol)
+	_, err = d.qcow2RemoveLeftover(newVolPath)
+	if err != nil {
+		return "", err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	err = d.createNamedLogicalVolume(d.config["lvm.vg_name"], d.thinpoolName(), filepath.Base(newVolPath), vol, d.usesThinpool())
+	if err != nil {
+		return "", fmt.Errorf("Error creating LVM logical volume: %w", err)
+	}
+
+	reverter.Add(func() { _ = d.removeLogicalVolume(newVolPath) })
+
+	newVolDevPath, err := d.lvmDevPath(newVolPath)
+	if err != nil {
+		return "", err
+	}
+
+	snapVolDevPath, err := d.GetQcow2BackingFilePath(snapVol)
+	if err != nil {
+		return "", err
+	}
+
+	err = Qcow2CreateOverlay(newVolDevPath, snapVolDevPath, int64(imgInfo.VirtualSize))
+	if err != nil {
+		return "", err
+	}
+
+	reverter.Success()
+	return newVolPath, nil
+}
+
+// qcow2FinishSnapshot gives a disk that has no volume the new head left by a snapshot creation that ended between its renames, and returns whether it did. The disk's mount lock must be held.
+func (d *lvm) qcow2FinishSnapshot(vol Volume) (bool, error) {
+	// A disk moved aside by a snapshot deletion has another repair.
+	volPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
+	for _, path := range []string{volPath, d.qcow2TemporaryPath(vol, vol.name)} {
+		exists, err := d.logicalVolumeExists(path)
+		if err != nil || exists {
+			return false, err
+		}
+	}
+
+	newVolPath := d.qcow2NewHeadPath(vol)
+	exists, err := d.logicalVolumeExists(newVolPath)
+	if err != nil || !exists {
+		return false, err
+	}
+
+	err = d.renameLogicalVolume(newVolPath, volPath)
+	if err != nil {
+		return false, fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", newVolPath, volPath, err)
+	}
+
+	d.logger.Warn("Finished an interrupted qcow2 snapshot creation", logger.Ctx{"dev": volPath, "new": newVolPath})
+
+	return true, nil
+}
+
 // qcow2MoveAside renames a qcow2 volume to its temporary name, removing a leftover there, which only ever holds a replaced image.
 func (d *lvm) qcow2MoveAside(volPath string, tmpVolPath string) error {
 	renameErr := d.renameLogicalVolume(volPath, tmpVolPath)
@@ -2867,7 +2970,7 @@ func (d *lvm) Qcow2CleanupReplaced(vol Volume) {
 	}
 }
 
-// qcow2RemoveLeftover removes the replaced image an earlier deletion left under a temporary name, and returns whether there was one.
+// qcow2RemoveLeftover removes the volume an earlier deletion or creation left under a temporary name, and returns whether there was one.
 func (d *lvm) qcow2RemoveLeftover(tmpVolPath string) (bool, error) {
 	exists, err := d.logicalVolumeExists(tmpVolPath)
 	if err != nil {
@@ -2883,7 +2986,7 @@ func (d *lvm) qcow2RemoveLeftover(tmpVolPath string) (bool, error) {
 		return false, fmt.Errorf("Failed removing leftover LVM logical volume %q: %w", tmpVolPath, err)
 	}
 
-	d.logger.Warn("Removed leftover replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath})
+	d.logger.Warn("Removed leftover LVM logical volume", logger.Ctx{"dev": tmpVolPath})
 
 	return true, nil
 }

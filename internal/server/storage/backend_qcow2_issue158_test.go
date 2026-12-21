@@ -41,7 +41,7 @@ type issue158ChainDriver struct {
 	*qcow2ChainDriver
 }
 
-// CreateVolumeSnapshot gives the volume's image to the snapshot and the volume a new, empty one.
+// CreateVolumeSnapshot gives the volume's image to the snapshot and the volume a new one based on it.
 func (d *issue158ChainDriver) CreateVolumeSnapshot(snapVol drivers.Volume, op *operations.Operation) error {
 	d.trace("create " + snapVol.Name())
 
@@ -54,7 +54,7 @@ func (d *issue158ChainDriver) CreateVolumeSnapshot(snapVol drivers.Volume, op *o
 		return err
 	}
 
-	err = os.WriteFile(parentPath+".info", []byte("{}\n"), 0o600)
+	err = os.WriteFile(parentPath+".info", []byte(fmt.Sprintf(`{"backing-filename": %q}`+"\n", snapPath)), 0o600)
 	if err != nil {
 		return err
 	}
@@ -168,10 +168,7 @@ func TestIssue158OfflineSnapshotMovesBitmaps(t *testing.T) {
 		{Name: "b", Granularity: 65536, Flags: []string{"auto"}},
 	}
 
-	created := []string{
-		"create default_vol/snapnew",
-		"create -f qcow2 -o lazy_refcounts=on -b SNAP -F qcow2 HEAD",
-	}
+	created := []string{"create default_vol/snapnew"}
 
 	copies := []string{
 		"bitmap --add -g 65536 --merge b -b SNAP -F qcow2 -f qcow2 HEAD b",

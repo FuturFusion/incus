@@ -256,7 +256,7 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 			existingTemporary: true,
 			wantMarkers:       [3]string{"", "merged", ""},
 			wantModes:         [3][]string{{"ey"}, {"ey", "ey"}, nil},
-			wantWarning:       "Removed leftover replaced LVM logical volume",
+			wantWarning:       "Removed leftover LVM logical volume",
 		},
 		{
 			name:              "temporary_remove_refused",
@@ -393,7 +393,7 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 				require.Len(t, recorder.warnings, 1)
 				entry := recorder.warnings[0]
 				require.Contains(t, entry.msg, tt.wantWarning)
-				if tt.wantWarning != "Removed leftover replaced LVM logical volume" {
+				if tt.wantWarning != "Removed leftover LVM logical volume" {
 					require.NotNil(t, entry.ctx["err"])
 				}
 

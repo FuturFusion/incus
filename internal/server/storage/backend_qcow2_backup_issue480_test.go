@@ -42,6 +42,7 @@ type issue480Driver struct {
 	head     string
 	fault    string
 	fired    int
+	creating bool // A snapshot's volumes are renamed, but its creation still looks up the new head.
 	armed    bool
 	active   map[string]bool
 	volumes  map[string]drivers.Volume
@@ -77,7 +78,7 @@ func (d *issue480Driver) CreateVolume(vol drivers.Volume, _ *drivers.VolumeFille
 	return drivers.Qcow2Create(d.imagePath(vol.Name()), "", 16*1024*1024)
 }
 
-// CreateVolumeSnapshot renames the head image as lvmcluster renames its LV.
+// CreateVolumeSnapshot renames the head image as lvmcluster renames its LV, and creates a new head on it.
 func (d *issue480Driver) CreateVolumeSnapshot(vol drivers.Volume, _ *operations.Operation) error {
 	err := vol.EnsureMountPath(false)
 	if err != nil {
@@ -94,18 +95,20 @@ func (d *issue480Driver) CreateVolumeSnapshot(vol drivers.Volume, _ *operations.
 	d.active[parent] = false
 	d.active[vol.Name()] = true
 	d.events = append(d.events, "snapshot "+vol.Name())
-	return nil
+	d.creating = true
+	return drivers.Qcow2Create(d.imagePath(parent), d.imagePath(vol.Name()), 0)
 }
 
-// GetVolumeDiskPath arms final-release faults when both snapshots are mounted below a complete head, which the creation of a snapshot doesn't have yet.
+// GetVolumeDiskPath arms final-release faults when both snapshots are mounted below the head, except for the creation of a snapshot.
 func (d *issue480Driver) GetVolumeDiskPath(vol drivers.Volume) (string, error) {
 	if vol.Name() == d.head && (d.fault == "snapshot_unmount_error" || d.fault == "head_unmount_error") {
 		s0, haveS0 := d.volumes[d.head+"/s0"]
 		s1, haveS1 := d.volumes[d.head+"/s1"]
-		_, err := os.Stat(d.imagePath(d.head))
-		if err == nil && haveS0 && haveS1 && s0.MountInUse() && s1.MountInUse() {
+		if !d.creating && haveS0 && haveS1 && s0.MountInUse() && s1.MountInUse() {
 			d.armed = true
 		}
+
+		d.creating = false
 	}
 
 	return d.imagePath(vol.Name()), nil

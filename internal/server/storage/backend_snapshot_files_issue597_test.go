@@ -304,8 +304,12 @@ func (d *issue597Driver) GetQcow2BackingFilePath(vol drivers.Volume) (string, er
 	return path, os.WriteFile(path, nil, 0o600)
 }
 
-// GetVolumeDiskPath returns the same file.
+// GetVolumeDiskPath returns the same file, unless it's set to fail once.
 func (d *issue597Driver) GetVolumeDiskPath(vol drivers.Volume) (string, error) {
+	if os.Remove(filepath.Join(d.f.d.dir, "fail-path")) == nil {
+		return "", errors.New("Injected path failure")
+	}
+
 	if d.f.failPaths && vol.IsSnapshot() {
 		return "", errors.New("Failed to locate the device")
 	}
@@ -588,7 +592,7 @@ func TestIssue597ReaderDuringCreation(t *testing.T) {
 func TestIssue597ReaderOfFailedCreation(t *testing.T) {
 	failures := map[string]func(f *issue597Fixture) (restore func()){
 		"before_the_reference": func(f *issue597Fixture) func() {
-			flag := filepath.Join(f.d.dir, "fail-create")
+			flag := filepath.Join(f.d.dir, "fail-path")
 			_ = os.WriteFile(flag, nil, 0o600)
 
 			return func() { _ = os.Remove(flag) }

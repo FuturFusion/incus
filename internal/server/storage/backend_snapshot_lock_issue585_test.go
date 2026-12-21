@@ -56,7 +56,6 @@ case "$1 $*" in
 		printf '{"virtual-size": 67108864, "format": "qcow2", "backing-filename": "%s"}\n' "$backing"
 		;;
 	"create "*)
-		[ ! -e fail-create ] || exit 1
 		while IFS= read -r open; do
 			[ "$open" != "$layer" ] || exit 1
 		done < open
@@ -210,7 +209,7 @@ type issue585Driver struct {
 	f *issue585Fixture
 }
 
-// CreateVolumeSnapshot gives the head's volume the snapshot's name and creates a blank head, in the order of the LVM driver.
+// CreateVolumeSnapshot creates a new head and gives the head's volume the snapshot's name, in the order of the LVM driver.
 func (d *issue585Driver) CreateVolumeSnapshot(snapVol drivers.Volume, op *operations.Operation) error {
 	if snapVol.Config()["block.type"] != drivers.BlockVolumeTypeQcow2 {
 		return nil
@@ -223,8 +222,22 @@ func (d *issue585Driver) CreateVolumeSnapshot(snapVol drivers.Volume, op *operat
 		return errors.New("Failed to find logical volume")
 	}
 
+	snapPath, err := d.f.b.driver.GetQcow2BackingFilePath(snapVol)
+	if err != nil {
+		return err
+	}
+
+	newHead := strings.Replace(head, "_", "+", 1)
+	d.f.writeMarker(d.f.running.t, newHead, "blank")
+	err = drivers.Qcow2Create(filepath.Join(filepath.Dir(snapPath), newHead), snapPath, 0)
+	newLayer := d.f.marker(d.f.running.t, newHead)
+	d.f.writeMarker(d.f.running.t, newHead, "")
+	if err != nil {
+		return err
+	}
+
 	d.f.writeMarker(d.f.running.t, d.f.lvName(d.f.running.t, snapName), layer)
-	d.f.writeMarker(d.f.running.t, head, "blank")
+	d.f.writeMarker(d.f.running.t, head, newLayer)
 	d.f.hook(&d.f.onSwap)
 
 	return nil
@@ -265,8 +278,12 @@ func (d *issue585Driver) VolumeSnapshots(vol drivers.Volume, op *operations.Oper
 	return nil, nil
 }
 
-// GetVolumeDiskPath returns the path without resolving it.
+// GetVolumeDiskPath returns the path without resolving it, unless it's set to fail once.
 func (d *issue585Driver) GetVolumeDiskPath(vol drivers.Volume) (string, error) {
+	if os.Remove(filepath.Join(d.f.d.dir, "fail-path")) == nil {
+		return "", errors.New("Injected path failure")
+	}
+
 	return d.GetQcow2BackingFilePath(vol)
 }
 
@@ -604,7 +621,7 @@ func TestIssue585DeleteNeighbours(t *testing.T) {
 func TestIssue585RollbackExcludesDelete(t *testing.T) {
 	issue585Disks(t, func(t *testing.T, vm bool) {
 		f := issue585NewFixture(t, vm)
-		err := os.WriteFile(filepath.Join(f.d.dir, "fail-create"), nil, 0o600)
+		err := os.WriteFile(filepath.Join(f.d.dir, "fail-path"), nil, 0o600)
 		require.NoError(t, err)
 
 		var deletion *issue585Run

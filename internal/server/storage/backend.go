@@ -11356,24 +11356,9 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			return err
 		}
 
+		// CreateVolumeSnapshot already made the new head's image.
 		if running {
-			// Use the snapshot's virtual size as the new volume is still blank.
-			imgInfo, err := drivers.Qcow2Info(snapVolDevPath)
-			if err != nil {
-				return err
-			}
-
-			// A batched overlay records its backing file now, as there's no chance to do it once it's in use.
-			if batch != nil {
-				return drivers.Qcow2CreateOverlay(parentDiskPath, snapVolDevPath, int64(imgInfo.VirtualSize))
-			}
-
-			return drivers.Qcow2Create(parentDiskPath, "", int64(imgInfo.VirtualSize))
-		}
-
-		err = drivers.Qcow2Create(parentDiskPath, snapVolDevPath, 0)
-		if err != nil {
-			return err
+			return nil
 		}
 
 		// The new head takes over the disk's dirty bitmaps, as it does for a running instance.

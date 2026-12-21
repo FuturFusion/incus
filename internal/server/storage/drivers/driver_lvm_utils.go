@@ -589,14 +589,16 @@ func (d *lvm) volumeBackingSizeBytes(vol Volume, size string) (int64, error) {
 
 // createLogicalVolume creates a logical volume.
 func (d *lvm) createLogicalVolume(vgName, thinPoolName string, vol Volume, makeThinLv bool) error {
-	var err error
+	return d.createNamedLogicalVolume(vgName, thinPoolName, d.lvmFullVolumeName(vol.volType, vol.contentType, vol.name), vol, makeThinLv)
+}
 
+// createNamedLogicalVolume creates a logical volume for vol under the supplied name.
+func (d *lvm) createNamedLogicalVolume(vgName string, thinPoolName string, lvFullName string, vol Volume, makeThinLv bool) error {
 	lvSizeBytes, err := d.volumeBackingSizeBytes(vol, vol.ConfigSize())
 	if err != nil {
 		return err
 	}
 
-	lvFullName := d.lvmFullVolumeName(vol.volType, vol.contentType, vol.name)
 	err = lvmValidateName(vgName, lvFullName)
 	if err != nil {
 		return err
@@ -647,7 +649,7 @@ func (d *lvm) createLogicalVolume(vgName, thinPoolName string, vol Volume, makeT
 		return fmt.Errorf("Error creating LVM logical volume %q: %w", lvFullName, err)
 	}
 
-	volPath := d.lvmPath(vgName, vol.volType, vol.contentType, vol.name)
+	volPath := fmt.Sprintf("%s/%s", vgName, lvFullName)
 	volDevPath, err := d.lvmDevPath(volPath)
 	if err != nil {
 		return err

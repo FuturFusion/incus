@@ -76,7 +76,7 @@ func TestLVMQcow2CommitHead(t *testing.T) {
 			wantCommits:       []string{"head= temporary=head"},
 			wantMarkers:       [3]string{"", "snapshot", ""},
 			wantModes:         [3][]string{{"ey"}, {"ey", "ey"}, nil},
-			wantWarning:       "Removed leftover replaced LVM logical volume",
+			wantWarning:       "Removed leftover LVM logical volume",
 		},
 		{
 			name:              "leftover_remove_refused",
