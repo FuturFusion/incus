@@ -145,8 +145,8 @@ func TestIssue60MergeEphemeralSnapshotCommitBase(t *testing.T) {
 	}
 }
 
-// TestIssue60CommitRepairSkipsAmbiguousNames checks that ambiguous disk names skip repair but still allow commit attempts.
-func TestIssue60CommitRepairSkipsAmbiguousNames(t *testing.T) {
+// TestIssue60CommitRepairBesideOtherDiskNames checks that another disk named like a legacy layer of the root disk is no layer of it (issue 652).
+func TestIssue60CommitRepairBesideOtherDiskNames(t *testing.T) {
 	for _, otherDevice := range []string{"root_backing0", "root_overlay0"} {
 		t.Run(otherDevice, func(t *testing.T) {
 			bug107FakeQemuImg(t)
@@ -155,30 +155,24 @@ func TestIssue60CommitRepairSkipsAmbiguousNames(t *testing.T) {
 			root := d.blockNodeName("root")
 			other := d.blockNodeName(otherDevice)
 			overlay := ephemeralSnapshotName(root)
-			snapshotOnOther := otherDevice == "root_overlay0"
-
-			wantBase := root
-			wantChain := []string{other, root}
-			wantCommits := 3
-			wantCompletions := 0
-			if snapshotOnOther {
-				wantBase = other
-				wantChain = []string{root, other}
-				wantCommits = 1
-				wantCompletions = 1
-			}
-
-			chain := filterAndSortQcow2Blockdevs([]string{root, other}, root)
-			if !slices.Equal(chain, wantChain) {
-				t.Fatalf("Chain = %q, want %q", chain, wantChain)
-			}
 
 			model.mu.Lock()
 			rootNode := model.addDisk(root, "host_device")
-			rootNode.bitmap = !snapshotOnOther
-			rootNode.persistent = !snapshotOnOther
+			rootNode.bitmap = true
+			rootNode.persistent = true
+			protocol := rootNode.protocol
 			model.addDisk(other, "host_device")
 			model.mu.Unlock()
+
+			monitor, err := d.qmpConnect()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			chain, err := d.fetchBlockDeviceChain(monitor, root)
+			if err != nil || !slices.Equal(chain, []string{root}) {
+				t.Fatalf("Chain = %q (%v), want only %q", chain, err, root)
+			}
 
 			cleanup, err := d.createEphemeralSnapshot(root, 64*1024*1024, t.TempDir())
 			if err != nil {
@@ -187,41 +181,16 @@ func TestIssue60CommitRepairSkipsAmbiguousNames(t *testing.T) {
 
 			cleanup()
 
+			assertIssue60Commit(t, model, overlay, root, []map[string]any{bug107Options(root, protocol, "")}, "block-commit")
+
 			model.mu.Lock()
 			defer model.mu.Unlock()
 
-			reopens := bug107Commands(model.commands, "blockdev-reopen")
-			if len(reopens) != 0 {
-				t.Errorf("Reopens = %#v, want none for ambiguous names", reopens)
-			}
-
-			commits := bug107Commands(model.commands, "block-commit")
-			if len(commits) != wantCommits {
-				t.Errorf("Commits = %#v, want %d", commits, wantCommits)
-			}
-
-			for _, commit := range commits {
-				args := commit.Arguments
-				if args.Device != overlay || args.Top != "" || args.Base != wantBase {
-					t.Errorf("Commit = %#v, want device %q, empty top and base %q", args, overlay, wantBase)
+			for _, command := range model.commands {
+				args := command.Arguments
+				if args.Node == other || args.NodeName == other || args.Device == other || args.Base == other {
+					t.Errorf("%s changed the other disk's node: %#v", command.Execute, args)
 				}
-			}
-
-			completes := bug107Commands(model.commands, "job-complete")
-			if len(completes) != wantCompletions {
-				t.Errorf("Completions = %#v, want %d", completes, wantCompletions)
-			}
-
-			for _, complete := range completes {
-				if complete.Arguments.ID != overlay {
-					t.Errorf("Completed job = %q, want %q", complete.Arguments.ID, overlay)
-				}
-			}
-
-			_, retained := model.nodes[overlay]
-			wantRetained := !snapshotOnOther
-			if retained != wantRetained {
-				t.Errorf("Overlay retained = %t, want %t", retained, wantRetained)
 			}
 		})
 	}

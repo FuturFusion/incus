@@ -12,6 +12,8 @@ To show log output, pass the `--show-log` flag:
 
     incus console <instance_name> --show-log
 
+For a virtual machine, the log holds up to the most recent 1 MiB of console output since the VM started.
+
 You can also immediately attach to the console when you start your instance:
 
     incus start <instance_name> --console

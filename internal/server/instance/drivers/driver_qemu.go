@@ -11923,7 +11923,11 @@ func (d *qemu) planBitmapRepairs(monitor *qmp.Monitor, snapshotDisks []string) (
 
 		devNode := d.blockNodeName(linux.PathNameEncode(dev.Name))
 
-		blockDevs := filterAndSortQcow2Blockdevs(names, devNode)
+		blockDevs, err := d.qcow2Chain(monitor, names, devNode)
+		if err != nil {
+			return nil, err
+		}
+
 		if len(blockDevs) == 0 {
 			continue
 		}
@@ -11998,7 +12002,11 @@ func (d *qemu) prepareMigrationBitmaps(monitor *qmp.Monitor) (map[string][]qmp.B
 
 	tops := []migrationTop{}
 	for _, diskNode := range d.diskBlockNodes() {
-		blockDevs := filterAndSortQcow2Blockdevs(names, diskNode)
+		blockDevs, err := d.qcow2Chain(monitor, names, diskNode)
+		if err != nil {
+			return nil, err
+		}
+
 		if len(blockDevs) == 0 {
 			continue
 		}
@@ -15927,7 +15935,7 @@ func (d *qemu) postCPUHotplug(monitor *qmp.Monitor) error {
 	return nil
 }
 
-// ConsoleLog returns all output sent to the instance's console's ring buffer since startup.
+// ConsoleLog returns the newest output sent to the instance's console's ring buffer since startup, see qemuConsoleLogMax.
 func (d *qemu) ConsoleLog() (string, error) {
 	// Setup a new operation, retrying if a concurrent retrieval just completed.
 	var op *operationlock.InstanceOperation
@@ -15964,28 +15972,100 @@ func (d *qemu) ConsoleLog() (string, error) {
 	// If we got data back, append it to the log file for this instance.
 	// Reading it emptied the ring buffer, so what can't be saved is at least returned.
 	path := d.ConsoleBufferLogPath()
+	saved := 0
+	appended := true
 	if logString != "" {
 		logFile, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 		if err == nil {
 			defer logger.WarnOnError(logFile.Close, "Failed to close log file")
 
-			var saved int
 			saved, err = logFile.WriteString(logString)
 			logString = logString[saved:]
 		}
 
 		if err != nil {
+			appended = false
 			d.logger.Warn("Failed saving console log", logger.Ctx{"path": path, "err": err})
 		}
 	}
 
-	// Read and return the complete log for this instance, there may be no file yet, such as right at VM creation.
-	fullLog, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// Read and return the log for this instance, there may be no file yet, such as right at VM creation.
+	fullLog, err := d.readConsoleLog(path, saved, appended)
+	if err != nil {
 		return "", err
 	}
 
-	return string(fullLog) + logString, nil
+	return fullLog + logString, nil
+}
+
+// qemuConsoleLogMax bounds the console output a running VM keeps in its log file, as large as the console's ring buffer.
+const qemuConsoleLogMax = 1024 * 1024
+
+// readConsoleLog returns the console output of the log file. Past qemuConsoleLogMax it cuts the file down to the output this call
+// saved, up to the bound, or to the newest half of the bound if more, so that later reads don't rewrite it each time. A file this
+// call couldn't append to isn't rewritten.
+func (d *qemu) readConsoleLog(path string, saved int, appended bool) (string, error) {
+	logFile, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+
+		return "", err
+	}
+
+	defer func() { _ = logFile.Close() }()
+
+	info, err := logFile.Stat()
+	if err != nil {
+		return "", err
+	}
+
+	if info.Size() <= qemuConsoleLogMax {
+		// Some files report no size and still have content.
+		text, err := io.ReadAll(io.LimitReader(logFile, qemuConsoleLogMax))
+		if err != nil {
+			return "", err
+		}
+
+		return string(text), nil
+	}
+
+	fresh := int64(min(saved, qemuConsoleLogMax))
+	keep := max(qemuConsoleLogMax/2, fresh)
+	text := make([]byte, keep)
+	_, err = logFile.ReadAt(text, info.Size()-keep)
+	if err != nil {
+		return "", err
+	}
+
+	// Start at a line, but never cut into what this call saved.
+	cut := bytes.IndexByte(text[:keep-fresh], '\n')
+	if cut >= 0 && cut+1 < len(text) {
+		text = text[cut+1:]
+	}
+
+	// Only a regular file is replaced, not a link in its place. A link at the temporary path isn't followed, and removed.
+	linkInfo, err := os.Lstat(path)
+	if appended && err == nil && linkInfo.Mode().IsRegular() {
+		var tmpFile *os.File
+		tmpFile, err = os.OpenFile(path+".tmp", os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+		if err == nil {
+			_, err = tmpFile.Write(text)
+			err = errors.Join(err, tmpFile.Close())
+		}
+
+		if err == nil {
+			err = os.Rename(path+".tmp", path)
+		}
+
+		if err != nil {
+			_ = os.Remove(path + ".tmp")
+			d.logger.Warn("Failed shortening console log", logger.Ctx{"path": path, "err": err})
+		}
+	}
+
+	return string(text), nil
 }
 
 // consoleSwapRBWithSocket swaps the qemu backend for the instance's console to a unix socket.
@@ -16155,6 +16235,10 @@ func (d *qemu) attachQcow2Overlay(monitor *qmp.Monitor, devPath string, devNode 
 	blockDevs, err := d.fetchBlockDeviceChain(monitor, devNode)
 	if err != nil {
 		return "", "", nil, err
+	}
+
+	if len(blockDevs) == 0 {
+		return "", "", nil, fmt.Errorf("No block device found for disk %q", devNode)
 	}
 
 	// Fetch the current maximum overlay index.
@@ -16397,7 +16481,46 @@ func (d *qemu) fetchBlockDeviceChain(m *qmp.Monitor, blockDevName string) ([]str
 		return nil, fmt.Errorf("Failed fetching block nodes names: %w", err)
 	}
 
-	return filterAndSortQcow2Blockdevs(blockdevNames, blockDevName), nil
+	return d.qcow2Chain(m, blockdevNames, blockDevName)
+}
+
+// qcow2Chain selects a disk's qcow2 block nodes and sorts them. An older layer name can be the node of another of the instance's
+// disks, so such a node only counts when QEMU links it by backings to one of this disk's own nodes. Before QEMU 10.1, which reports
+// no links, such a node never counts, also when it is a layer of this disk.
+func (d *qemu) qcow2Chain(monitor *qmp.Monitor, names []string, diskNode string) ([]string, error) {
+	chain := filterAndSortQcow2Blockdevs(names, diskNode)
+
+	// Only the older layer names can be another disk's node.
+	if !slices.ContainsFunc(chain, func(name string) bool { return strings.HasPrefix(name, diskNode+"_") }) {
+		return chain, nil
+	}
+
+	otherDisks := d.diskBlockNodes()
+	keep := map[string]bool{}
+	for _, name := range chain {
+		keep[name] = name == diskNode || !slices.Contains(otherDisks, name)
+	}
+
+	if !slices.ContainsFunc(chain, func(name string) bool { return !keep[name] }) {
+		return chain, nil
+	}
+
+	backings, err := monitor.BlockNodeBackings()
+	if err != nil {
+		return nil, fmt.Errorf("Failed fetching block node backings: %w", err)
+	}
+
+	for linked := true; linked; {
+		linked = false
+		for _, name := range chain {
+			if !keep[name] && slices.ContainsFunc(chain, func(node string) bool { return keep[node] && (backings[node] == name || backings[name] == node) }) {
+				keep[name] = true
+				linked = true
+			}
+		}
+	}
+
+	return slices.DeleteFunc(chain, func(name string) bool { return !keep[name] }), nil
 }
 
 // qcow2ReopenOptions returns the options reopening a qcow2 block node read-write as it was added, keeping its children.
@@ -16694,6 +16817,73 @@ func (d *qemu) completedMerge(monitor *qmp.Monitor, blockDevs []string) (string,
 	}
 
 	return "", nil
+}
+
+// qemuMergeOutcomeRetry spaces the questions to a silent QEMU about the outcome of a merge, and qemuMergeOutcomeReconnect the
+// attempts to connect to it again, which hold the lock of every instance's monitor while they wait.
+var (
+	qemuMergeOutcomeRetry     = 5 * time.Second
+	qemuMergeOutcomeReconnect = 30 * time.Second
+)
+
+// awaitMergeOutcome returns the layer a merge of the disk's top moved the guest to, see completedMerge, once QEMU said that the merge
+// job ended, and the monitor it asked through. It asks again for as long as QEMU's process lives without a usable answer, as QEMU
+// still carries out a merge it was told to complete when it answers again.
+func (d *qemu) awaitMergeOutcome(jobID string, blockDevs []string) (string, *qmp.Monitor, error) {
+	// Only the pid file names QEMU's own process, a search like pidWait's could find an imitation and never end.
+	// A pid file that can't be read tells nothing.
+	gone := func() bool {
+		pid, err := d.pid()
+		return pid == 0 || errors.Is(err, errQemuPIDMismatch)
+	}
+
+	warned := false
+	for {
+		pause := qemuMergeOutcomeRetry
+
+		// A long silence can cost the connection, so ask through the current one.
+		monitor, err := d.qmpConnect()
+		if err == nil {
+			var jobs []qmp.BlockJob
+			jobs, err = monitor.QueryBlockJobs()
+			if err == nil {
+				i := slices.IndexFunc(jobs, func(job qmp.BlockJob) bool { return job.ID == jobID })
+				if i >= 0 {
+					// End the job, or collect it once it concluded.
+					_ = monitor.BlockJobCancelWait(jobID)
+				}
+
+				// A concluded job can't move the guest anymore, a running one is looked at again.
+				if i < 0 || jobs[i].Status == "concluded" {
+					var mergedInto string
+					mergedInto, err = d.completedMerge(monitor, blockDevs)
+					if err == nil {
+						return mergedInto, monitor, nil
+					}
+				}
+			}
+		} else {
+			pause = qemuMergeOutcomeReconnect
+		}
+
+		// QEMU can't complete the merge anymore once its process is gone.
+		if err != nil && !errors.Is(err, qmp.ErrMonitorTimeout) && gone() {
+			return "", nil, err
+		}
+
+		if !warned {
+			warned = true
+			d.logger.Warn("Waiting for a silent QEMU to tell whether the merge of a deleted snapshot completed", logger.Ctx{"node": jobID, "err": err})
+		}
+
+		// QEMU's end also ends the pause, as the next start needs the disk's volume back under its name.
+		for end := time.Now().Add(pause); time.Now().Before(end); {
+			time.Sleep(250 * time.Millisecond)
+			if gone() {
+				break
+			}
+		}
+	}
 }
 
 // settleLeftMerge ends a merge of a disk's layers that an earlier snapshot deletion gave up on, as QEMU refuses to change the disk until then.
@@ -17080,7 +17270,19 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 			}
 
 			// The guest has left the top if the merge completed after all, so only the cleanup is left then.
-			mergedInto, errCompleted := d.completedMerge(monitor, blockDevs)
+			// A silent QEMU still completes a merge of the newest layer that it was told to complete, so that one waits for its answer.
+			var mergedInto string
+			var errCompleted error
+			if active {
+				var current *qmp.Monitor
+				mergedInto, current, errCompleted = d.awaitMergeOutcome(rootDevName, blockDevs)
+				if current != nil {
+					monitor = current
+				}
+			} else {
+				mergedInto, errCompleted = d.completedMerge(monitor, blockDevs)
+			}
+
 			if errCompleted != nil || !active || mergedInto != snapDevName {
 				d.removeBitmaps(monitor, snapDevName, carried)
 				return err
@@ -17710,7 +17912,12 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		nodeName := d.blockNodeName(linux.PathNameEncode(devName))
 
 		// A snapshot delete may have removed the node named after the disk, so look for its whole chain.
-		if len(filterAndSortQcow2Blockdevs(namedNodes, nodeName)) == 0 {
+		chain, err := d.qcow2Chain(monitor, namedNodes, nodeName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if len(chain) == 0 {
 			// The root disk is always attached, so the export must not go on without it.
 			if devName == rootDiskName {
 				return nil, nil, fmt.Errorf("No block device found for root disk %q", devName)
