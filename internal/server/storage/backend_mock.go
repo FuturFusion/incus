@@ -237,6 +237,11 @@ func (b *mockBackend) UnmountInstance(inst instance.Instance, op *operations.Ope
 	return nil
 }
 
+// RegisterInstanceMount takes the references of a running instance's volumes again.
+func (b *mockBackend) RegisterInstanceMount(inst instance.Instance) error {
+	return nil
+}
+
 // MountInstanceFiles mounts an instance volume for access to its files.
 func (b *mockBackend) MountInstanceFiles(inst instance.Instance, op *operations.Operation) (func() error, error) {
 	return func() error { return nil }, nil

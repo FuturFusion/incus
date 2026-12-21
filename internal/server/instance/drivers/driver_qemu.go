@@ -16718,6 +16718,240 @@ func (d *qemu) settleLeftMerge(monitor *qmp.Monitor, diskNode string, blockDevs 
 	return d.completedMerge(monitor, blockDevs)
 }
 
+// qcow2LeftMergeDecision tells from a disk's settled layers, oldest first, whether a left merge switched and which old top to remove.
+func qcow2LeftMergeDecision(nodes []string, inserted []string, backings map[string]string, index int, count int) (bool, string, error) {
+	unknown := errors.New("Can't tell from the disk's layers whether the snapshot merge switched")
+	if index < 0 || index >= count || (len(nodes) != count && len(nodes) != count+1) {
+		return false, "", unknown
+	}
+
+	base := nodes[index]
+	guest := ""
+	for i, node := range nodes {
+		if node == "" || slices.Contains(nodes[:i], node) {
+			return false, "", unknown
+		}
+
+		if slices.Contains(inserted, node) {
+			if guest != "" {
+				return false, "", unknown
+			}
+
+			guest = node
+		}
+
+		// Above an intermediate base every layer must show its backing, and only the one above the child can bypass it.
+		backing := backings[node]
+		if index < count-1 && i > index && backing == "" {
+			return false, "", unknown
+		}
+
+		if backing != "" && (i == 0 || backing != nodes[i-1]) {
+			if len(nodes) != count+1 || i != index+2 || backing != base {
+				return false, "", unknown
+			}
+		}
+	}
+
+	if index == count-1 {
+		if len(nodes) == count {
+			if guest != base {
+				return false, "", unknown
+			}
+
+			return true, "", nil
+		}
+
+		// The guest went over to the merged layer before the old top was removed, or not at all.
+		child := nodes[index+1]
+		switch guest {
+		case child:
+			return false, "", nil
+		case base:
+			return true, child, nil
+		default:
+			return false, "", unknown
+		}
+	}
+
+	if guest != nodes[len(nodes)-1] || backings[nodes[index+1]] != base {
+		return false, "", unknown
+	}
+
+	if len(nodes) == count {
+		return true, "", nil
+	}
+
+	// Unswitched, or switched with the old layer still named, which the repeated deletion completes.
+	nextBacking := backings[nodes[index+2]]
+	if nextBacking != base && nextBacking != nodes[index+1] {
+		return false, "", unknown
+	}
+
+	return false, "", nil
+}
+
+// qcow2MergeNodes returns a disk's named layers, refusing legacy names another disk or another layer can also have.
+func (d *qemu) qcow2MergeNodes(monitor *qmp.Monitor, disk string) ([]string, error) {
+	nodes, err := d.fetchBlockDeviceChain(monitor, disk)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("No block device found for disk %q", disk)
+	}
+
+	disks := d.diskBlockNodes()
+	var previous *qcow2BlockdevInfo
+	for _, node := range nodes {
+		if node != disk && slices.Contains(disks, node) {
+			return nil, fmt.Errorf("Block node %q belongs to another disk", node)
+		}
+
+		info, ok := classifyQcow2Blockdev(node, disk)
+		if !ok || (previous != nil && previous.kind == info.kind && previous.index == info.index) {
+			return nil, fmt.Errorf("Ambiguous block node %q for disk %q", node, disk)
+		}
+
+		previous = info
+	}
+
+	return nodes, nil
+}
+
+// cancelMovedMerge cancels the commit job left on a disk and waits a limited time for it to end, within the caller's lock.
+func (d *qemu) cancelMovedMerge(monitor *qmp.Monitor, id string) error {
+	err := monitor.BlockJobCancel(id)
+	if err != nil {
+		d.logger.Warn("Failed cancelling the merge of an earlier snapshot deletion", logger.Ctx{"node": id, "err": err})
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		jobs, err := monitor.QueryBlockJobs()
+		if err != nil {
+			return err
+		}
+
+		i := slices.IndexFunc(jobs, func(job qmp.BlockJob) bool { return job.ID == id })
+		if i < 0 {
+			return nil
+		}
+
+		if jobs[i].Type != "commit" {
+			return fmt.Errorf("Unexpected block job %q during snapshot merge", id)
+		}
+
+		// A concluded job keeps its layers in use until it's dismissed, which QEMU does at once.
+		if jobs[i].Status == "concluded" {
+			return monitor.Run("job-dismiss", map[string]string{"id": id}, nil)
+		}
+	}
+
+	return fmt.Errorf("Block job %q didn't end", id)
+}
+
+// settleMovedMerge ends the commit job an interrupted deletion left on a disk and checks that no job is left on it.
+func (d *qemu) settleMovedMerge(monitor *qmp.Monitor, disk string, nodes []string) error {
+	jobs, err := monitor.QueryBlockJobs()
+	if err != nil {
+		return err
+	}
+
+	for _, job := range jobs {
+		if !slices.Contains(nodes, job.ID) {
+			continue
+		}
+
+		if job.ID != nodes[len(nodes)-1] || job.Type != "commit" {
+			return fmt.Errorf("Unexpected block job %q on disk %q", job.ID, disk)
+		}
+
+		err = d.cancelMovedMerge(monitor, job.ID)
+		if err != nil {
+			return err
+		}
+
+		d.logger.Warn("Ended the merge an interrupted snapshot deletion left, the deletion has to be repeated", logger.Ctx{"node": job.ID, "status": job.Status})
+	}
+
+	jobs, err = monitor.QueryBlockJobs()
+	if err != nil {
+		return err
+	}
+
+	for _, job := range jobs {
+		if slices.Contains(nodes, job.ID) {
+			return fmt.Errorf("Block job %q didn't end", job.ID)
+		}
+	}
+
+	return nil
+}
+
+// Qcow2LeftMergeSwitched ends a disk's left merge and tells whether it switched, the caller holds the volume's snapshot lock.
+func (d *qemu) Qcow2LeftMergeSwitched(devName string, snapshotIndex int, snapshotCount int) (bool, error) {
+	monitor, err := d.qmpConnect()
+	if err != nil {
+		return false, err
+	}
+
+	// A temporary migration snapshot keeps guest writes on a layer of its own.
+	retained, err := d.retainedEphemeralSnapshots(monitor)
+	if err != nil {
+		return false, err
+	}
+
+	if len(retained) > 0 {
+		return false, errors.New("Temporary migration snapshots are still in use")
+	}
+
+	disk := d.blockNodeName(linux.PathNameEncode(devName))
+	nodes, err := d.qcow2MergeNodes(monitor, disk)
+	if err != nil {
+		return false, err
+	}
+
+	err = d.settleMovedMerge(monitor, disk, nodes)
+	if err != nil {
+		return false, err
+	}
+
+	// Ending the merge can race its switch, so the layers are read again.
+	nodes, err = d.qcow2MergeNodes(monitor, disk)
+	if err != nil {
+		return false, err
+	}
+
+	inserted, err := monitor.QueryBlockNodes()
+	if err != nil {
+		return false, err
+	}
+
+	backings, err := monitor.BlockNodeBackings()
+	if err != nil {
+		return false, err
+	}
+
+	finish, retire, err := qcow2LeftMergeDecision(nodes, inserted, backings, snapshotIndex, snapshotCount)
+	if err != nil || retire == "" {
+		return finish, err
+	}
+
+	// The guest left the old top, which the interrupted deletion didn't get to remove.
+	err = monitor.RemoveBlockDevice(retire)
+	if err != nil {
+		d.logger.Warn("Failed removing merged block device", logger.Ctx{"node": retire, "err": err})
+	}
+
+	err = monitor.RemoveFDFromFDSet(retire)
+	if err != nil {
+		d.logger.Warn("Failed removing file descriptor of merged block device", logger.Ctx{"node": retire, "err": err})
+	}
+
+	return finish, nil
+}
+
 // endLeftMerges ends the snapshot merges the previous daemon left unfinished, as nobody waits for them anymore.
 func (d *qemu) endLeftMerges(monitor *qmp.Monitor) {
 	ended := make(chan struct{})

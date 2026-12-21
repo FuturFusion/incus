@@ -2761,6 +2761,59 @@ func (d *lvm) qcow2MoveAside(volPath string, tmpVolPath string) error {
 	return d.renameLogicalVolume(volPath, tmpVolPath)
 }
 
+// Qcow2RepairMovedAside puts back a qcow2 volume left under its temporary name, or lets the merged snapshot take its name if decide says so.
+func (d *lvm) Qcow2RepairMovedAside(vol Volume, mergedName string, decide func() (bool, error)) (bool, error) {
+	vgName := d.config["lvm.vg_name"]
+	volPath := d.lvmPath(vgName, vol.volType, vol.contentType, vol.name)
+	mergedVolPath := d.lvmPath(vgName, vol.volType, vol.contentType, mergedName)
+	tmpVolPath := d.qcow2TemporaryPath(vol, vol.name)
+
+	exists, err := d.logicalVolumeExists(tmpVolPath)
+	if err != nil {
+		return false, err
+	}
+
+	if !exists {
+		return false, nil
+	}
+
+	finish, err := decide()
+	if err != nil {
+		return false, fmt.Errorf("Kept LVM logical volumes %q and %q: %w", tmpVolPath, mergedVolPath, err)
+	}
+
+	if !finish {
+		err = d.renameLogicalVolume(tmpVolPath, volPath)
+		if err != nil {
+			return false, fmt.Errorf("Failed putting back LVM logical volume %q: %w", tmpVolPath, err)
+		}
+
+		d.logger.Warn("Put back qcow2 LVM logical volume left aside by an interrupted snapshot deletion", logger.Ctx{"dev": volPath, "replaced": tmpVolPath})
+		return true, nil
+	}
+
+	err = d.renameLogicalVolume(mergedVolPath, volPath)
+	if err != nil {
+		return false, fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", mergedVolPath, volPath, err)
+	}
+
+	d.logger.Warn("Gave the merged qcow2 LVM logical volume the name an interrupted snapshot deletion left missing", logger.Ctx{"dev": volPath, "merged": mergedVolPath, "replaced": tmpVolPath})
+
+	// The replaced volume only goes once nothing holds it anymore, the next commit removes a leftover.
+	open, err := d.logicalVolumeOpen(tmpVolPath)
+	if err != nil || open {
+		d.logger.Warn("Kept replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "open": open, "err": err})
+		return true, nil
+	}
+
+	err = d.removeLogicalVolume(tmpVolPath)
+	if err != nil {
+		d.logger.Warn("Failed removing replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
+	}
+
+	return true, nil
+}
+
 // qcow2RemoveLeftover removes the replaced image an earlier deletion left under a temporary name, and returns whether there was one.
 func (d *lvm) qcow2RemoveLeftover(tmpVolPath string) (bool, error) {
 	exists, err := d.logicalVolumeExists(tmpVolPath)

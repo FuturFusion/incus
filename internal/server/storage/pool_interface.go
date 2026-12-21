@@ -83,6 +83,7 @@ type Pool interface {
 	SetInstanceQuota(inst instance.Instance, size string, vmStateSize string, op *operations.Operation) error
 
 	MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error)
+	RegisterInstanceMount(inst instance.Instance) error
 	UnmountInstance(inst instance.Instance, op *operations.Operation) error
 	MountInstanceFiles(inst instance.Instance, op *operations.Operation) (func() error, error)
 	SetInstanceAccessMode(inst instance.Instance, mode drivers.VolumeAccessMode, op *operations.Operation) error

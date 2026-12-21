@@ -119,6 +119,9 @@ type Driver interface {
 	// The commit calls moveAside with all data copied and before it switches, as no name may refer to an outdated image after that.
 	Qcow2CommitHead(snapVol Volume, headName string, commit func(moveAside func() error) error) error
 
+	// Qcow2RepairMovedAside asks decide only once a volume is found under its temporary name, and says whether it renamed one.
+	Qcow2RepairMovedAside(vol Volume, mergedName string, decide func() (bool, error)) (bool, error)
+
 	// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
 	AcquireVolumeExclusive(vol Volume) (func(), error)
 

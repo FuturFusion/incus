@@ -1114,8 +1114,8 @@ func (d *disk) Register() error {
 			return err
 		}
 
-		// Try to mount the volume that should already be mounted to reinitialize the ref counter.
-		_, err = pool.MountInstance(d.inst, nil)
+		// Count the mounts of the volume, which is already mounted, again to reinitialize the ref counter.
+		err = pool.RegisterInstanceMount(d.inst)
 		if err != nil {
 			return err
 		}

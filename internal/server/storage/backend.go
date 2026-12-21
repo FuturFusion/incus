@@ -4166,6 +4166,16 @@ func (b *backend) SetInstanceQuota(inst instance.Instance, size string, vmStateS
 
 // mountInstanceVolume mounts the instance's own volume and returns it.
 func (b *backend) mountInstanceVolume(inst instance.Instance, op *operations.Operation) (drivers.Volume, error) {
+	vol, err := b.prepareInstanceMount(inst, op)
+	if err != nil {
+		return vol, err
+	}
+
+	return vol, b.driver.MountVolume(vol, op)
+}
+
+// prepareInstanceMount returns the instance's root volume, checked and ready to be mounted.
+func (b *backend) prepareInstanceMount(inst instance.Instance, op *operations.Operation) (drivers.Volume, error) {
 	var vol drivers.Volume
 
 	err := b.isStatusReady()
@@ -4209,7 +4219,7 @@ func (b *backend) mountInstanceVolume(inst instance.Instance, op *operations.Ope
 		vol = b.GetVolume(volType, contentType, volStorageName, nil)
 	}
 
-	return vol, b.driver.MountVolume(vol, op)
+	return vol, nil
 }
 
 // MountInstanceFiles mounts only the instance's own volume, for access to its files, and returns its unmount; a running VM depends on the volumes of its snapshots.
@@ -4238,17 +4248,220 @@ func (b *backend) MountInstanceFiles(inst instance.Instance, op *operations.Oper
 
 // MountInstance mounts the instance's root volume.
 func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error) {
+	return b.mountInstance(inst, op, false)
+}
+
+// RegisterInstanceMount takes the references of the volumes a running instance has mounted again, as after a restart of the daemon.
+func (b *backend) RegisterInstanceMount(inst instance.Instance) error {
+	_, err := b.mountInstance(inst, nil, true)
+	return err
+}
+
+// qcow2MergeSettler is an instance that can tell how a snapshot merge an earlier daemon left on one of its disks ended.
+type qcow2MergeSettler interface {
+	Qcow2LeftMergeSwitched(devName string, snapshotIndex int, snapshotCount int) (bool, error)
+}
+
+// errQcow2LayerUnused tells that the layer above a missing one doesn't name it, so its temporary name only holds a leftover.
+var errQcow2LayerUnused = errors.New("Missing qcow2 layer isn't used by the layer above it")
+
+// qcow2MissingLayer confirms a missing qcow2 VM layer, only for the registration of a running VM or a stopped VM's mount.
+func (b *backend) qcow2MissingLayer(inst instance.Instance, layer drivers.Volume, registering bool) bool {
+	if !layer.IsVMBlock() || layer.Config()["block.type"] != drivers.BlockVolumeTypeQcow2 || inst.IsSnapshot() || inst.ID() < 0 || inst.IsRunning() != registering {
+		return false
+	}
+
+	exists, err := b.driver.HasVolume(layer)
+	return err == nil && !exists
+}
+
+// qcow2LayerNamed returns whether the layer above a missing snapshot, the snapshot at index above or the disk, names it as its backing file.
+func (b *backend) qcow2LayerNamed(vol drivers.Volume, layer drivers.Volume, projectName string, volSnaps []db.StorageVolumeArgs, above int, running bool, op *operations.Operation) (bool, error) {
+	aboveVol := vol
+	if above < len(volSnaps) {
+		aboveVol = b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(projectName, volSnaps[above].Name), vol.Config())
+
+		// QEMU has a running VM's layers active, a stopped VM's are only activated for this look.
+		if !running {
+			err := b.driver.MountVolumeSnapshot(aboveVol, op)
+			if err != nil {
+				return false, err
+			}
+
+			defer func() { _, _ = b.driver.UnmountVolumeSnapshot(aboveVol, op) }()
+		}
+	}
+
+	abovePath, err := b.driver.GetQcow2BackingFilePath(aboveVol)
+	if err != nil {
+		return false, err
+	}
+
+	imgInfo, err := drivers.Qcow2Info(abovePath)
+	if err != nil {
+		return false, err
+	}
+
+	layerPath, err := b.driver.GetQcow2BackingFilePath(layer)
+	if err != nil {
+		return false, err
+	}
+
+	return imgInfo.BackingFilename == layerPath, nil
+}
+
+// qcow2RepairMovedLayer repairs a layer an interrupted live snapshot deletion left under its temporary name, and says whether it renamed.
+func (b *backend) qcow2RepairMovedLayer(inst instance.Instance, vol drivers.Volume, layer drivers.Volume, registering bool, op *operations.Operation) (bool, error) {
+	running := registering
+	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volume": layer.Name()})
+
+	// Creations and deletions of the snapshots rename the same volumes, a busy lock leaves the mount failed.
+	unlock, _ := locking.TryLock(drivers.OperationLockName("VolumeSnapshots", b.name, vol.Type(), "", vol.Name()))
+	if unlock == nil {
+		l.Warn("Not repairing the names of qcow2 layers while the snapshots are in use")
+		return false, nil
+	}
+
+	defer unlock()
+
+	volSnaps, err := VolumeDBSnapshotsGet(b, inst.Project().Name, inst.Name(), vol.Type())
+	if err != nil {
+		return false, err
+	}
+
+	// The snapshot merged into takes the name of the layer above it, the newest one the disk's.
+	index := len(volSnaps) - 1
+	if layer.IsSnapshot() {
+		index = slices.IndexFunc(volSnaps, func(snap db.StorageVolumeArgs) bool {
+			return project.Instance(inst.Project().Name, snap.Name) == layer.Name()
+		}) - 1
+	}
+
+	if index < 0 {
+		return false, nil
+	}
+
+	mergedName := project.Instance(inst.Project().Name, volSnaps[index].Name)
+	exists, err := b.driver.HasVolume(b.GetVolume(vol.Type(), vol.ContentType(), mergedName, vol.Config()))
+	if err != nil || !exists {
+		return false, err
+	}
+
+	consulted := false
+	decide := func() (bool, error) {
+		consulted = true
+
+		// What was checked before the lock must still hold.
+		exists, err := b.driver.HasVolume(layer)
+		if err != nil {
+			return false, err
+		}
+
+		if exists || inst.IsRunning() != running {
+			return false, errors.New("Instance or its volumes changed during the repair")
+		}
+
+		// The deletion of a snapshot can leave its child's replaced volume behind, whose name the child's own deletion takes away later.
+		if layer.IsSnapshot() {
+			named, err := b.qcow2LayerNamed(vol, layer, inst.Project().Name, volSnaps, index+2, running, op)
+			if err != nil {
+				return false, err
+			}
+
+			if !named {
+				return false, errQcow2LayerUnused
+			}
+		}
+
+		if !running {
+			// The merge leaves the snapshot above unchanged, so putting it back keeps all data.
+			if layer.IsSnapshot() {
+				return false, nil
+			}
+
+			return false, fmt.Errorf("Disk of instance %q was left under a temporary name by an interrupted deletion of snapshot %q and either volume may hold its newest data, rename one of them to the disk by hand", inst.Name(), volSnaps[index].Name)
+		}
+
+		settler, ok := inst.(qcow2MergeSettler)
+		if !ok {
+			return false, errors.New("Instance can't tell how a snapshot merge ended")
+		}
+
+		// QEMU's answer rests on the number of layers, which another missing volume would falsify.
+		for i, snap := range volSnaps {
+			if i == index+1 {
+				continue
+			}
+
+			snapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(inst.Project().Name, snap.Name), vol.Config())
+			exists, err := b.driver.HasVolume(snapVol)
+			if err != nil {
+				return false, err
+			}
+
+			if !exists {
+				return false, fmt.Errorf("The volume of snapshot %q is missing as well", snap.Name)
+			}
+		}
+
+		devName, _, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+		if err != nil {
+			return false, err
+		}
+
+		return settler.Qcow2LeftMergeSwitched(devName, index, len(volSnaps))
+	}
+
+	renamed, err := b.driver.Qcow2RepairMovedAside(layer, mergedName, decide)
+	if errors.Is(err, errQcow2LayerUnused) || (!consulted && errors.Is(err, drivers.ErrNotSupported)) {
+		return false, nil
+	}
+
+	if err != nil {
+		l.Warn("Failed repairing the names of qcow2 layers after an interrupted snapshot deletion", logger.Ctx{"err": err})
+	}
+
+	return renamed, err
+}
+
+// mountInstance mounts the instance's root volume, or with registering counts the mounts of a running instance again.
+func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation, registering bool) (*MountInfo, error) {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
 	l.Debug("MountInstance started")
 	defer l.Debug("MountInstance finished")
 
-	vol, err := b.mountInstanceVolume(inst, op)
+	vol, err := b.prepareInstanceMount(inst, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// Counting the mounts of a running VM keeps them once a layer turned out missing.
+	keepMounts := false
+	err = b.driver.MountVolume(vol, op)
+	if err != nil && b.qcow2MissingLayer(inst, vol, registering) {
+		keepMounts = registering
+
+		// An interrupted live deletion of the newest snapshot can leave the disk under its temporary name.
+		renamed, repairErr := b.qcow2RepairMovedLayer(inst, vol, vol, registering, op)
+		if repairErr != nil {
+			return nil, repairErr
+		}
+
+		if renamed {
+			err = b.driver.MountVolume(vol, op)
+		}
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
 	reverter := revert.New()
-	defer reverter.Fail()
+	defer func() {
+		if !keepMounts {
+			reverter.Fail()
+		}
+	}()
 
 	reverter.Add(func() { _, _ = b.driver.UnmountVolume(vol, false, op) })
 
@@ -4266,14 +4479,50 @@ func (b *backend) MountInstance(inst instance.Instance, op *operations.Operation
 			return nil, err
 		}
 
+		// A failed repair is reported once the other layers are counted.
+		var repairFailure error
 		for _, snap := range volSnaps {
 			currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), project.Instance(inst.Project().Name, snap.Name), vol.Config())
 			err = b.driver.MountVolumeSnapshot(currentSnapVol, op)
 			if err != nil {
-				return nil, err
+				missing := b.qcow2MissingLayer(inst, currentSnapVol, registering)
+				if missing && registering {
+					keepMounts = true
+				}
+
+				// An interrupted live deletion can leave a snapshot's volume under its temporary name.
+				if missing {
+					renamed, repairErr := b.qcow2RepairMovedLayer(inst, vol, currentSnapVol, registering, op)
+					if repairErr != nil && !registering {
+						return nil, repairErr
+					}
+
+					if repairErr != nil && repairFailure == nil {
+						repairFailure = repairErr
+					}
+
+					if renamed {
+						err = b.driver.MountVolumeSnapshot(currentSnapVol, op)
+						missing = err != nil && b.qcow2MissingLayer(inst, currentSnapVol, registering)
+					}
+				}
+
+				// An interrupted live deletion can also leave the record of a snapshot whose volume was merged.
+				if err != nil && missing && keepMounts {
+					l.Warn("Skipping missing snapshot volume during running instance registration", logger.Ctx{"snapshot": snap.Name, "err": err})
+					continue
+				}
+
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			reverter.Add(func() { _, _ = b.driver.UnmountVolumeSnapshot(currentSnapVol, op) })
+		}
+
+		if repairFailure != nil {
+			return nil, repairFailure
 		}
 
 		// Fetch backing chain for a qcow2 formatted volume.
