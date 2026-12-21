@@ -1995,6 +1995,13 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 			return fmt.Errorf("Failed loading storage volume %q: %w", srcVolumeName, err)
 		}
 
+		releaseSource, err := reserveCustomVolumeMove(s, srcProjectName, srcPool.Name(), &srcVol.StorageVolume)
+		if err != nil {
+			return err
+		}
+
+		defer releaseSource()
+
 		networkCert := s.Endpoints.NetworkCert()
 
 		// Connect to the destination member, i.e. the member to migrate the custom volume to.
@@ -2197,16 +2204,28 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 	}
 
 	run := func(op *operations.Operation) error {
-		reverter := revert.New()
-		defer reverter.Fail()
-
-		// Keep the source and its snapshots unchanged while they are read, as a backup does.
-		releaseSource, err := reserveCustomVolumeCopySource(requestProjectName, pool.Name(), vol.Name)
+		releaseSource, err := reserveCustomVolumeMove(s, requestProjectName, pool.Name(), vol)
 		if err != nil {
 			return err
 		}
 
 		defer releaseSource()
+
+		// The new volume has its snapshot schedule before it has its data.
+		releaseTarget, err := reserveCustomVolumeRefresh(customVolumeSnapshotKey{projectName: projectName, poolName: newPool.Name(), volumeName: newVol.Name})
+		if err != nil {
+			return err
+		}
+
+		defer releaseTarget()
+
+		reverter := revert.New()
+		defer reverter.Fail()
+
+		snapshots, err := storagePools.VolumeDBSnapshotsGet(pool, requestProjectName, vol.Name, storageDrivers.VolumeTypeCustom)
+		if err != nil {
+			return err
+		}
 
 		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
 		// from source volume.
@@ -2219,6 +2238,20 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			_ = newPool.DeleteCustomVolume(projectName, newVol.Name, op)
 		})
 
+		// Another cluster member, which the reservation doesn't stop, can create a snapshot on a shared pool.
+		current, err := storagePools.VolumeDBSnapshotsGet(pool, requestProjectName, vol.Name, storageDrivers.VolumeTypeCustom)
+		if err != nil {
+			return err
+		}
+
+		isNew := func(v db.StorageVolumeArgs) bool {
+			return !slices.ContainsFunc(snapshots, func(old db.StorageVolumeArgs) bool { return old.ID == v.ID })
+		}
+
+		if slices.ContainsFunc(current, isNew) {
+			return api.StatusErrorf(http.StatusConflict, "Custom volume %q on pool %q isn't moved as another cluster member created a snapshot of it meanwhile", vol.Name, pool.Name())
+		}
+
 		reverter.Add(func() {
 			_ = storagePoolVolumeUpdateUsers(context.TODO(), s, projectName, newPool.Name(), &newVol, pool.Name(), vol)
 		})
@@ -2229,12 +2262,14 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			return err
 		}
 
+		// The source loses its snapshots one by one from here on, so the new volume stays even if the deletion fails.
+		reverter.Success()
+
 		err = pool.DeleteCustomVolume(requestProjectName, vol.Name, op)
 		if err != nil {
-			return err
+			return fmt.Errorf("Storage volume moved but failed deleting source: %w", err)
 		}
 
-		reverter.Success()
 		return nil
 	}
 
@@ -3110,6 +3145,15 @@ func storagePoolVolumeDelete(d *Daemon, r *http.Request) response.Response {
 
 	switch volumeType {
 	case db.StoragePoolVolumeTypeCustom:
+		// A backup or copy would end without the files deleted under it, and report success.
+		var release func()
+		release, err = reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: volumeProjectName, poolName: poolName, volumeName: volumeName})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		defer release()
+
 		err = pool.DeleteCustomVolume(volumeProjectName, volumeName, op)
 	case db.StoragePoolVolumeTypeImage:
 		err = pool.DeleteImage(volumeName, op)

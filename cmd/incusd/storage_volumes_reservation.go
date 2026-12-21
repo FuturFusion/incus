@@ -11,7 +11,9 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/state"
+	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/revert"
 )
 
 var (
@@ -31,6 +33,9 @@ var (
 
 	// customVolumeCopies counts the copies, moves and refreshes reading a custom volume.
 	customVolumeCopies = map[customVolumeSnapshotKey]int{}
+
+	// customVolumeMoves counts the moves in progress per custom volume, which delete the volume at their end.
+	customVolumeMoves = map[customVolumeSnapshotKey]int{}
 )
 
 // customVolumeConflict is a kind of reservation that refuses another, with the text of the refusal.
@@ -39,11 +44,12 @@ type customVolumeConflict struct {
 	refusal string
 }
 
-// reserveCustomVolumeBackup reserves the volumes against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
+// reserveCustomVolumeBackup reserves the volumes against restores, refreshes, moves, snapshot deletions and snapshot renames and returns the release.
 func reserveCustomVolumeBackup(keys ...customVolumeSnapshotKey) (func(), error) {
 	const refusal = "Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed"
 
-	return reserveCustomVolumes(customVolumeBackups, keys, customVolumeConflict{customVolumeChanges, refusal}, customVolumeConflict{customVolumeRefreshes, refusal})
+	return reserveCustomVolumes(customVolumeBackups, keys, customVolumeConflict{customVolumeChanges, refusal}, customVolumeConflict{customVolumeRefreshes, refusal},
+		customVolumeConflict{customVolumeMoves, "Custom volume %q on pool %q can't be backed up while it's being moved"})
 }
 
 // reserveCustomVolumeCopy reserves the volumes that a copy, move or refresh reads against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
@@ -76,9 +82,54 @@ func reserveCustomVolumeRefresh(keys ...customVolumeSnapshotKey) (func(), error)
 		customVolumeConflict{customVolumeSnapshotCreations, "Custom volume %q on pool %q can't be refreshed while a snapshot of it is being created"})
 }
 
-// reserveCustomVolumeSnapshotCreation reserves the volumes that a snapshot is created of against refreshes and returns the release. Other changes of the snapshots are waited for instead.
+// reserveCustomVolumeSnapshotCreation reserves the volumes that a snapshot is created of against refreshes and moves and returns the release. Other changes of the snapshots are waited for instead.
 func reserveCustomVolumeSnapshotCreation(keys ...customVolumeSnapshotKey) (func(), error) {
-	return reserveCustomVolumes(customVolumeSnapshotCreations, keys, customVolumeConflict{customVolumeRefreshes, "Snapshots of custom volume %q on pool %q can't be created while a copy or refresh writes to it"})
+	return reserveCustomVolumes(customVolumeSnapshotCreations, keys,
+		customVolumeConflict{customVolumeRefreshes, "Snapshots of custom volume %q on pool %q can't be created while a copy or refresh writes to it"},
+		customVolumeConflict{customVolumeMoves, "Snapshots of custom volume %q on pool %q can't be created while it's being moved"})
+}
+
+// reserveCustomVolumeMove reserves a volume until its move has deleted it: as a copy source, against what would lose data with it, and against the start of an
+// instance that uses it. It returns the release, or refuses if a running instance uses the volume.
+func reserveCustomVolumeMove(s *state.State, projectName string, poolName string, vol *api.StorageVolume) (func(), error) {
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	key := customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: vol.Name}
+	release, err := reserveCustomVolumes(customVolumeMoves, []customVolumeSnapshotKey{key},
+		customVolumeConflict{customVolumeMoves, "Custom volume %q on pool %q is already being moved"},
+		customVolumeConflict{customVolumeBackups, "Custom volume %q on pool %q can't be moved while it's being backed up"},
+		customVolumeConflict{customVolumeCopies, "Custom volume %q on pool %q can't be moved while it's being copied"},
+		customVolumeConflict{customVolumeSnapshotCreations, "Custom volume %q on pool %q can't be moved while a snapshot of it is being created"})
+	if err != nil {
+		return nil, err
+	}
+
+	reverter.Add(release)
+
+	release, err = reserveCustomVolumeCopy(key)
+	if err != nil {
+		return nil, err
+	}
+
+	reverter.Add(release)
+
+	release, err = storagePools.ReserveCustomVolumeOverwrite(poolName, projectName, vol.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	reverter.Add(release)
+
+	err = storagePools.CheckCustomVolumeUnused(s, poolName, projectName, vol, "move")
+	if err != nil {
+		return nil, err
+	}
+
+	releaseAll := reverter.Clone().Fail
+	reverter.Success()
+
+	return releaseAll, nil
 }
 
 // reserveCustomVolumes counts all of the volumes in counts, or none of them if one is counted by a conflict, and returns the release.

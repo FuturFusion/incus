@@ -571,6 +571,10 @@ msgstr  ""
 msgid   "A client certificate is already present"
 msgstr  ""
 
+#: cmd/incus/storage_volume.go:581
+msgid   "A snapshot of it was created during the copy"
+msgstr  ""
+
 #: cmd/incus/file.go:763 cmd/incus/storage_volume_file.go:827
 msgid   "A target file name must be specified when pushing from stdin; the target is a directory"
 msgstr  ""

@@ -40,6 +40,10 @@ You must specify different volume names for source and target in this case.
 
 When moving from one storage pool to another, you can either use the same name for both volumes or rename the new volume.
 
+A move to another storage pool, project or cluster member ends with the deletion of the source volume.
+The move fails and keeps the source volume if the volume is being backed up or copied, or if a snapshot of it was created during the move.
+While a server moves a volume, it refuses new backups and snapshots of it, and a scheduled snapshot that is due then can be skipped.
+
 ## Copy or move between cluster members
 
 For storage drivers other than `ceph`, `cephfs`, `lvmcluster`, `linstor` and `truenas`, storage volumes exist only on the cluster member for which they were created.

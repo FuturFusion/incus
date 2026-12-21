@@ -488,6 +488,7 @@ func (c *cmdStorageVolumeCopy) copyOrMove(cmd *cobra.Command, parsed []*u.Parsed
 	}
 
 	var op incus.RemoteOperation
+	var snapshots []api.StorageVolumeSnapshot
 
 	// Messages
 	opMsg := i18n.G("Copying the storage volume: %s")
@@ -534,6 +535,13 @@ func (c *cmdStorageVolumeCopy) copyOrMove(cmd *cobra.Command, parsed []*u.Parsed
 			dstServer = dstServer.UseProject(c.flagTargetProject)
 		}
 
+		if cmd.Name() == "move" {
+			snapshots, err = srcServer.GetStoragePoolVolumeSnapshots(srcPoolName, srcVol.Type, srcVolName)
+			if err != nil {
+				return err
+			}
+		}
+
 		op, err = dstServer.CopyStoragePoolVolume(dstPoolName, srcServer, srcPoolName, *srcVol, args)
 		if err != nil {
 			return err
@@ -560,7 +568,23 @@ func (c *cmdStorageVolumeCopy) copyOrMove(cmd *cobra.Command, parsed []*u.Parsed
 	}
 
 	if cmd.Name() == "move" && srcServer != dstServer {
-		err = srcServer.DeleteStoragePoolVolume(srcPoolName, srcVol.Type, srcVolName)
+		// The copy doesn't have a snapshot that was created meanwhile, so the source stays then.
+		isNew := func(v api.StorageVolumeSnapshot) bool {
+			return !slices.ContainsFunc(snapshots, func(old api.StorageVolumeSnapshot) bool {
+				return old.Name == v.Name && old.CreatedAt.Equal(v.CreatedAt)
+			})
+		}
+
+		var current []api.StorageVolumeSnapshot
+		current, err = srcServer.GetStoragePoolVolumeSnapshots(srcPoolName, srcVol.Type, srcVolName)
+		if err == nil && slices.ContainsFunc(current, isNew) {
+			err = errors.New(i18n.G("A snapshot of it was created during the copy"))
+		}
+
+		if err == nil {
+			err = srcServer.DeleteStoragePoolVolume(srcPoolName, srcVol.Type, srcVolName)
+		}
+
 		if err != nil {
 			progress.Done("")
 			return fmt.Errorf(i18n.G("Failed deleting source volume after copy: %w"), err)
