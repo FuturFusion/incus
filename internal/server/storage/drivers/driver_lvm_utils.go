@@ -449,7 +449,7 @@ func (d *lvm) logicalVolumeExists(volDevPath string) (bool, error) {
 	return true, nil
 }
 
-// logicalVolumeOpen returns whether the device of the specified logical volume is held open on this member.
+// logicalVolumeOpen returns whether the device of the specified logical volume is held open on this member, or os.ErrNotExist for an inactive one.
 func (d *lvm) logicalVolumeOpen(volDevPath string) (bool, error) {
 	output, err := subprocess.RunCommandCLocale("lvs", "-qq", "--noheadings", "--binary", "-o", "lv_device_open", volDevPath)
 	if err != nil {
@@ -461,6 +461,8 @@ func (d *lvm) logicalVolumeOpen(volDevPath string) (bool, error) {
 		return false, nil
 	case "1":
 		return true, nil
+	case "-1":
+		return false, fmt.Errorf("LVM logical volume %q isn't active: %w", volDevPath, os.ErrNotExist)
 	}
 
 	return false, fmt.Errorf("Unexpected open state %q of LVM logical volume %q", strings.TrimSpace(output), volDevPath)

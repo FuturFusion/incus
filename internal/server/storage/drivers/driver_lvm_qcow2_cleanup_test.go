@@ -223,6 +223,17 @@ func TestLVMQcow2DeletionCleanup(t *testing.T) {
 			wantProbeErr: true,
 		},
 		{
+			name:         "rename_refused_head_inactive",
+			flags:        []string{"fail-replace"},
+			openState:    "-1",
+			wantErr:      true,
+			wantMarkers:  [3]string{"merged", "", "child"},
+			wantModes:    [3][]string{{"ey", "sy"}, {"ey", "ey"}, {"n"}},
+			wantLogError: true,
+			wantProbe:    true,
+			wantProbeErr: true,
+		},
+		{
 			name:          "remove_refused",
 			volType:       VolumeTypeCustom,
 			flags:         []string{"fail-remove"},

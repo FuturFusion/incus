@@ -619,9 +619,12 @@ func (d *common) Qcow2DeletionCleanup(vol Volume, childName string) error {
 }
 
 // Qcow2RepairMovedAside repairs a qcow2 volume left under its temporary name by an interrupted live commit.
-func (d *common) Qcow2RepairMovedAside(vol Volume, mergedName string, decide func() (bool, error)) (bool, error) {
+func (d *common) Qcow2RepairMovedAside(vol Volume, decide func() (mergedName string, finish bool, err error)) (bool, error) {
 	return false, ErrNotSupported
 }
+
+// Qcow2CleanupReplaced removes what an interrupted snapshot deletion left of the volume that vol replaced.
+func (d *common) Qcow2CleanupReplaced(vol Volume) {}
 
 // Qcow2CommitHead runs a live commit into a snapshot, which then takes the name of the volume it replaces, the head or the next snapshot.
 // The commit calls moveAside with all data copied and before it switches, as no name may refer to an outdated image after that.

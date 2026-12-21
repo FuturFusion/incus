@@ -1137,8 +1137,8 @@ func (d *disk) Register() error {
 		// Parse the volume name and path.
 		volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
 
-		// Try to mount the volume that should already be mounted to reinitialize the ref counter.
-		_, err = pool.MountCustomVolume(storageProjectName, volName, nil)
+		// Count the mounts of the volume, which is already mounted, again to reinitialize the ref counter.
+		err = pool.RegisterCustomVolumeMount(storageProjectName, volName, d.inst, d.name)
 		if err != nil {
 			return err
 		}

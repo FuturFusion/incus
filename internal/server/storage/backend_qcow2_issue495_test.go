@@ -16,6 +16,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/shared/api"
@@ -63,6 +64,16 @@ type issue495Driver struct {
 	*issue274Driver
 	commitCalls int
 	lookups     []string
+	deleting    bool
+}
+
+// VolumeSnapshots lists the snapshots for a deletion, the other operations are to mount none.
+func (d *issue495Driver) VolumeSnapshots(vol drivers.Volume, op *operations.Operation) ([]string, error) {
+	if d.deleting {
+		return d.issue153Driver.VolumeSnapshots(vol, op)
+	}
+
+	return d.issue274Driver.VolumeSnapshots(vol, op)
 }
 
 // Qcow2CommitHead records entry before delegating to the LVM driver.
@@ -143,7 +154,7 @@ func TestQcow2Issue495RunningChain(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := issue274NewFixture(t, tt.vm)
 			running := &issue495Instance{issue274Instance: f.inst}
-			driver := &issue495Driver{issue274Driver: f.driver}
+			driver := &issue495Driver{issue274Driver: f.driver, deleting: tt.operation == "delete"}
 			f.b.driver = driver
 			f.vol = f.b.GetVolume(f.vol.Type(), f.vol.ContentType(), f.vol.Name(), f.vol.Config())
 			previousLoad := instance.Load
@@ -326,7 +337,7 @@ func TestQcow2Issue495RunningChain(t *testing.T) {
 				if tt.operation == "delete" {
 					require.EqualError(t, err, fmt.Sprintf("Cannot delete qcow2 snapshot %q while the deletion of earlier snapshot %q is unfinished, retry its deletion first", f.parentName+"/"+tt.target, f.parentName+"/"+tt.missing))
 				} else {
-					require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q while the deletion of snapshot %q is unfinished, retry its deletion first", f.parentName, f.parentName+"/"+tt.missing))
+					require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q while a snapshot deletion is unfinished: the volume of snapshot %q is missing, repeat the interrupted deletion first", f.parentName, f.parentName+"/"+tt.missing))
 				}
 
 			case "absent":
@@ -403,7 +414,7 @@ func TestQcow2Issue495ReplacementRetry(t *testing.T) {
 			err = os.Remove(flag)
 			require.NoError(t, err)
 			err = deleteSnapshot()
-			require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q: running block chain has 1 nodes, expected 2 for 1 snapshots", parentName))
+			require.ErrorContains(t, err, "Kept LVM logical volumes", "The disk was renamed without an answer from the instance")
 			require.Len(t, f.observed, 1)
 			require.Equal(t, beforeMarkers, markers())
 			afterRecords, err := VolumeDBSnapshotsGet(f.b, api.ProjectDefaultName, parentName, f.vol.Type())

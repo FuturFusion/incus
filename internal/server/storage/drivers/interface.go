@@ -120,7 +120,11 @@ type Driver interface {
 	Qcow2CommitHead(snapVol Volume, headName string, commit func(moveAside func() error) error) error
 
 	// Qcow2RepairMovedAside asks decide only once a volume is found under its temporary name, and says whether it renamed one.
-	Qcow2RepairMovedAside(vol Volume, mergedName string, decide func() (bool, error)) (bool, error)
+	// It answers with the volume that one was merged into, if known, and whether that volume takes its name.
+	Qcow2RepairMovedAside(vol Volume, decide func() (mergedName string, finish bool, err error)) (bool, error)
+
+	// Qcow2CleanupReplaced gives a volume that took another one's name in an interrupted snapshot deletion its normal lock and removes the other one.
+	Qcow2CleanupReplaced(vol Volume)
 
 	// AcquireVolumeExclusive locks a volume exclusively until the returned function restores its normal mode.
 	AcquireVolumeExclusive(vol Volume) (func(), error)

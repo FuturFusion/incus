@@ -378,7 +378,7 @@ func TestQcow2Issue274Custom(t *testing.T) {
 			}
 
 			if tt.pending != "" {
-				require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q while the deletion of snapshot %q is unfinished, retry its deletion first", "vol", "vol/"+tt.pending))
+				require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q while a snapshot deletion is unfinished: the volume of snapshot %q is missing, repeat the interrupted deletion first", "vol", "vol/"+tt.pending))
 				f.assertUnchanged(t, before)
 				require.Empty(t, f.driver.diskPaths)
 				if tt.retry {
@@ -472,7 +472,7 @@ func TestQcow2Issue274VM(t *testing.T) {
 				return
 			}
 
-			require.EqualError(t, err, "Cannot use live qcow2 volume \"vm1\" while the deletion of snapshot \"vm1/snap0\" is unfinished, retry its deletion first")
+			require.EqualError(t, err, "Cannot use live qcow2 volume \"vm1\" while a snapshot deletion is unfinished: the volume of snapshot \"vm1/snap0\" is missing, repeat the interrupted deletion first")
 			require.Zero(t, conn.writes)
 			f.assertUnchanged(t, before)
 			require.True(t, linux.IsMountPoint(fsVol.MountPath()))

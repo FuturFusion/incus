@@ -69,7 +69,7 @@ This also works while the instance is running.
    - Snapshots for shared custom storage volumes are not supported.
    - Snapshots of raw block volumes are not supported.
    - Only `raw` custom volumes support the `security.shared` option.
-   - When the deletion of a snapshot of a running instance gets interrupted (by a restart of Incus or the loss of the server), the instance keeps all its data, but the snapshot is still there and can already hold newer data. Delete it again, and don't restore, copy or export it before that.
+   - When the deletion of a snapshot of a running instance gets interrupted (by a restart of Incus or the loss of the server), the instance keeps all its data, but the snapshot is still there and can already hold newer data. Delete it again, and don't restore, copy or export it before that. If Incus asks you to rename a volume to the disk by hand, check the data in the instance before you delete any snapshot of that disk, as this removes the other volume.
 ```
 
 ## Configuration options

@@ -39,12 +39,12 @@ func (d *issue673Driver) HasVolume(vol drivers.Volume) (bool, error) {
 }
 
 // Qcow2RepairMovedAside answers for a driver without the repair, or repairs.
-func (d *issue673Driver) Qcow2RepairMovedAside(vol drivers.Volume, mergedName string, decide func() (bool, error)) (bool, error) {
+func (d *issue673Driver) Qcow2RepairMovedAside(vol drivers.Volume, decide func() (string, bool, error)) (bool, error) {
 	if d.unsupported {
 		return false, drivers.ErrNotSupported
 	}
 
-	return d.issue597Driver.Qcow2RepairMovedAside(vol, mergedName, decide)
+	return d.issue597Driver.Qcow2RepairMovedAside(vol, decide)
 }
 
 // missing returns whether the logical volume of a block volume is gone.
@@ -95,14 +95,21 @@ type issue673Fixture struct {
 func issue673NewFixture(t *testing.T) *issue673Fixture {
 	t.Helper()
 
-	f := &issue673Fixture{issue597Fixture: issue597NewFixture(t, true)}
+	return issue673NewFixtureOn(t, true)
+}
+
+// issue673NewFixtureOn does the same for the VM's root disk or for the custom volume "vol" attached to it.
+func issue673NewFixtureOn(t *testing.T, vm bool) *issue673Fixture {
+	t.Helper()
+
+	f := &issue673Fixture{issue597Fixture: issue597NewFixture(t, vm)}
 	f.driver = &issue673Driver{issue597Driver: f.b.driver.(*issue597Driver)}
 	f.b.driver = f.driver
 	f.vm = &issue673Instance{issue597Instance: f.instance("")}
 
 	open := `lv_device_open) printf '1\n' ;;`
 	require.Equal(t, 1, strings.Count(issue153Commands, open))
-	lvs := strings.Replace(issue153Commands, open, `lv_device_open) if [ -e "$state/closed-${last#*/}" ]; then printf '0\n'; else printf '1\n'; fi ;;`, 1)
+	lvs := strings.Replace(issue153Commands, open, `lv_device_open) if [ -e "$state/closed-${last#*/}" ]; then printf '0\n'; elif [ -e "$state/inactive-${last#*/}" ]; then printf '%s\n' -1; else printf '1\n'; fi ;;`, 1)
 	err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "lvs"), []byte(lvs), 0o700)
 	require.NoError(t, err)
 
@@ -392,7 +399,7 @@ func TestIssue673RegisterStaleLeftover(t *testing.T) {
 			if stopped {
 				require.NoError(t, f.stop())
 				_, err = f.b.MountInstance(f.vm, nil)
-				require.Error(t, err)
+				require.NoError(t, err)
 			} else {
 				f.resetReferences()
 				err = f.b.RegisterInstanceMount(f.vm)

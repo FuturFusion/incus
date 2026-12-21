@@ -86,6 +86,15 @@ case "${0##*/}" in
 		;;
 	lvdisplay) printf '%s:vg:3:1:-1:0:0:-1:0:0:-1:-1:-1\n' "$last" ;;
 	lvs)
+		# A volume group lists the volumes it has.
+		if [ "$field $last" = "lv_name ${last#*/}" ]; then
+			for file in "$state"/lv-*; do
+				[ ! -s "$file" ] || printf '  %s\n' "${file##*/lv-}"
+			done
+
+			exit
+		fi
+
 		[ -s "$file" ] || missing "$last"
 		case "$field" in
 			lv_name) printf '%s\n' "${last#*/}" ;;
@@ -243,6 +252,11 @@ type issue153Instance struct {
 	copying   func() // Runs while the data is copied, before the switch.
 	commit    func() error
 	committed bool
+}
+
+// ID returns an ID that has database records.
+func (i *issue153Instance) ID() int {
+	return 1
 }
 
 // IsRunning returns true.

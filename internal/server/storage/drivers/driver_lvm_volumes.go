@@ -2762,10 +2762,9 @@ func (d *lvm) qcow2MoveAside(volPath string, tmpVolPath string) error {
 }
 
 // Qcow2RepairMovedAside puts back a qcow2 volume left under its temporary name, or lets the merged snapshot take its name if decide says so.
-func (d *lvm) Qcow2RepairMovedAside(vol Volume, mergedName string, decide func() (bool, error)) (bool, error) {
+func (d *lvm) Qcow2RepairMovedAside(vol Volume, decide func() (mergedName string, finish bool, err error)) (bool, error) {
 	vgName := d.config["lvm.vg_name"]
 	volPath := d.lvmPath(vgName, vol.volType, vol.contentType, vol.name)
-	mergedVolPath := d.lvmPath(vgName, vol.volType, vol.contentType, mergedName)
 	tmpVolPath := d.qcow2TemporaryPath(vol, vol.name)
 
 	exists, err := d.logicalVolumeExists(tmpVolPath)
@@ -2777,7 +2776,12 @@ func (d *lvm) Qcow2RepairMovedAside(vol Volume, mergedName string, decide func()
 		return false, nil
 	}
 
-	finish, err := decide()
+	mergedName, finish, err := decide()
+	if err != nil && mergedName == "" {
+		return false, fmt.Errorf("Kept LVM logical volume %q: %w", tmpVolPath, err)
+	}
+
+	mergedVolPath := d.lvmPath(vgName, vol.volType, vol.contentType, mergedName)
 	if err != nil {
 		return false, fmt.Errorf("Kept LVM logical volumes %q and %q: %w", tmpVolPath, mergedVolPath, err)
 	}
@@ -2792,26 +2796,75 @@ func (d *lvm) Qcow2RepairMovedAside(vol Volume, mergedName string, decide func()
 		return true, nil
 	}
 
+	// An active volume is only renamed under its exclusive lock, which a deletion that failed without a crash gave back.
+	mergedVol := NewVolume(d, d.name, vol.volType, vol.contentType, mergedName, vol.config, vol.poolConfig)
+	_, err = d.acquireExclusive(mergedVol)
+	if err != nil {
+		return false, err
+	}
+
 	err = d.renameLogicalVolume(mergedVolPath, volPath)
 	if err != nil {
+		d.releaseExclusive(mergedVol)
 		return false, fmt.Errorf("Failed renaming LVM logical volume %q to %q: %w", mergedVolPath, volPath, err)
 	}
 
 	d.logger.Warn("Gave the merged qcow2 LVM logical volume the name an interrupted snapshot deletion left missing", logger.Ctx{"dev": volPath, "merged": mergedVolPath, "replaced": tmpVolPath})
+	d.Qcow2CleanupReplaced(vol)
 
-	// The replaced volume only goes once nothing holds it anymore, the next commit removes a leftover.
-	open, err := d.logicalVolumeOpen(tmpVolPath)
+	return true, nil
+}
+
+// Qcow2CleanupReplaced gives a qcow2 volume that took another one's name in an interrupted snapshot deletion its normal lock and removes the other one, left under its temporary name.
+func (d *lvm) Qcow2CleanupReplaced(vol Volume) {
+	tmpVolPath := d.qcow2TemporaryPath(vol, vol.name)
+
+	// As long as nothing has taken the name, the replaced volume may hold the only copy of its data.
+	exists, err := d.HasVolume(vol)
+	if err != nil {
+		d.logger.Warn("Failed checking merged LVM logical volume", logger.Ctx{"volName": vol.name, "err": err})
+		return
+	}
+
+	if !exists {
+		return
+	}
+
+	// The interrupted deletion locked the merged volume exclusively, which keeps other members from activating it.
+	if d.sharedActivation(vol) {
+		active, err := d.lvActive(vol)
+		if err != nil {
+			d.logger.Warn("Failed checking the lock of merged LVM logical volume", logger.Ctx{"volName": vol.name, "err": err})
+		} else if active {
+			d.releaseExclusive(vol)
+		}
+	}
+
+	exists, err = d.logicalVolumeExists(tmpVolPath)
+	if err == nil && !exists {
+		return
+	}
+
+	// It only goes once nothing holds it anymore, the next commit removes a leftover.
+	open := false
+	if err == nil {
+		open, err = d.logicalVolumeOpen(tmpVolPath)
+
+		// Nothing on this member holds an inactive volume, and the lock manager refuses to remove one that is active on another.
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	}
+
 	if err != nil || open {
 		d.logger.Warn("Kept replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "open": open, "err": err})
-		return true, nil
+		return
 	}
 
 	err = d.removeLogicalVolume(tmpVolPath)
 	if err != nil {
 		d.logger.Warn("Failed removing replaced LVM logical volume", logger.Ctx{"dev": tmpVolPath, "err": err})
 	}
-
-	return true, nil
 }
 
 // qcow2RemoveLeftover removes the replaced image an earlier deletion left under a temporary name, and returns whether there was one.

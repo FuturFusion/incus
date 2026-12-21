@@ -414,6 +414,11 @@ func (b *mockBackend) MountCustomVolume(projectName string, volName string, op *
 	return nil, nil
 }
 
+// RegisterCustomVolumeMount takes the references of a running instance's custom volume again.
+func (b *mockBackend) RegisterCustomVolumeMount(projectName string, volName string, inst instance.Instance, devName string) error {
+	return nil
+}
+
 // UnmountCustomVolume unmounts a custom volume.
 func (b *mockBackend) UnmountCustomVolume(projectName string, volName string, op *operations.Operation) (bool, error) {
 	return true, nil
