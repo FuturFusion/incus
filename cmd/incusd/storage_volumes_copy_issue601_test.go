@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/lxc/incus/v7/internal/server/db"
@@ -10,7 +11,7 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 )
 
-// TestIssue601CopySource checks that a copy of a qcow2 custom volume keeps its snapshots from being deleted, renamed, restored or pruned, and that other volumes aren't reserved.
+// TestIssue601CopySource checks that a copy of a custom volume, of qcow2 or another format, keeps its snapshots from being deleted, renamed, restored or pruned.
 func (s *issue525Suite) TestIssue601CopySource() {
 	s.setupDirPool()
 	s.realStorage(s.issue601CopySource)
@@ -41,7 +42,7 @@ func (s *issue525Suite) issue601CopySource() {
 	refusal := `Custom volume "v" on pool "dirpool" is being copied, it can't be restored or refreshed and its snapshots can't be deleted or renamed`
 
 	// A copy of a snapshot reserves its volume.
-	release, err := reserveCustomVolumeCopySource(s.d.State(), api.ProjectDefaultName, issue525Pool, "v/snap0")
+	release, err := reserveCustomVolumeCopySource(api.ProjectDefaultName, issue525Pool, "v/snap0")
 	req.NoError(err)
 	s.T().Cleanup(release)
 
@@ -55,11 +56,15 @@ func (s *issue525Suite) issue601CopySource() {
 	req.NoError(err)
 	req.Len(names, 2)
 
-	// A volume of another format isn't reserved by its copy.
-	releaseOther, err := reserveCustomVolumeCopySource(s.d.State(), api.ProjectDefaultName, issue525Pool, "other")
+	// A volume of another format is reserved by its copy too.
+	releaseOther, err := reserveCustomVolumeCopySource(api.ProjectDefaultName, issue525Pool, "other")
 	req.NoError(err)
-	req.NoError(liveMoveWait(client.DeleteStoragePoolVolumeSnapshot(issue525Pool, "custom", "other", "snap0")))
+	s.T().Cleanup(releaseOther)
+	otherRefusal := strings.Replace(refusal, `"v"`, `"other"`, 1)
+	req.EqualError(client.UpdateStoragePoolVolume(issue525Pool, "custom", "other", api.StorageVolumePut{Restore: "snap0"}, ""), otherRefusal)
+	req.EqualError(liveMoveWait(client.DeleteStoragePoolVolumeSnapshot(issue525Pool, "custom", "other", "snap0")), otherRefusal)
 	releaseOther()
+	req.NoError(liveMoveWait(client.DeleteStoragePoolVolumeSnapshot(issue525Pool, "custom", "other", "snap0")))
 
 	// Once the copy ends, the volume can be changed again.
 	release()

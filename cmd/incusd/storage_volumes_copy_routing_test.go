@@ -62,7 +62,7 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 	}
 
 	// A pool of a local driver keeps pulling from the member the client named.
-	_, err := dbStoragePoolCreateAndUpdateCache(ctx, s.d.State(), "dirpool", "", "dir", map[string]string{"source": s.T().TempDir()})
+	dirPoolID, err := dbStoragePoolCreateAndUpdateCache(ctx, s.d.State(), "dirpool", "", "dir", map[string]string{"source": s.T().TempDir()})
 	require.NoError(err)
 
 	type capturedRequest struct {
@@ -111,6 +111,16 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			reply(w, http.StatusConflict, api.ResponseRaw{Type: api.ErrorResponse, Code: http.StatusConflict, Error: sentinel})
 		}
 
+		// The instances that use a refreshed volume are stopped.
+		mux.HandleFunc("GET /1.0/instances/{name}", func(w http.ResponseWriter, r *http.Request) {
+			reply(w, http.StatusOK, api.ResponseRaw{
+				Type:       api.SyncResponse,
+				Status:     api.Success.String(),
+				StatusCode: int(api.Success),
+				Metadata:   api.Instance{Name: r.PathValue("name"), Status: api.Stopped.String(), StatusCode: api.Stopped},
+			})
+		})
+
 		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes", capture)
 		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes/{type}/{name}", capture)
 		mux.HandleFunc("POST /1.0/storage-pools/{pool}/volumes/{type}/{name}/snapshots/{snapshot}", capture)
@@ -145,11 +155,27 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			}
 		}
 
-		for _, name := range []string{"attached", "free", "existing", "local-attached"} {
+		for _, name := range []string{"attached", "free", "existing", "local-attached", "existing-attached", "existing-local", "existing-third"} {
 			_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, name, "", db.StoragePoolVolumeTypeCustom, poolIDs["shared"], nil, db.StoragePoolVolumeContentTypeFS, time.Now())
 			if err != nil {
 				return err
 			}
+		}
+
+		// A volume of a member-local pool with the same name on this member and on member2.
+		_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, "dup", "", db.StoragePoolVolumeTypeCustom, dirPoolID, nil, db.StoragePoolVolumeContentTypeFS, time.Now())
+		if err != nil {
+			return err
+		}
+
+		dupID, err := tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, "dup-other", "", db.StoragePoolVolumeTypeCustom, dirPoolID, nil, db.StoragePoolVolumeContentTypeFS, time.Now())
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, "UPDATE storage_volumes SET name = 'dup', node_id = ? WHERE id = ?", memberIDs[memberName], dupID)
+		if err != nil {
+			return err
 		}
 
 		for _, name := range []string{"attached/snap0", "free/snap0", "local-attached/snap0"} {
@@ -166,6 +192,9 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		}{
 			{name: "remote-instance", node: memberName, volume: "attached"},
 			{name: "local-instance", node: localName, volume: "local-attached"},
+			{name: "remote-target-instance", node: memberName, volume: "existing-attached"},
+			{name: "local-target-instance", node: localName, volume: "existing-local"},
+			{name: "third-target-instance", node: thirdName, volume: "existing-third"},
 		} {
 			instID, err := dbCluster.CreateInstance(ctx, tx.Tx(), dbCluster.Instance{Project: api.ProjectDefaultName, Name: attachment.name, Node: attachment.node, Type: instancetype.Container, Architecture: 1, CreationDate: time.Now()})
 			if err != nil {
@@ -239,6 +268,9 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		omitType    bool
 		target      bool
 		refresh     bool
+		destination string // The existing volume a refresh writes into, "existing" when empty.
+		mode        string
+		fromMember  bool // The request comes from another member, which routed it already.
 		unavailable string
 		want        string
 		wantLoc     string
@@ -285,6 +317,22 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 		{name: "dir-source-explicit-other", srcPool: "dirpool", source: "dirvol", location: memberName, want: "pull", wantLoc: memberName},
 		{name: "migration-explicit-other", sourceType: "migration", location: memberName, want: "pull", wantLoc: memberName},
 		{name: "unknown-member", source: "free", location: "nosuchmember", want: "notfound"},
+
+		// A refresh is served by the member where the volume it writes into is attached, as its backup is.
+		{name: "refresh-attached-destination", source: "free", refresh: true, destination: "existing-attached", want: "forward"},
+		{name: "cli-refresh-attached-destination", source: "free", location: localName, refresh: true, destination: "existing-attached", want: "forward"},
+		{name: "refresh-local-destination", source: "free", refresh: true, destination: "existing-local", want: "local"},
+		{name: "refresh-free-destination", source: "free", refresh: true, want: "local"},
+		{name: "refresh-attached-destination-target", source: "free", refresh: true, destination: "existing-attached", target: true, want: "local"},
+		{name: "migration-refresh-attached-destination", sourceType: "migration", mode: "push", refresh: true, destination: "existing-attached", want: "forward"},
+		{name: "migration-refresh-attached-destination-own-location", sourceType: "migration", mode: "push", location: localName, refresh: true, destination: "existing-attached", want: "forward"},
+		{name: "pull-refresh-attached-destination", sourceType: "migration", mode: "pull", refresh: true, destination: "existing-attached", want: "forward"},
+		{name: "migration-refresh-local-destination", sourceType: "migration", mode: "push", refresh: true, destination: "existing-local", want: "local"},
+		{name: "refresh-local-source-attached-destination", source: "local-attached", refresh: true, destination: "existing-attached", want: "local"},
+		{name: "refresh-source-member-unavailable", location: localName, unavailable: memberName, refresh: true, destination: "existing-third", want: "local"},
+		{name: "refresh-attached-destination-from-member", source: "free", refresh: true, destination: "existing-attached", fromMember: true, want: "local"},
+		{name: "refresh-attached-destination-member-local-source", srcPool: "dirpool", source: "dirvol", refresh: true, destination: "existing-attached", want: "local"},
+		{name: "migration-refresh-member-local-destination-on-two-members", pool: "dirpool", sourceType: "migration", mode: "push", refresh: true, destination: "dup", want: "local"},
 	}
 
 	for _, tc := range cases {
@@ -348,11 +396,15 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 					VolumeOnly:          true,
 					Refresh:             tc.refresh,
 					RefreshExcludeOlder: tc.refresh,
+					Mode:                tc.mode,
 				},
 			}
 
 			if tc.refresh {
 				payload.Name = "existing"
+				if tc.destination != "" {
+					payload.Name = tc.destination
+				}
 			}
 
 			body, err := json.Marshal(payload)
@@ -365,7 +417,12 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 			}
 
 			requestCtx := context.WithValue(req.Context(), request.CtxUsername, "test")
-			requestCtx = context.WithValue(requestCtx, request.CtxProtocol, "unix")
+			protocol := "unix"
+			if tc.fromMember {
+				protocol = "cluster"
+			}
+
+			requestCtx = context.WithValue(requestCtx, request.CtxProtocol, protocol)
 			req = req.WithContext(requestCtx)
 
 			// The ceph pool is only treated as shared when it is really loaded.
@@ -436,7 +493,10 @@ func (s *customVolumeCopyRoutingTestSuite) TestAttachmentRouting() {
 				var forwarded api.StorageVolumesPost
 				err = json.Unmarshal(captured.body, &forwarded)
 				require.NoError(err)
-				payload.Source.Type = "copy"
+				if srcType != "migration" {
+					payload.Source.Type = "copy"
+				}
+
 				payload.Source.Location = ""
 				require.Equal(payload, forwarded)
 			case "pull":

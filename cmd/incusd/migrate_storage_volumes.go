@@ -88,8 +88,8 @@ func (s *migrationSourceWs) DoStorage(st *state.State, projectName string, poolN
 	defer l.Info("Migration channels disconnected on source")
 	defer s.disconnect()
 
-	// Keep the snapshots unchanged while the qcow2 layers are sent, as a backup does.
-	release, err := reserveCustomVolumeCopySource(st, projectName, poolName, volName)
+	// Keep the volume and its snapshots unchanged while they are sent, as a backup does.
+	release, err := reserveCustomVolumeCopySource(projectName, poolName, volName)
 	if err != nil {
 		s.sendControl(err)
 		return err

@@ -27,7 +27,7 @@ var (
 	// customVolumeChanges counts the restores, refreshes, snapshot deletions and snapshot renames in progress per custom volume.
 	customVolumeChanges = map[customVolumeSnapshotKey]int{}
 
-	// customVolumeCopies counts the copies, moves and refreshes reading the qcow2 layers of a custom volume.
+	// customVolumeCopies counts the copies, moves and refreshes reading a custom volume.
 	customVolumeCopies = map[customVolumeSnapshotKey]int{}
 )
 
@@ -42,7 +42,7 @@ func reserveCustomVolumeBackup(keys ...customVolumeSnapshotKey) (func(), error) 
 	return reserveCustomVolumes(customVolumeBackups, keys, customVolumeConflict{customVolumeChanges, "Custom volume %q on pool %q can't be backed up while it's being restored or refreshed, or its snapshots are being deleted or renamed"})
 }
 
-// reserveCustomVolumeCopy reserves the volumes whose qcow2 layers a copy, move or refresh reads against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
+// reserveCustomVolumeCopy reserves the volumes that a copy, move or refresh reads against restores, refreshes, snapshot deletions and snapshot renames and returns the release.
 func reserveCustomVolumeCopy(keys ...customVolumeSnapshotKey) (func(), error) {
 	return reserveCustomVolumes(customVolumeCopies, keys, customVolumeConflict{customVolumeChanges, "Custom volume %q on pool %q can't be copied while it's being restored or refreshed, or its snapshots are being deleted or renamed"})
 }
@@ -164,14 +164,10 @@ func reserveInstanceCopySource(s *state.State, inst instance.Instance) (func(), 
 	}, nil
 }
 
-// reserveCustomVolumeCopySource reserves a custom volume, the parent of a snapshot, whose qcow2 layers a copy, move or refresh reads, against deletions,
-// renames and restores of its snapshots, and returns the release. Other volumes aren't reserved.
-func reserveCustomVolumeCopySource(s *state.State, projectName string, poolName string, volName string) (func(), error) {
+// reserveCustomVolumeCopySource reserves a custom volume, the parent of a snapshot, that a copy, move or refresh reads, against restores, refreshes,
+// deletions and renames of its snapshots, and returns the release.
+func reserveCustomVolumeCopySource(projectName string, poolName string, volName string) (func(), error) {
 	parentName, _, _ := api.GetParentAndSnapshotName(volName)
-	qcow2, err := volumeUsesQcow2(s, poolName, projectName, db.StoragePoolVolumeTypeCustom, parentName)
-	if err != nil || !qcow2 {
-		return func() {}, err
-	}
 
 	return reserveCustomVolumeCopy(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: parentName})
 }

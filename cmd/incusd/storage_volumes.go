@@ -1089,15 +1089,96 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if dbVolume != nil {
+			resp := forwardedRefreshIfVolumeIsRemote(s, r, projectName, poolName, srcProjectName, srcPoolName, &req)
+			if resp != nil {
+				return resp
+			}
+
 			return doCustomVolumeRefresh(s, r, request.ProjectParam(r), projectName, poolName, &req)
 		}
 
 		return doVolumeCreateOrCopy(s, r, request.ProjectParam(r), projectName, poolName, &req)
 	case "migration":
+		if dbVolume != nil && req.Source.Refresh {
+			resp := forwardedRefreshIfVolumeIsRemote(s, r, projectName, poolName, "", "", &req)
+			if resp != nil {
+				return resp
+			}
+		}
+
 		return doVolumeMigration(s, r, request.ProjectParam(r), projectName, poolName, &req)
 	default:
 		return response.BadRequest(fmt.Errorf("Unknown source type %q", req.Source.Type))
 	}
+}
+
+// forwardedRefreshIfVolumeIsRemote forwards a refresh into a volume of a shared pool to the member where an instance uses it, where its backups and other changes run too.
+func forwardedRefreshIfVolumeIsRemote(s *state.State, r *http.Request, projectName string, poolName string, srcProjectName string, srcPoolName string, req *api.StorageVolumesPost) response.Response {
+	// A request that another member sent here was routed already, so it stays and can't go back and forth with the source's routing.
+	if !s.ServerClustered || r.Context().Value(request.CtxProtocol) == "cluster" {
+		return nil
+	}
+
+	// Only a volume of a shared pool can be used on another member, and that member must find the same copy source, which a member-local pool doesn't have there.
+	pools := []string{poolName}
+	if srcPoolName != "" && srcPoolName != poolName {
+		pools = append(pools, srcPoolName)
+	}
+
+	var shared bool
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		for _, name := range pools {
+			poolID, err := tx.GetStoragePoolID(ctx, name)
+			if err != nil {
+				return err
+			}
+
+			shared, err = tx.IsRemoteStorage(ctx, poolID)
+			if err != nil || !shared {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	if !shared {
+		return nil
+	}
+
+	// A source that an instance uses is read where the routing of the source sent the request, or here if that failed.
+	if srcPoolName != "" {
+		parentName, _, _ := api.GetParentAndSnapshotName(req.Source.Name)
+		srcVol := api.StorageVolume{Name: parentName, Type: db.StoragePoolVolumeTypeNameCustom}
+		err = storagePools.VolumeUsedByInstanceDevices(s, srcPoolName, srcProjectName, &srcVol, true, func(_ db.InstanceArgs, _ api.Project, _ []string) error {
+			return db.ErrInstanceListStop
+		})
+		if errors.Is(err, db.ErrInstanceListStop) {
+			return nil
+		}
+
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
+	// The location can only name this member or a source in a shared pool here, and the other member would pull from it.
+	forwarded := *req
+	forwarded.Source.Location = ""
+
+	// The handler read the body, so the forwarded request carries it again.
+	buf := bytes.Buffer{}
+	err = json.NewEncoder(&buf).Encode(forwarded)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	r.Body = internalIO.BytesReadCloser{Buf: &buf}
+
+	return forwardedResponseIfVolumeIsRemote(s, r, poolName, projectName, req.Name, db.StoragePoolVolumeTypeCustom)
 }
 
 // validateCreateConfig validates the configuration at creation time
@@ -1200,7 +1281,8 @@ func doCustomVolumeRefresh(s *state.State, r *http.Request, requestProjectName s
 			return errors.New("No source volume name supplied")
 		}
 
-		release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name})
+		destination := customVolumeSnapshotKey{projectName: projectName, poolName: poolName, volumeName: req.Name}
+		release, err := reserveCustomVolumeChange(destination)
 		if err != nil {
 			return err
 		}
@@ -1212,13 +1294,16 @@ func doCustomVolumeRefresh(s *state.State, r *http.Request, requestProjectName s
 			srcVolProjectName = projectName
 		}
 
-		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
-		releaseSource, err := reserveCustomVolumeCopySource(s, srcVolProjectName, req.Source.Pool, req.Source.Name)
-		if err != nil {
-			return err
-		}
+		// Keep the source and its snapshots unchanged while they are read, as a backup does. A refresh from the volume's own snapshot holds the volume already.
+		srcParentName, _, _ := api.GetParentAndSnapshotName(req.Source.Name)
+		if (customVolumeSnapshotKey{projectName: srcVolProjectName, poolName: req.Source.Pool, volumeName: srcParentName}) != destination {
+			releaseSource, err := reserveCustomVolumeCopySource(srcVolProjectName, req.Source.Pool, req.Source.Name)
+			if err != nil {
+				return err
+			}
 
-		defer releaseSource()
+			defer releaseSource()
+		}
 
 		err = pool.RefreshCustomVolume(projectName, srcProjectName, req.Name, req.Description, req.Config, req.Source.Pool, req.Source.Name, !req.Source.VolumeOnly, req.Source.RefreshExcludeOlder, op)
 		if err != nil {
@@ -1274,8 +1359,8 @@ func doVolumeCreateOrCopy(s *state.State, r *http.Request, requestProjectName st
 			srcVolProjectName = projectName
 		}
 
-		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
-		releaseSource, err := reserveCustomVolumeCopySource(s, srcVolProjectName, req.Source.Pool, req.Source.Name)
+		// Keep the source and its snapshots unchanged while they are read, as a backup does.
+		releaseSource, err := reserveCustomVolumeCopySource(srcVolProjectName, req.Source.Pool, req.Source.Name)
 		if err != nil {
 			return err
 		}
@@ -2097,8 +2182,8 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		reverter := revert.New()
 		defer reverter.Fail()
 
-		// Keep the snapshots of the source unchanged while its qcow2 layers are read, as a backup does.
-		releaseSource, err := reserveCustomVolumeCopySource(s, requestProjectName, pool.Name(), vol.Name)
+		// Keep the source and its snapshots unchanged while they are read, as a backup does.
+		releaseSource, err := reserveCustomVolumeCopySource(requestProjectName, pool.Name(), vol.Name)
 		if err != nil {
 			return err
 		}
