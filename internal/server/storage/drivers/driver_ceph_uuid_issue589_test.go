@@ -28,6 +28,7 @@ func TestCephMigrationReceiveUUID(t *testing.T) {
 		poolFS     string // The default of the receiving pool.
 		wantTools  []string
 		wantImages []string
+		wantErr    string
 	}{
 		{name: "custom-block-pool-xfs", volType: VolumeTypeCustom, content: ContentTypeBlock, poolFS: "xfs", wantImages: []string{"custom_vol.block"}},
 		{name: "custom-block-pool-btrfs", volType: VolumeTypeCustom, content: ContentTypeBlock, poolFS: "btrfs", wantImages: []string{"custom_vol.block"}},
@@ -37,7 +38,7 @@ func TestCephMigrationReceiveUUID(t *testing.T) {
 		{name: "vm-ext4-pool-xfs", volType: VolumeTypeVM, content: ContentTypeBlock, volumeFS: "ext4", poolFS: "xfs", wantImages: []string{"virtual-machine_vol", "virtual-machine_vol.block"}},
 		{name: "container-xfs", volType: VolumeTypeContainer, content: ContentTypeFS, volumeFS: "xfs", poolFS: "ext4", wantTools: []string{xfsAdmin + "container_vol"}, wantImages: []string{"container_vol"}},
 		{name: "custom-fs-xfs", volType: VolumeTypeCustom, content: ContentTypeFS, volumeFS: "xfs", poolFS: "ext4", wantTools: []string{xfsAdmin + "custom_vol"}, wantImages: []string{"custom_vol"}},
-		{name: "custom-fs-btrfs", volType: VolumeTypeCustom, content: ContentTypeFS, volumeFS: "btrfs", poolFS: "ext4", wantTools: []string{"btrfs rescue zero-log /dev/rbd/custom_vol", "btrfstune -f -u /dev/rbd/custom_vol"}, wantImages: []string{"custom_vol"}},
+		{name: "custom-fs-btrfs", volType: VolumeTypeCustom, content: ContentTypeFS, volumeFS: "btrfs", poolFS: "ext4", wantErr: `Failed to mount the btrfs filesystem on "/dev/rbd/custom_vol" to replay its log`}, // The fake device can't be mounted.
 	}
 
 	for _, row := range rows {
@@ -82,7 +83,11 @@ func TestCephMigrationReceiveUUID(t *testing.T) {
 			vol := NewVolume(d, "cephpool", row.volType, row.content, "vol", config, map[string]string{"volume.block.filesystem": row.poolFS})
 			args := localMigration.VolumeTargetArgs{Name: "vol", MigrationType: localMigration.Type{FSType: migration.MigrationFSType_RBD}}
 			err := d.CreateVolumeFromMigration(vol, &issue528Conn{Reader: bytes.NewReader([]byte("stream"))}, args, nil, nil)
-			require.NoError(t, err)
+			if row.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, row.wantErr)
+			}
 
 			tools := []string(nil)
 			logged, err := os.ReadFile(filepath.Join(state, "tools"))

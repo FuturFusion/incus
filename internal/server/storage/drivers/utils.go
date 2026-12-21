@@ -670,7 +670,7 @@ func regenerateFilesystemUUID(fsType string, devPath string) error {
 // regenerateFilesystemBTRFSUUID changes the BTRFS filesystem UUID to a new randomly generated one.
 func regenerateFilesystemBTRFSUUID(devPath string) error {
 	// A log that wasn't replayed would cause btrfstune to corrupt the filesystem, so ensure it is replayed first.
-	err := replayFilesystemLog("btrfs", devPath, "", "btrfs", "rescue", "zero-log", devPath)
+	err := replayFilesystemLog("btrfs", devPath, "")
 	if err != nil {
 		return err
 	}
@@ -694,7 +694,7 @@ func regenerateFilesystemXFSUUID(devPath string) error {
 	if !strings.Contains(msg, "new UUID") {
 		// Exit 0 without a new UUID usually means that the log needs to be replayed first. Use nouuid as the
 		// original filesystem may be mounted.
-		err = replayFilesystemLog("xfs", devPath, "nouuid", "xfs_repair", "-o", "force_geometry", "-L", devPath)
+		err = replayFilesystemLog("xfs", devPath, "nouuid")
 		if err != nil {
 			return err
 		}
@@ -710,8 +710,7 @@ func regenerateFilesystemXFSUUID(devPath string) error {
 }
 
 // replayFilesystemLog mounts and unmounts a filesystem to have the kernel replay its log.
-// If the filesystem can't be mounted, its log is thrown away using discardCmd.
-func replayFilesystemLog(fsType string, devPath string, mountOptions string, discardCmd ...string) error {
+func replayFilesystemLog(fsType string, devPath string, mountOptions string) error {
 	tmpPath, err := os.MkdirTemp("", "incus_replay_")
 	if err != nil {
 		return err
@@ -729,15 +728,11 @@ func replayFilesystemLog(fsType string, devPath string, mountOptions string, dis
 	defer func() { _ = os.Remove(mountPath) }()
 
 	err = unix.Mount(devPath, mountPath, fsType, unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, mountOptions)
-	if err == nil {
-		return TryUnmount(mountPath, 0)
+	if err != nil {
+		return fmt.Errorf("Failed to mount the %s filesystem on %q to replay its log: %w", fsType, devPath, err)
 	}
 
-	logger.Warn("Failed to mount filesystem to replay its log, discarding the log (data may be lost)", logger.Ctx{"dev": devPath, "fs": fsType, "err": err})
-
-	_, err = subprocess.RunCommand(discardCmd[0], discardCmd[1:]...)
-
-	return err
+	return TryUnmount(mountPath, 0)
 }
 
 // copyDevice copies one device path to another using dd running at low priority.

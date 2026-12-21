@@ -21,7 +21,7 @@ import (
 	"github.com/lxc/incus/v7/internal/linux"
 )
 
-// TestIssue619RegenerateUUIDTools checks which tools run on a filesystem that can't be mounted to replay its log.
+// TestIssue619RegenerateUUIDTools checks UUID tool ordering and refusal to discard logs on mount failure (issue 661).
 func TestIssue619RegenerateUUIDTools(t *testing.T) {
 	const success = `printf 'Clearing log and setting UUID\nwriting all SBs\nnew UUID = 27f9a382-f469-45b4-af75-a49b4a52615e\n'`
 	const dirty = `printf 'ERROR: The filesystem has valuable metadata changes in a log which needs to\nbe replayed.\n'`
@@ -31,18 +31,15 @@ func TestIssue619RegenerateUUIDTools(t *testing.T) {
 		name     string
 		fs       string
 		xfsAdmin string
-		discard  string
 		noTmpDir bool
 		want     []string
 		wantErr  string
 	}{
 		{name: "xfs-clean", fs: "xfs", xfsAdmin: success, want: []string{"xfs_admin -U generate"}},
-		{name: "xfs-log", fs: "xfs", xfsAdmin: dirty, want: []string{"xfs_admin -U generate", "xfs_repair -o force_geometry -L", "xfs_admin -U generate"}},
-		{name: "xfs-log-discard-fails", fs: "xfs", xfsAdmin: dirty, discard: failure, want: []string{"xfs_admin -U generate", "xfs_repair -o force_geometry -L"}, wantErr: "issue619 failure"},
+		{name: "xfs-log", fs: "xfs", xfsAdmin: dirty, want: []string{"xfs_admin -U generate"}, wantErr: "Failed to mount the xfs filesystem on"},
 		{name: "xfs-log-no-tmpdir", fs: "xfs", xfsAdmin: dirty, noTmpDir: true, want: []string{"xfs_admin -U generate"}, wantErr: "no such file"},
 		{name: "xfs-admin-fails", fs: "xfs", xfsAdmin: failure, want: []string{"xfs_admin -U generate"}, wantErr: "issue619 failure"},
-		{name: "btrfs", fs: "btrfs", want: []string{"btrfs rescue zero-log", "btrfstune -f -u"}},
-		{name: "btrfs-discard-fails", fs: "btrfs", discard: failure, want: []string{"btrfs rescue zero-log"}, wantErr: "issue619 failure"},
+		{name: "btrfs", fs: "btrfs", wantErr: "Failed to mount the btrfs filesystem on"},
 		{name: "btrfs-no-tmpdir", fs: "btrfs", noTmpDir: true, wantErr: "no such file"},
 	}
 
@@ -54,7 +51,7 @@ func TestIssue619RegenerateUUIDTools(t *testing.T) {
 				require.NoError(t, os.Mkdir(tmpDir, 0o700))
 			}
 
-			for tool, result := range map[string]string{"xfs_admin": row.xfsAdmin, "xfs_repair": row.discard, "btrfs": row.discard, "btrfstune": ""} {
+			for tool, result := range map[string]string{"xfs_admin": row.xfsAdmin, "xfs_repair": "", "btrfs": "", "btrfstune": ""} {
 				script := fmt.Sprintf("#!/bin/sh\necho \"%s $*\" >> %q\n%s\n", tool, filepath.Join(dir, "calls"), result)
 				require.NoError(t, os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700))
 			}
