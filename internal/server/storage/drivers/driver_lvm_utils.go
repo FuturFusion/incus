@@ -876,8 +876,7 @@ func (d *lvm) renameLogicalVolume(volDevPath string, newVolDevPath string) error
 // lvmValidateName refuses logical volume names whose device-mapper name would exceed the kernel limit.
 func lvmValidateName(vgName string, lvName string) error {
 	// DM_NAME_LEN is 128 bytes including the terminator and every "-" is escaped as "--".
-	dmName := fmt.Sprintf("%s-%s", linux.PathNameEncode(vgName), linux.PathNameEncode(lvName))
-	if len(dmName) > 127 {
+	if len(lvmDeviceName(vgName, lvName)) > 127 {
 		return fmt.Errorf("Logical volume name %q is too long for device-mapper", lvName)
 	}
 

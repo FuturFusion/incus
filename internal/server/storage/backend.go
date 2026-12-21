@@ -12700,13 +12700,19 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 	// Furthest point written by the previous layers of this image.
 	var written int64
 
-	recvBlockVol := func(volName string, conn io.ReadWriteCloser, path string) error {
+	// Receives into the head. Its device is only looked up now, as a snapshot of the volume can have replaced it while the filesystem volume was received.
+	recvBlockVol := func(volName string, conn io.ReadWriteCloser) error {
 		var wrapper *ioprogress.ProgressTracker
 		if volTargetArgs.TrackProgress {
 			wrapper = localMigration.ProgressTracker(op, "block_progress", volName)
 		}
 
-		nbdPath, err := drivers.ConnectQemuNbd(path, "qcow2", "unmap", false)
+		path, err := b.driver.GetVolumeDiskPath(vol)
+		if err != nil {
+			return fmt.Errorf("Error getting block volume disk path: %w", err)
+		}
+
+		nbdPath, err := b.qcow2ConnectHead(vol, path)
 		if err != nil {
 			return err
 		}
@@ -12789,14 +12795,6 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 			// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 			// a snapshot of the main volume for each one.
 			path := internalUtil.AddSlash(parentMountPath)
-			pathBlock := ""
-
-			if vol.IsVMBlock() || (drivers.IsContentBlock(vol.ContentType()) && vol.Type() == drivers.VolumeTypeCustom) {
-				pathBlock, err = b.driver.GetVolumeDiskPath(vol)
-				if err != nil {
-					return fmt.Errorf("Error getting VM block volume disk path: %w", err)
-				}
-			}
 
 			if snapVol.ContentType() != drivers.ContentTypeBlock || snapVol.Type() != drivers.VolumeTypeCustom { // Receive the filesystem snapshot first (as it is sent first).
 				err = recvFSVol(snapVol.Name(), conn, path)
@@ -12807,7 +12805,7 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 
 			// Receive the block snapshot next (if needed).
 			if vol.IsVMBlock() || (vol.ContentType() == drivers.ContentTypeBlock && vol.Type() == drivers.VolumeTypeCustom) {
-				err = recvBlockVol(snapVol.Name(), conn, pathBlock)
+				err = recvBlockVol(snapVol.Name(), conn)
 				if err != nil {
 					return err
 				}
@@ -12841,14 +12839,6 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 		// Setup paths to the main volume. We will receive each snapshot to these paths and then create
 		// a snapshot of the main volume for each one.
 		path := internalUtil.AddSlash(parentMountPath)
-		pathBlock := ""
-
-		if vol.IsVMBlock() || (drivers.IsContentBlock(vol.ContentType()) && vol.Type() == drivers.VolumeTypeCustom) {
-			pathBlock, err = b.driver.GetVolumeDiskPath(vol)
-			if err != nil {
-				return fmt.Errorf("Error getting VM block volume disk path: %w", err)
-			}
-		}
 
 		if !drivers.IsContentBlock(vol.ContentType()) || vol.Type() != drivers.VolumeTypeCustom {
 			// Receive main volume.
@@ -12876,7 +12866,7 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 
 		// Receive the block volume next (if needed).
 		if vol.IsVMBlock() || (drivers.IsContentBlock(vol.ContentType()) && vol.Type() == drivers.VolumeTypeCustom) {
-			err = recvBlockVol(vol.Name(), conn, pathBlock)
+			err = recvBlockVol(vol.Name(), conn)
 			if err != nil {
 				return err
 			}
@@ -12890,6 +12880,29 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 
 	reverter.Success()
 	return nil
+}
+
+// qcow2ConnectHead serves the head of a mounted qcow2 volume at diskPath for writing on an NBD device and returns the device's path.
+func (b *backend) qcow2ConnectHead(vol drivers.Volume, diskPath string) (string, error) {
+	volumePath, err := b.driver.GetQcow2BackingFilePath(vol)
+	if err != nil {
+		return "", err
+	}
+
+	// An open device can't be deactivated, so its number stays with it until qemu-nbd has opened it too.
+	device, err := os.Open(diskPath)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = device.Close() }()
+
+	err = drivers.CheckVolumeDevice(device, volumePath)
+	if err != nil {
+		return "", err
+	}
+
+	return drivers.ConnectQemuNbd(diskPath, "qcow2", "unmap", false)
 }
 
 func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume, projectName string, writer instancewriter.InstanceWriter, basePrefix string, snapshots []string, op *operations.Operation) error {
