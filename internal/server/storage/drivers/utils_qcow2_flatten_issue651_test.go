@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -59,8 +58,9 @@ func TestIssue651FlattenWhileChainRuns(t *testing.T) {
 		return string(out)
 	}
 
+	pidPath := filepath.Join(t.TempDir(), "qsd.pid")
 	ctx, cancel := context.WithCancel(context.Background())
-	daemon := exec.CommandContext(ctx, "qemu-storage-daemon",
+	daemon := exec.CommandContext(ctx, "qemu-storage-daemon", "--pidfile", pidPath,
 		"--blockdev", blockdev("q1", "s1", ""),
 		"--blockdev", blockdev("q2", "s2", "q1"),
 		"--blockdev", blockdev("q3", "s3", "q2"),
@@ -77,19 +77,25 @@ func TestIssue651FlattenWhileChainRuns(t *testing.T) {
 		<-ended
 	})
 
-	// Wait until the layers are held.
-	held := false
-	for range 100 {
-		out, err := exec.Command("qemu-img", "info", path("s1")).CombinedOutput()
-		if err != nil && strings.Contains(string(out), "lock") {
-			held = true
+	// The daemon writes its PID file once it has opened everything. Asking qemu-img before that could take a lock it needs.
+	for deadline := time.Now().Add(time.Minute); ; {
+		_, err := os.Stat(pidPath)
+		if err == nil {
 			break
 		}
 
-		time.Sleep(50 * time.Millisecond)
+		require.True(t, time.Now().Before(deadline), "The daemon didn't open its layers")
+
+		select {
+		case <-ended:
+			require.Fail(t, "The daemon ended before it held its layers")
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 
-	require.True(t, held, "The running chain doesn't hold its layers")
+	out, err := exec.Command("qemu-img", "info", path("s1")).CombinedOutput()
+	require.Error(t, err, "The running chain doesn't hold its layers")
+	require.Contains(t, string(out), "lock")
 
 	// A copy of a snapshot starts as a copy of its layer, still backed by the older layers of the source.
 	for _, snapshot := range []string{"s2", "s3"} {
