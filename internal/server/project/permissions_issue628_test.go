@@ -311,13 +311,14 @@ func TestAllowVolumeMove_SizeZero(t *testing.T) {
 			require.NoError(t, err)
 
 			config := map[string]string{"size": row.size}
+			volumeID := int64(-1)
 			if row.srcProject == "p1" {
-				_, err = tx.CreateStoragePoolVolume(ctx, "p1", "v1", "", db.StoragePoolVolumeTypeCustom, pool, config, db.StoragePoolVolumeContentTypeFS, time.Now())
+				volumeID, err = tx.CreateStoragePoolVolume(ctx, "p1", "v1", "", db.StoragePoolVolumeTypeCustom, pool, config, db.StoragePoolVolumeContentTypeFS, time.Now())
 				require.NoError(t, err)
 			}
 
 			vol := &api.StorageVolume{Name: "v1", StorageVolumePut: api.StorageVolumePut{Config: config}}
-			issue628Check(t, project.AllowVolumeMove(tx, row.srcProject, "pb", "p1", "pa", vol, "v1"), row.refused)
+			issue628Check(t, project.AllowVolumeMove(tx, row.srcProject, volumeID, "p1", "pa", vol, "v1"), row.refused)
 		})
 	}
 }

@@ -1907,7 +1907,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Otherwise this is a move request.
-	return storagePoolVolumeTypePostMove(s, r, srcPoolName, projectName, targetProjectName, &dbVolume.StorageVolume, req)
+	return storagePoolVolumeTypePostMove(s, r, srcPoolName, projectName, targetProjectName, dbVolume.ID, &dbVolume.StorageVolume, req)
 }
 
 func migrateStorageVolume(s *state.State, r *http.Request, sourceVolumeName string, sourcePoolName string, targetNode string, projectName string, req api.StorageVolumePost, op *operations.Operation) error {
@@ -2156,7 +2156,7 @@ func storagePoolVolumeTypePostRename(s *state.State, r *http.Request, poolName s
 }
 
 // storagePoolVolumeTypePostMove handles volume move type POST requests.
-func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName string, requestProjectName string, projectName string, vol *api.StorageVolume, req api.StorageVolumePost) response.Response {
+func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName string, requestProjectName string, projectName string, volumeID int64, vol *api.StorageVolume, req api.StorageVolumePost) response.Response {
 	newVol := *vol
 	newVol.Name = req.Name
 
@@ -2172,7 +2172,7 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 
 	// Check the target project's limits and restrictions.
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeMove(tx, requestProjectName, pool.Name(), projectName, newPool.Name(), vol, newVol.Name)
+		return project.AllowVolumeMove(tx, requestProjectName, volumeID, projectName, newPool.Name(), vol, newVol.Name)
 	})
 	if err != nil {
 		return response.SmartError(err)
@@ -2716,6 +2716,7 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 		// Restore custom volume from snapshot if requested. This should occur first
 		// before applying config changes so that changes are applied to the
 		// restored volume.
+		sizeLeftToUpdate := false
 		if req.Restore != "" {
 			release, err := reserveCustomVolumeChange(customVolumeSnapshotKey{projectName: projectName, poolName: pool.Name(), volumeName: dbVolume.Name})
 			if err != nil {
@@ -2730,12 +2731,22 @@ func storagePoolVolumePut(d *Daemon, r *http.Request) response.Response {
 			if err != nil {
 				return response.SmartError(err)
 			}
+
+			sizeLeftToUpdate = !applySize
 		}
 
 		// Handle custom volume update requests.
 		if updateConfig {
 			err = pool.UpdateCustomVolume(projectName, dbVolume.Name, req.Description, req.Config, op)
 			if err != nil {
+				// The restored volume keeps its recorded size when the update that would have set another one fails.
+				if sizeLeftToUpdate {
+					sizeErr := pool.ApplyCustomVolumeSize(projectName, dbVolume.Name, op)
+					if sizeErr != nil {
+						logger.Warn("Failed giving restored volume its recorded size", logger.Ctx{"project": projectName, "pool": pool.Name(), "volume": dbVolume.Name, "err": sizeErr})
+					}
+				}
+
 				return response.SmartError(err)
 			}
 		}

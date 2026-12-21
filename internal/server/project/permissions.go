@@ -566,7 +566,7 @@ func AllowBucketCreation(tx *db.ClusterTx, projectName string, poolName string) 
 
 // AllowVolumeMove returns an error if moving the given custom volume into the target project would
 // violate the project's limits or restrictions.
-func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, srcPoolName string, projectName string, poolName string, vol *api.StorageVolume, newName string) error {
+func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, volumeID int64, projectName string, poolName string, vol *api.StorageVolume, newName string) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -584,10 +584,10 @@ func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, srcPoolName string
 		}
 	}
 
-	// Drop the source volume from the totals when moving within the same project.
+	// Drop the source volume from the totals when moving within the same project. Its name may also exist on other pools and cluster members.
 	if srcProjectName == projectName {
 		info.Volumes = slices.DeleteFunc(info.Volumes, func(v db.StorageVolumeArgs) bool {
-			return v.Name == vol.Name && v.PoolName == srcPoolName
+			return v.ID == volumeID
 		})
 	}
 

@@ -198,8 +198,14 @@ func TestIssue553CrossPoolRefreshVolumeOnly(t *testing.T) {
 
 			require.NoError(t, err)
 
-			// The target's head holds the source's head, and the target has the expected snapshots.
-			f.requireVolumeData(t, "otherpool", target, importTestData('B'))
+			// The target's head holds the source's head, and the target has the expected snapshots. A refreshed target
+			// keeps its recorded size of 1MiB (issue 647).
+			head := importTestData('B')
+			if !row.copy {
+				head = append(head, make([]byte, 1<<20-len(head))...)
+			}
+
+			f.requireVolumeData(t, "otherpool", target, head)
 			require.Equal(t, row.targetSnap, issue553SnapshotNames(t, dst, target))
 
 			switch row.name {

@@ -370,6 +370,9 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 	respHeader.Refresh = &c.refresh
 	respHeader.VolumeSize = offerHeader.VolumeSize
 
+	// The target's snapshots a refresh removes, set below.
+	var deleteSnapshots []string
+
 	// Translate the legacy MigrationSinkArgs to a VolumeTargetArgs suitable for use
 	// with the new storage layer.
 	myTarget = func(conn io.ReadWriteCloser, op *operations.Operation, args migrationSinkArgs) error {
@@ -385,6 +388,7 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 			RefreshExcludeOlder: args.RefreshExcludeOlder,
 			VolumeSize:          args.VolumeSize,
 			VolumeOnly:          args.VolumeOnly,
+			DeleteSnapshots:     deleteSnapshots,
 		}
 
 		// A zero length Snapshots slice indicates volume only migration in
@@ -461,13 +465,9 @@ func (c *migrationSink) DoStorage(st *state.State, projectName string, poolName 
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, c.refreshExcludeOlder)
 
-		// Delete the extra local snapshots first.
+		// The receive deletes the extra local snapshots first, once the refresh's size is accepted.
 		for _, deleteTargetSnapshotIndex := range deleteTargetSnapshotIndexes {
-			err := pool.DeleteCustomVolumeSnapshot(projectName, targetSnapshots[deleteTargetSnapshotIndex].Name, op)
-			if err != nil {
-				c.sendControl(err)
-				return err
-			}
+			deleteSnapshots = append(deleteSnapshots, targetSnapshots[deleteTargetSnapshotIndex].Name)
 		}
 
 		// Only request to send the snapshots that need updating.

@@ -97,6 +97,8 @@ type VolumeTargetArgs struct {
 	ClusterMoveSourceName string
 	StoragePool           string
 	DependentVolumes      []DependentVolumeArgs
+	Dependent             bool     // A dependent volume of an instance, whose size a refresh of the instance leaves to the drivers.
+	DeleteSnapshots       []string // The target's snapshots a refresh removes, once the volume's size is accepted.
 }
 
 // TypesToHeader converts one or more Types to a MigrationHeader. It uses the first type argument

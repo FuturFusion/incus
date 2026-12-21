@@ -449,6 +449,11 @@ func (b *mockBackend) RestoreCustomVolume(projectName string, volName string, sn
 	return nil
 }
 
+// ApplyCustomVolumeSize gives a custom volume its recorded size.
+func (b *mockBackend) ApplyCustomVolumeSize(projectName string, volName string, op *operations.Operation) error {
+	return nil
+}
+
 // BackupCustomVolume creates a custom volume backup.
 func (b *mockBackend) BackupCustomVolume(projectName string, volName string, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots bool, op *operations.Operation) error {
 	return nil

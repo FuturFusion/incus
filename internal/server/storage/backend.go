@@ -1896,6 +1896,7 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 	// Only send the snapshots that the target needs when refreshing.
 	// There is currently no recorded creation timestamp, so we can only detect changes based on name.
 	var snapshotNames []string
+	var deleteSnapshots []string
 	if snapshots {
 		// Compare snapshots.
 		sourceSnapshotComparable := make([]ComparableSnapshot, 0, len(srcConfig.VolumeSnapshots))
@@ -1929,8 +1930,13 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, excludeOlder)
 
-		// Delete extra snapshots first.
+		// Delete extra snapshots first. Across pools the receiver does it once the refresh's size is accepted.
 		for _, deleteTargetSnapIndex := range deleteTargetSnapshotIndexes {
+			if srcPool != b {
+				deleteSnapshots = append(deleteSnapshots, targetSnaps[deleteTargetSnapIndex].Name)
+				continue
+			}
+
 			err = b.DeleteCustomVolumeSnapshot(projectName, targetSnaps[deleteTargetSnapIndex].Name, op)
 			if err != nil {
 				return err
@@ -1947,7 +1953,8 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 	}
 
 	volStorageName := project.StorageVolume(projectName, volName)
-	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, config)
+	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, util.CloneMap(config))
+	finishSize := func(bool) error { return nil }
 
 	// Get the src volume name on storage.
 	srcVolStorageName := project.StorageVolume(srcProjectName, srcVolName)
@@ -1955,6 +1962,16 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 
 	if srcPool == b {
 		l.Debug("RefreshCustomVolume same-pool mode detected")
+
+		// An existing volume keeps its size or grows to the one this refresh brings.
+		if dstVol != nil && mode != customVolumeRefreshPrechecked {
+			finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, volName, vol, dstVol.Config["size"], config["size"], op)
+			if err != nil {
+				return err
+			}
+
+			defer func() { _ = finishSize(false) }()
+		}
 
 		// Only refresh the snapshots that the target needs.
 		srcSnapVols := make([]drivers.Volume, 0, len(srcConfig.VolumeSnapshots))
@@ -2091,6 +2108,8 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 				Refresh:            true,
 				VolumeOnly:         !snapshots,
 				StoragePool:        srcPoolName,
+				Dependent:          mode == customVolumeRefreshPrechecked,
+				DeleteSnapshots:    deleteSnapshots,
 			}, op)
 			if err != nil {
 				cancel()
@@ -2128,7 +2147,8 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 	}
 
 	reverter.Success()
-	return nil
+
+	return finishSize(true)
 }
 
 // InstanceRefreshIncompleteError is returned by RefreshInstance when the refresh failed after every volume of it was
@@ -7646,7 +7666,7 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 
 	// Prefer using existing volume config (to allow mounting existing volume correctly).
 	if dbVol != nil {
-		volumeConfig = dbVol.Config
+		volumeConfig = util.CloneMap(dbVol.Config)
 	} else {
 		volumeConfig = args.Config
 	}
@@ -7685,11 +7705,38 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 		}
 	}
 
+	// A refreshed volume grows to the size requested, or to the source's device where that is bigger.
+	newSize := args.Config["size"]
+
 	// VolumeSize is set to the actual size of the underlying block device.
 	// The target should use this value if present, otherwise it might get an error like
 	// "no space left on device".
 	if args.VolumeSize > 0 {
-		vol.SetConfigSize(fmt.Sprintf("%d", args.VolumeSize))
+		deviceSize := fmt.Sprintf("%d", args.VolumeSize)
+		vol.SetConfigSize(deviceSize)
+		_, sizeErr := units.ParseByteSizeString(newSize)
+		if newSize == "" || sizeErr != nil || sizeGivesMoreRoom(deviceSize, newSize) {
+			newSize = deviceSize
+		}
+	}
+
+	finishSize := func(bool) error { return nil }
+	if args.Refresh && !args.Dependent {
+		finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, args.Name, vol, dbVol.Config["size"], newSize, op)
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = finishSize(false) }()
+	}
+
+	if args.Refresh {
+		for _, name := range args.DeleteSnapshots {
+			err = b.DeleteCustomVolumeSnapshot(projectName, name, op)
+			if err != nil && !response.IsNotFoundError(err) { // Another refresh of the volume may have deleted it.
+				return err
+			}
+		}
 	}
 
 	// Receive index header from source if applicable and respond confirming receipt.
@@ -7813,7 +7860,8 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	}
 
 	reverter.Success()
-	return nil
+
+	return finishSize(true)
 }
 
 // RenameCustomVolume renames a custom volume and its snapshots.
@@ -9256,11 +9304,7 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 
 	// Without a configured size some drivers would apply the pool's default.
 	if applySize && curVol.Config["size"] != "" {
-		err = b.driver.SetVolumeQuota(vol, curVol.Config["size"], false, op)
-		if err == nil {
-			err = b.qcow2Resize(nil, vol, curVol.Config["size"], op)
-		}
-
+		err = b.applyCustomVolumeSize(vol, curVol.Config["size"], op)
 		// The data is restored, a failed resize must not interrupt what the restore is part of.
 		if err != nil {
 			l.Warn("Failed resizing restored volume to its configured size", logger.Ctx{"size": curVol.Config["size"], "err": err})
@@ -9270,6 +9314,148 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 	b.state.Events.SendLifecycle(projectName, lifecycle.StorageVolumeRestored.Event(vol, string(vol.Type()), projectName, op, logger.Ctx{"snapshot": snapshotName}))
 
 	return nil
+}
+
+// applyCustomVolumeSize gives a custom volume the size, also to its qcow2 image. An empty size changes nothing, as some
+// drivers would apply the pool's default.
+func (b *backend) applyCustomVolumeSize(vol drivers.Volume, size string, op *operations.Operation) error {
+	if size == "" {
+		return nil
+	}
+
+	err := b.driver.SetVolumeQuota(vol, size, false, op)
+	if err != nil {
+		return err
+	}
+
+	return b.qcow2Resize(nil, vol, size, op)
+}
+
+// ApplyCustomVolumeSize gives a custom volume its recorded size again, as a restore does. Without one it's left as it is.
+func (b *backend) ApplyCustomVolumeSize(projectName string, volName string, op *operations.Operation) error {
+	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	if curVol.Config["size"] == "" {
+		return nil
+	}
+
+	dbContentType, err := VolumeContentTypeNameToContentType(curVol.ContentType)
+	if err != nil {
+		return err
+	}
+
+	contentType, err := VolumeDBContentTypeToContentType(dbContentType)
+	if err != nil {
+		return err
+	}
+
+	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, volName), curVol.Config)
+
+	return b.applyCustomVolumeSize(vol, curVol.Config["size"], op)
+}
+
+// recordCustomVolumeSize writes the size of a custom volume into its record. With check, the project's limits are checked
+// in the same transaction, as for the creation of a volume.
+func (b *backend) recordCustomVolumeSize(projectName string, volName string, size string, check bool) error {
+	return b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVol, err := tx.GetStoragePoolVolume(ctx, b.ID(), projectName, db.StoragePoolVolumeTypeCustom, volName, true)
+		if err != nil {
+			return err
+		}
+
+		config := util.CloneMap(dbVol.Config)
+		if size == "" {
+			delete(config, "size")
+		} else {
+			config["size"] = size
+		}
+
+		err = tx.UpdateStoragePoolVolume(ctx, projectName, volName, db.StoragePoolVolumeTypeCustom, b.ID(), dbVol.Description, config)
+		if err != nil {
+			return err
+		}
+
+		if !check {
+			return nil
+		}
+
+		return project.CheckLimits(tx, projectName)
+	})
+}
+
+// sizeGivesMoreRoom returns whether the size a gives a volume more room than the size b, where 0 is unlimited.
+func sizeGivesMoreRoom(a string, b string) bool {
+	aBytes, aErr := units.ParseByteSizeString(a)
+	bBytes, bErr := units.ParseByteSizeString(b)
+	if a == "" || aErr != nil || bErr != nil || bBytes == 0 {
+		return false
+	}
+
+	return aBytes == 0 || aBytes > bBytes
+}
+
+// prepareCustomVolumeRefreshSize gives the volume that a refresh writes into the size it keeps: its recorded size, or the
+// size the refresh brings where that gives more room. A grown size is recorded first, checked against the project's
+// limits as for a creation. The returned function gives the volume that size after a successful transfer, or tries to
+// give it and the record their old size again after a failed one. Only its first call counts. A volume without a
+// recorded size is left to the driver, as before.
+func (b *backend) prepareCustomVolumeRefreshSize(projectName string, volName string, vol drivers.Volume, oldSize string, newSize string, op *operations.Operation) (func(success bool) error, error) {
+	if oldSize == "" {
+		return func(bool) error { return nil }, nil
+	}
+
+	size := oldSize
+	if sizeGivesMoreRoom(newSize, oldSize) {
+		size = newSize
+	}
+
+	recorded := size != oldSize
+	if recorded {
+		err := b.recordCustomVolumeSize(projectName, volName, size, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	vol.SetConfigSize(size)
+
+	// The record keeps the new size, which passed the limits, when the volume can't go back.
+	restore := func() {
+		vol.SetConfigSize(oldSize)
+		err := b.applyCustomVolumeSize(vol, oldSize, op)
+		if err == nil && recorded {
+			err = b.recordCustomVolumeSize(projectName, volName, oldSize, false)
+		}
+
+		if err != nil {
+			b.logger.Warn("Failed giving custom volume its size again after a failed refresh", logger.Ctx{"project": projectName, "volume": volName, "size": oldSize, "err": err})
+		}
+	}
+
+	done := false
+	finish := func(success bool) error {
+		if done {
+			return nil
+		}
+
+		done = true
+		if !success {
+			restore()
+			return nil
+		}
+
+		err := b.applyCustomVolumeSize(vol, size, op)
+		if err != nil && recorded {
+			restore()
+		}
+
+		return err
+	}
+
+	return finish, nil
 }
 
 func (b *backend) createStorageStructure(path string) error {
@@ -13435,6 +13621,7 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			Config:             info.Config.DependentVolumes[idx].Volume.Config,
 			Snapshots:          snapshots,
 			VolumeSize:         dependentVol.VolumeSize,
+			Dependent:          true,
 		}
 
 		// Only clean up dependent volumes that didn't exist before the receive.
