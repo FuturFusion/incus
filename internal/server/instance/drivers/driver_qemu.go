@@ -13790,6 +13790,9 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	// Set once the guest may have run here, so that no rollback reclaims the target anymore.
 	var executionCommitted bool
 
+	// Set once a refresh has all its volumes, which then stay whatever happens, together with the records of the new snapshots.
+	var refreshReceived bool
+
 	g.Go(func() (retErr error) {
 		defer func() {
 			fsTransferErr = retErr
@@ -13902,7 +13905,12 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						return fmt.Errorf("Failed creating instance snapshot record %q: %w", snapArgs.Name, err)
 					}
 
-					reverter.Add(cleanup)
+					reverter.Add(func() {
+						if !refreshReceived {
+							cleanup()
+						}
+					})
+
 					defer snapInstOp.Done(err)
 				}
 			}
@@ -13912,6 +13920,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		if err != nil {
 			return fmt.Errorf("Failed creating instance on target: %w", err)
 		}
+
+		refreshReceived = volTargetArgs.Refresh
 
 		isRemoteClusterMove := clusterMove && poolInfo.Remote
 
