@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -4574,7 +4575,14 @@ func (b *backend) mountDiskLayer(disk snapshotDisk, layer drivers.Volume, regist
 
 	// An interrupted snapshot deletion can leave a layer under its temporary name. Creations and deletions of the snapshots rename the same volumes, a busy lock leaves it there.
 	renamed := false
-	unlock, _ := locking.TryLock(volumeSnapshotsLockName(b.name, disk.vol.Type(), disk.vol.Name()))
+	lockName := volumeSnapshotsLockName(b.name, disk.vol.Type(), disk.vol.Name())
+	unlock, _ := locking.TryLock(lockName)
+	_, starting := attachedVolumeLocks.Load(lockName)
+	if unlock == nil && starting {
+		// The instance that is being started with the volume holds the lock for this mount.
+		unlock = func() {}
+	}
+
 	if unlock == nil {
 		l.Warn("Not repairing the names of qcow2 layers while the snapshots are in use")
 	} else {
@@ -4761,10 +4769,10 @@ func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation
 	}
 
 	// Only block volumes have a qcow2 image, filesystem volumes just inherit the key from the pool.
-	backingPaths := []string{}
+	var backingPaths, volumePaths []string
 	if vol.IsVMBlock() && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Fetch backing chain for a qcow2 formatted volume.
-		backingPaths, err = b.qcow2BackingPaths(vol, diskPath, inst.Project().Name)
+		backingPaths, volumePaths, err = b.qcow2BackingPaths(vol, diskPath, inst.Project().Name)
 		if err != nil {
 			return nil, err
 		}
@@ -4773,6 +4781,7 @@ func (b *backend) mountInstance(inst instance.Instance, op *operations.Operation
 	mountInfo := &MountInfo{
 		DiskPath:    diskPath,
 		BackingPath: backingPaths,
+		VolumePaths: volumePaths,
 	}
 
 	reverter.Success() // From here on it is up to caller to call UnmountInstance() when done.
@@ -5017,7 +5026,7 @@ func volumeSnapshotsLockName(poolName string, volType drivers.VolumeType, volSto
 	return drivers.OperationLockName("VolumeSnapshots", poolName, volType, "", volStorageName)
 }
 
-// lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots and renames of the volume, as each can replace its head and relies on the order of its snapshots.
+// lockVolumeSnapshots excludes other creations, deletions and restores of the volume's snapshots and renames of the volume, as each can replace its head and relies on the order of its snapshots. The start of a VM holds it for the volumes attached to it.
 func (b *backend) lockVolumeSnapshots(volType drivers.VolumeType, volStorageName string) (locking.UnlockFunc, error) {
 	return locking.Lock(context.TODO(), volumeSnapshotsLockName(b.name, volType, volStorageName))
 }
@@ -5025,6 +5034,98 @@ func (b *backend) lockVolumeSnapshots(volType drivers.VolumeType, volStorageName
 // VolumeSnapshotsLocked returns whether a creation or deletion of the volume's snapshots would have to wait.
 func VolumeSnapshotsLocked(poolName string, volType drivers.VolumeType, volStorageName string) bool {
 	return locking.Locked(volumeSnapshotsLockName(poolName, volType, volStorageName))
+}
+
+// attachedVolumeLocks holds the names of the volume locks that starting instances hold, whose mounts may repair a volume's layers under them.
+var attachedVolumeLocks sync.Map
+
+// lockAttachedVolume is lockVolumeSnapshots for the start of an instance, whose wait ends with the daemon.
+func (b *backend) lockAttachedVolume(inst instance.Instance, volStorageName string) (locking.UnlockFunc, error) {
+	lockName := volumeSnapshotsLockName(b.name, drivers.VolumeTypeCustom, volStorageName)
+	unlock, _ := locking.TryLock(lockName)
+	if unlock == nil {
+		b.logger.Info("Waiting for a change of an attached volume's snapshots before the start", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "volume": volStorageName})
+
+		var err error
+		unlock, err = locking.Lock(b.state.ShutdownCtx, lockName)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	attachedVolumeLocks.Store(lockName, struct{}{})
+
+	return sync.OnceFunc(func() {
+		attachedVolumeLocks.Delete(lockName)
+		unlock()
+	}), nil
+}
+
+// LockAttachedVolumes keeps the snapshots of the qcow2 volumes attached to an instance unchanged until the returned function is called, as a change replaces the volumes that a start has looked up or opened. It waits for changes in progress.
+func LockAttachedVolumes(s *state.State, inst instance.Instance) (locking.UnlockFunc, error) {
+	type attachedVolume struct {
+		pool        *backend
+		storageName string
+	}
+
+	volumes := []attachedVolume{}
+	for _, dev := range inst.ExpandedDevices().Sorted() {
+		if dev.Config["type"] != "disk" || dev.Config["pool"] == "" || internalInstance.IsRootDiskDevice(dev.Config) {
+			continue
+		}
+
+		diskPool, err := LoadByName(s, dev.Config["pool"])
+		if err != nil {
+			return nil, err
+		}
+
+		b, ok := diskPool.(*backend)
+		if !ok {
+			continue
+		}
+
+		projectName, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+		if err != nil {
+			return nil, err
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		vol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			// The start of the device reports it. Instances that share a profile must not wait for each other here.
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		if vol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && vol.ContentType == db.StoragePoolVolumeContentTypeNameBlock {
+			volumes = append(volumes, attachedVolume{pool: b, storageName: project.StorageVolume(projectName, volName)})
+		}
+	}
+
+	// Instances sharing volumes take them in the same order.
+	slices.SortFunc(volumes, func(a attachedVolume, b attachedVolume) int {
+		return cmp.Or(cmp.Compare(a.pool.name, b.pool.name), cmp.Compare(a.storageName, b.storageName))
+	})
+
+	volumes = slices.CompactFunc(volumes, func(a attachedVolume, b attachedVolume) bool {
+		return a.pool.name == b.pool.name && a.storageName == b.storageName
+	})
+
+	unlocks := revert.New()
+	for _, vol := range volumes {
+		unlock, err := vol.pool.lockAttachedVolume(inst, vol.storageName)
+		if err != nil {
+			unlocks.Fail()
+			return nil, err
+		}
+
+		unlocks.Add(revert.Hook(unlock))
+	}
+
+	return unlocks.Fail, nil
 }
 
 // CreateInstanceSnapshot creates a snapshot of an instance volume.
@@ -8904,7 +9005,7 @@ func (b *backend) mountCustomVolume(projectName, volName string, user func() (in
 	reverter.Add(release)
 
 	// Only block volumes have a qcow2 image, filesystem volumes just inherit the key from the pool.
-	backingPaths := []string{}
+	var backingPaths []string
 	if vol.IsCustomBlock() && vol.Config()["block.type"] == drivers.BlockVolumeTypeQcow2 {
 		// Get the location of the disk block device.
 		diskPath, err := b.driver.GetVolumeDiskPath(vol)
@@ -8913,7 +9014,7 @@ func (b *backend) mountCustomVolume(projectName, volName string, user func() (in
 		}
 
 		// Fetch backing chain for a qcow2 formatted volume.
-		backingPaths, err = b.qcow2BackingPaths(vol, diskPath, projectName)
+		backingPaths, mountInfo.VolumePaths, err = b.qcow2BackingPaths(vol, diskPath, projectName)
 		if err != nil {
 			return nil, err
 		}
@@ -9329,6 +9430,13 @@ func (b *backend) DeleteCustomVolumeSnapshot(projectName, volName string, op *op
 
 	defer unlock()
 
+	return b.deleteCustomVolumeSnapshotLocked(projectName, volName, op)
+}
+
+// deleteCustomVolumeSnapshotLocked removes a custom volume snapshot, its caller holds the lock of the volume's snapshots.
+func (b *backend) deleteCustomVolumeSnapshotLocked(projectName, volName string, op *operations.Operation) error {
+	parentName, _, _ := api.GetParentAndSnapshotName(volName)
+
 	// Get the volume.
 	volume, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
@@ -9425,6 +9533,14 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 		return errors.New("Invalid snapshot name")
 	}
 
+	// Keep other changes of the volume's snapshots, and the start of an instance using it, out until the volume is complete.
+	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, project.StorageVolume(projectName, volName))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	// Get current volume.
 	curVol, err := VolumeDBGet(b, projectName, volName, drivers.VolumeTypeCustom)
 	if err != nil {
@@ -9469,7 +9585,7 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 
 	deleteSnapshots := func(snapshots []string) error {
 		for _, snapName := range snapshots {
-			err := b.DeleteCustomVolumeSnapshot(projectName, fmt.Sprintf("%s/%s", volName, snapName), op)
+			err := b.deleteCustomVolumeSnapshotLocked(projectName, fmt.Sprintf("%s/%s", volName, snapName), op)
 			if err != nil {
 				return err
 			}
@@ -9482,7 +9598,7 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 		if curVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
 			fullSnapName := fmt.Sprintf("%s/%s", volName, snapshotName)
 			snapVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, fullSnapName), curVol.Config)
-			return b.qcow2RestoreSnapshot(vol, snapVol, projectName, op)
+			return b.qcow2RestoreSnapshotLocked(vol, snapVol, projectName, op)
 		}
 
 		return b.driver.RestoreVolume(vol, snapshotName, op)
@@ -11295,7 +11411,7 @@ func holdQcow2Layer(snapVol drivers.Volume, reverter *revert.Reverter) func() {
 }
 
 // qcow2CreateSnapshot creates the QCOW2 volume snapshot.
-// With a batch and a running instance, the disk is only prepared and the returned hook reverts that
+// With a batch, which needs a running instance, the disk is only prepared and the returned hook reverts that
 // preparation, it must be kept until the batch is committed.
 func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume, projectName string, inst instance.Instance, devName string, stateful bool, batch *qcow2SnapshotBatch, op *operations.Operation) (revert.Hook, error) {
 	// Return if this is not a qcow2 image.
@@ -11320,8 +11436,13 @@ func (b *backend) qcow2CreateSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	}
 
 	running := inst != nil && inst.IsRunning()
-	if !running || stateful {
+	if stateful {
 		batch = nil
+	}
+
+	// Only the running instance can switch the disks of a batch, so a snapshot completed without it would never be reverted.
+	if batch != nil && !running {
+		return nil, errors.New("The instance stopped during the creation of its snapshot")
 	}
 
 	// For a running instance, mount the snapshot to increase the volume's refCount.
@@ -11490,7 +11611,12 @@ func (b *backend) qcow2RestoreSnapshot(vol drivers.Volume, snapVol drivers.Volum
 
 	defer unlock()
 
-	err = b.qcow2CanRestoreSnapshot(vol, snapVol, projectName)
+	return b.qcow2RestoreSnapshotLocked(vol, snapVol, projectName, op)
+}
+
+// qcow2RestoreSnapshotLocked restores the QCOW2 volume snapshot, its caller holds the lock of the volume's snapshots.
+func (b *backend) qcow2RestoreSnapshotLocked(vol drivers.Volume, snapVol drivers.Volume, projectName string, op *operations.Operation) error {
+	err := b.qcow2CanRestoreSnapshot(vol, snapVol, projectName)
 	if err != nil {
 		return err
 	}
@@ -11804,7 +11930,8 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			_, err = b.driver.UnmountVolumeSnapshot(fsVol, op)
 
 			defer func() {
-				if committed {
+				// An instance that has stopped meanwhile gave back its references, also the one of the snapshot's disk.
+				if committed || !snapVol.MountInUse() {
 					return
 				}
 
@@ -12116,10 +12243,15 @@ func (b *backend) qcow2Resize(inst instance.Instance, vol drivers.Volume, size s
 	}, op)
 }
 
-// qcow2BackingPaths returns information about the backing chain of a qcow2 image.
-func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, projectName string) ([]string, error) {
+// qcow2BackingPaths returns the devices of the backing chain of a qcow2 image, and the paths that name the volumes of the image and of its chain.
+func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, projectName string) ([]string, []string, error) {
 	if vol.Config()["block.type"] != drivers.BlockVolumeTypeQcow2 {
-		return nil, nil
+		return nil, nil, nil
+	}
+
+	volumePath, err := b.driver.GetQcow2BackingFilePath(vol)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	backingPaths := []string{}
@@ -12129,14 +12261,14 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 	_, volName := project.StorageVolumeParts(vol.Name())
 	volSnaps, err := VolumeDBSnapshotsGet(b, projectName, volName, vol.Type())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, snap := range volSnaps {
 		currentSnapVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, snap.Name, vol.Type()), nil)
 		currentSnapVolDiskPath, err := b.driver.GetQcow2BackingFilePath(currentSnapVol)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		_, snapName, _ := api.GetParentAndSnapshotName(snap.Name)
@@ -12172,10 +12304,10 @@ func (b *backend) qcow2BackingPaths(vol drivers.Volume, diskPath string, project
 		return nil
 	}, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return backingPaths, nil
+	return backingPaths, append([]string{volumePath}, chainPaths...), nil
 }
 
 // qcow2MissingBackingSnapshotError returns the error for a layer of a qcow2 volume's chain that matches none of its

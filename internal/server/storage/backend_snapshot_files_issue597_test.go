@@ -726,7 +726,8 @@ func TestIssue597StopDuringCreation(t *testing.T) {
 // TestIssue597StoppedVM checks that a snapshot of a stopped VM leaves nothing referenced or active.
 func TestIssue597StoppedVM(t *testing.T) {
 	for _, kind := range issue597Kinds() {
-		if kind.stateful {
+		// Both need a running VM.
+		if kind.stateful || kind.batched {
 			continue
 		}
 

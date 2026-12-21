@@ -1395,6 +1395,16 @@ func (d *lvm) activateVolumeShared(vol Volume) error {
 	return nil
 }
 
+// deviceMounted returns whether a filesystem is mounted from the device.
+func deviceMounted(devPath string) (bool, error) {
+	mounts, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		return false, err
+	}
+
+	return slices.ContainsFunc(strings.Split(string(mounts), "\n"), func(line string) bool { return strings.HasPrefix(line, devPath+" ") }), nil
+}
+
 // deactivateVolume deactivates an LVM logical volume if present. Returns true if deactivated, false if not.
 func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 	var volPath string
@@ -1416,7 +1426,7 @@ func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 		volPath = d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, parent)
 	}
 
-	_, err := d.lvmDevPath(volPath)
+	devPath, err := d.lvmDevPath(volPath)
 	if errors.Is(err, os.ErrNotExist) {
 		// Already deactivated.
 		return false, nil
@@ -1425,6 +1435,18 @@ func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 	if err != nil {
 		// Actual failure.
 		return false, err
+	}
+
+	// The configs of a VM's qcow2 snapshots are mounted from its own config volume, the last of these mounts to go deactivates it.
+	if vol.IsVMFilesystem() && !d.usesThinpool() {
+		mounted, err := deviceMounted(devPath)
+		if err != nil {
+			return false, err
+		}
+
+		if mounted {
+			return false, nil
+		}
 	}
 
 	lvmActivation.Lock()

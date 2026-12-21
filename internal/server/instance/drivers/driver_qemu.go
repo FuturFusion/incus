@@ -2405,6 +2405,125 @@ func (d *qemu) startupHook(monitor *qmp.Monitor, stage string) error {
 	return d.runStartupScriptlet(monitor, stage)
 }
 
+// loadStartDevices loads the devices that a start starts, and checks all of them.
+func (d *qemu) loadStartDevices() ([]device.Device, error) {
+	sortedDevices := d.expandedDevices.Sorted()
+	startDevices := make([]device.Device, 0, len(sortedDevices))
+
+	// Load devices in sorted order, this ensures that device mounts are added in path order.
+	// Loading all devices first means that validation of all devices occurs before starting any of them.
+	for _, entry := range sortedDevices {
+		dev, err := d.deviceLoad(d, entry.Name, entry.Config, false)
+		if err != nil {
+			if errors.Is(err, device.ErrUnsupportedDevType) {
+				continue // Skip unsupported device (allows for mixed instance type profiles).
+			}
+
+			return nil, fmt.Errorf("Failed start validation for device %q: %w", entry.Name, err)
+		}
+
+		// Run pre-start of check all devices before starting any device to avoid expensive revert.
+		err = dev.PreStartCheck()
+		if err != nil {
+			return nil, fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
+		}
+
+		startDevices = append(startDevices, dev)
+	}
+
+	return startDevices, nil
+}
+
+// startupSnapshot takes the snapshot of an "@startup" schedule, if there is one. The caller holds the lock on the instance's snapshots.
+func (d *qemu) startupSnapshot() error {
+	snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
+	if err != nil {
+		return fmt.Errorf("Failed getting startup snapshot info: %w", err)
+	}
+
+	if snapName == "" || expiry == nil {
+		return nil
+	}
+
+	// A start that can't succeed is often tried again, don't let each attempt leave a snapshot.
+	_, err = d.loadStartDevices()
+	if err != nil {
+		return err
+	}
+
+	// Mounting the disks once also puts back the names of volumes that an interrupted snapshot deletion left under a temporary one.
+	_, err = d.mount()
+	if err != nil {
+		return err
+	}
+
+	err = d.unmount()
+	if err != nil && !errors.Is(err, storageDrivers.ErrInUse) {
+		return fmt.Errorf("Failed unmounting instance: %w", err)
+	}
+
+	err = d.checkAttachedVolumes()
+	if err != nil {
+		return err
+	}
+
+	err = d.snapshotLocked(snapName, *expiry, false)
+	if err != nil {
+		return fmt.Errorf("Failed taking startup snapshot: %w", err)
+	}
+
+	return nil
+}
+
+// checkAttachedVolumes mounts each attached volume once.
+func (d *qemu) checkAttachedVolumes() error {
+	unlock, err := storagePools.LockAttachedVolumes(d.state, d)
+	if err != nil {
+		return fmt.Errorf("Failed locking the snapshots of the attached volumes: %w", err)
+	}
+
+	defer unlock()
+
+	storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.project.Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	for _, dev := range d.expandedDevices.Sorted() {
+		if dev.Config["type"] != "disk" || dev.Config["pool"] == "" || internalInstance.IsRootDiskDevice(dev.Config) || !util.IsTrueOrEmpty(dev.Config["attached"]) {
+			continue
+		}
+
+		diskPool, err := storagePools.LoadByName(d.state, dev.Config["pool"])
+		if err != nil {
+			return fmt.Errorf("Failed loading storage pool: %w", err)
+		}
+
+		// QEMU opens the block volumes of Ceph itself, the kernel may not support all their features.
+		if diskPool.Driver().Info().Name == "ceph" && dev.Config["path"] == "" {
+			continue
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		_, err = diskPool.MountCustomVolume(storageProjectName, volName, nil)
+		if err != nil {
+			// The start decides whether it can do without an optional volume.
+			if util.IsFalse(dev.Config["required"]) || util.IsTrue(dev.Config["optional"]) {
+				continue
+			}
+
+			return fmt.Errorf("Failed mounting volume of disk %q: %w", dev.Name, err)
+		}
+
+		_, err = diskPool.UnmountCustomVolume(storageProjectName, volName, nil)
+		if err != nil && !errors.Is(err, storageDrivers.ErrInUse) {
+			return fmt.Errorf("Failed unmounting volume of disk %q: %w", dev.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // start starts the instance, can use an existing InstanceOperation lock and marks executionCommitted once the guest may run.
 func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executionCommitted *bool) (retErr error) {
 	d.logger.Debug("Start started", logger.Ctx{"stateful": stateful})
@@ -2423,7 +2542,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 
 	// Setup a new operation if needed.
 	if op == nil {
-		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionStart, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
+		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionStart, []operationlock.Action{operationlock.ActionRestart}, false, false)
 		if err != nil {
 			if errors.Is(err, operationlock.ErrNonReusuableSucceeded) {
 				// An existing matching operation has now succeeded, return.
@@ -2433,6 +2552,10 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 			return fmt.Errorf("Failed to create instance start operation: %w", err)
 		}
 	}
+
+	// Snapshot changes that wait for the start must find the instance running or completely cleaned up, so this runs last.
+	diskLocks := revert.New()
+	defer diskLocks.Fail()
 
 	// Complete the operation with the error returned by start.
 	defer func() {
@@ -2484,6 +2607,15 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		reverter.Add(d.numaReservationClear)
 	}
 
+	// Wait for a change of the instance's snapshots and keep others out until it counts as running, as they replace the volumes that a start looks up and opens.
+	unlockSnapshots, _, err := d.lockSnapshots()
+	if err != nil {
+		op.Done(err)
+		return err
+	}
+
+	diskLocks.Add(revert.Hook(unlockSnapshots))
+
 	// Refuse to start on top of a QEMU process that outlived its pid file.
 	stalePID := d.findQemuPID()
 	if stalePID > 0 {
@@ -2520,6 +2652,26 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	for _, socketPath := range []string{d.consolePath(), d.spicePath(), d.monitorPath(), d.nbdPath()} {
 		_ = os.Remove(socketPath)
 	}
+
+	// Snapshot if needed, before the disks for QEMU are looked up as the snapshot replaces their volumes.
+	// A migration target continues the source's guest so it takes no startup snapshot.
+	if executionCommitted == nil {
+		err = d.startupSnapshot()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+	}
+
+	// The snapshots of attached volumes can be changed on their own.
+	unlockVolumes, err := storagePools.LockAttachedVolumes(d.state, d)
+	if err != nil {
+		err = fmt.Errorf("Failed locking the snapshots of the attached volumes: %w", err)
+		op.Done(err)
+		return err
+	}
+
+	diskLocks.Add(revert.Hook(unlockVolumes))
 
 	// Mount the instance's config volume.
 	mountInfo, err := d.mount()
@@ -2672,31 +2824,10 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	devConfs := make([]*deviceConfig.RunConfig, 0, len(d.expandedDevices))
 	postStartHooks := []func() error{}
 
-	sortedDevices := d.expandedDevices.Sorted()
-	startDevices := make([]device.Device, 0, len(sortedDevices))
-
-	// Load devices in sorted order, this ensures that device mounts are added in path order.
-	// Loading all devices first means that validation of all devices occurs before starting any of them.
-	for _, entry := range sortedDevices {
-		dev, err := d.deviceLoad(d, entry.Name, entry.Config, false)
-		if err != nil {
-			if errors.Is(err, device.ErrUnsupportedDevType) {
-				continue // Skip unsupported device (allows for mixed instance type profiles).
-			}
-
-			err = fmt.Errorf("Failed start validation for device %q: %w", entry.Name, err)
-			op.Done(err)
-			return err
-		}
-
-		// Run pre-start of check all devices before starting any device to avoid expensive revert.
-		err = dev.PreStartCheck()
-		if err != nil {
-			op.Done(err)
-			return fmt.Errorf("Failed pre-start check for device %q: %w", dev.Name(), err)
-		}
-
-		startDevices = append(startDevices, dev)
+	startDevices, err := d.loadStartDevices()
+	if err != nil {
+		op.Done(err)
+		return err
 	}
 
 	// Start devices in order.
@@ -2768,25 +2899,6 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	if err != nil {
 		op.Done(err)
 		return err
-	}
-
-	// Snapshot if needed, a migration target continues the source's guest so it takes no startup snapshot.
-	if executionCommitted == nil {
-		snapName, expiry, err := d.getStartupSnapNameAndExpiry(d)
-		if err != nil {
-			err = fmt.Errorf("Failed getting startup snapshot info: %w", err)
-			op.Done(err)
-			return err
-		}
-
-		if snapName != "" && expiry != nil {
-			err := d.snapshot(snapName, *expiry, false)
-			if err != nil {
-				err = fmt.Errorf("Failed taking startup snapshot: %w", err)
-				op.Done(err)
-				return err
-			}
-		}
 	}
 
 	// Setup the CPU.
@@ -3412,6 +3524,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	err = d.startupHook(monitor, "post-start")
 	if err != nil {
 		op.Done(err)
+		diskLocks.Fail() // The stop may restart the instance.
 
 		// Shut down the VM if the post-start commands fail.
 		_ = d.Stop(false)
@@ -3422,6 +3535,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	err = d.runHooks(postStartHooks)
 	if err != nil {
 		op.Done(err) // Must come before Stop() otherwise stop will not proceed.
+		diskLocks.Fail()
 
 		// Shut down the VM if hooks fail.
 		_ = d.Stop(false)
@@ -6860,6 +6974,7 @@ func (d *qemu) addRootDriveConfig(qemuDev map[string]any, mountInfo *storagePool
 		DevPath:      devPath,
 		DataFilePath: dataFilePath,
 		BackingPath:  mountInfo.BackingPath,
+		VolumePaths:  mountInfo.VolumePaths,
 		Opts:         rootDriveConf.Opts,
 		TargetPath:   rootDriveConf.TargetPath,
 		Limits:       rootDriveConf.Limits,
@@ -7368,7 +7483,16 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 		} else {
 			permissions := driveOpenFlags(readonly, directCache)
 
-			f, err := os.OpenFile(driveConf.DevPath, permissions, 0)
+			volumePath := ""
+			if len(driveConf.VolumePaths) > 0 {
+				if len(driveConf.VolumePaths) != len(driveConf.BackingPath)+1 {
+					return fmt.Errorf("Unexpected number of volumes for disk device %q", driveConf.DevName)
+				}
+
+				volumePath = driveConf.VolumePaths[0]
+			}
+
+			f, err := openDiskVolume(driveConf.DevPath, permissions, volumePath)
 			if err != nil {
 				return fmt.Errorf("Failed opening file descriptor for disk device %q: %w", driveConf.DevName, err)
 			}
@@ -7455,7 +7579,7 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 
 				// If there are any children, load block information about them.
 				if len(driveConf.BackingPath) > 0 {
-					backingBlockDev, err := d.qcow2BlockDev(m, nodeName, aioMode, directCache, noFlushCache, permissions, readonly, driveConf.BackingPath, 0)
+					backingBlockDev, err := d.qcow2BlockDev(m, nodeName, aioMode, directCache, noFlushCache, permissions, readonly, driveConf.BackingPath, driveConf.VolumePaths, 0)
 					if err != nil {
 						return err
 					}
@@ -8518,6 +8642,12 @@ func (d *qemu) snapshot(name string, expiry time.Time, stateful bool) error {
 		d = current
 	}
 
+	return d.snapshotLocked(name, expiry, stateful)
+}
+
+// snapshotLocked takes a snapshot, its caller holds the lock of the instance's snapshots.
+func (d *qemu) snapshotLocked(name string, expiry time.Time, stateful bool) error {
+	var err error
 	var monitor *qmp.Monitor
 	var wasPaused bool
 
@@ -10284,7 +10414,7 @@ func (d *qemu) Delete(force bool, cleanupDependencies bool) error {
 	if d.IsSnapshot() {
 		var unlock locking.UnlockFunc
 
-		unlock, _, err = d.lockSnapshots()
+		unlock, err = d.lockSnapshotsAfterStart()
 		if err != nil {
 			return err
 		}
@@ -17580,6 +17710,22 @@ func (d *qemu) Qcow2BlockCount(devName string) (int, error) {
 	return len(blockDevs), nil
 }
 
+// openDiskVolume opens the device of a disk. With the path of its volume, the device is refused when it isn't that volume any more, as the number of a replaced volume is soon another's.
+func openDiskVolume(devPath string, flags int, volumePath string) (*os.File, error) {
+	f, err := os.OpenFile(devPath, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	err = storageDrivers.CheckVolumeDevice(f, volumePath)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	return f, nil
+}
+
 func (d *qemu) isQCOW2(devPath string) (bool, error) {
 	imgInfo, err := storageDrivers.Qcow2Info(devPath)
 	if err != nil {
@@ -17635,11 +17781,17 @@ func (d *qemu) qcow2L2CacheSizeFromFile(path string) (int64, error) {
 	return d.qcow2L2CacheSize(int64(imgInfo.VirtualSize), int64(imgInfo.ClusterSize), imgInfo.FormatSpecific.Data.ExtendedL2)
 }
 
-func (d *qemu) qcow2BlockDev(m *qmp.Monitor, nodeName string, aioMode string, directCache bool, noFlushCache bool, permissions int, readonly bool, backingPaths []string, iter int) (string, error) {
+func (d *qemu) qcow2BlockDev(m *qmp.Monitor, nodeName string, aioMode string, directCache bool, noFlushCache bool, permissions int, readonly bool, backingPaths []string, volumePaths []string, iter int) (string, error) {
 	devName := backingPaths[0]
 	backingNodeName := qcow2BackingName(nodeName, iter)
 
-	f, err := os.OpenFile(devName, permissions, 0)
+	// The first volume is the one of the disk itself.
+	volumePath := ""
+	if iter+1 < len(volumePaths) {
+		volumePath = volumePaths[iter+1]
+	}
+
+	f, err := openDiskVolume(devName, permissions, volumePath)
 	if err != nil {
 		return "", fmt.Errorf("Failed opening file descriptor for disk device %q: %w", devName, err)
 	}
@@ -17679,7 +17831,7 @@ func (d *qemu) qcow2BlockDev(m *qmp.Monitor, nodeName string, aioMode string, di
 
 	// If there are any children, load block information about them.
 	if len(backingPaths) > 1 {
-		parentNodeName, err := d.qcow2BlockDev(m, nodeName, aioMode, directCache, noFlushCache, permissions, readonly, backingPaths[1:], iter+1)
+		parentNodeName, err := d.qcow2BlockDev(m, nodeName, aioMode, directCache, noFlushCache, permissions, readonly, backingPaths[1:], volumePaths, iter+1)
 		if err != nil {
 			return "", err
 		}

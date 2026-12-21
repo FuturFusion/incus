@@ -106,17 +106,13 @@ func TestIssue597ConfigTaskNextToOtherUser(t *testing.T) {
 // TestIssue597BlockVolumeOfLastUser checks that the last user of a VM's disk deactivates the block volume also while the config volume has another user, and nobody else does.
 func TestIssue597BlockVolumeOfLastUser(t *testing.T) {
 	// Any block device can stand for the logical volumes, only its path is looked up.
-	devices, err := os.ReadDir("/sys/dev/block")
-	if err != nil || len(devices) == 0 {
-		t.Skip("No block device to stand for the logical volumes")
-	}
-
-	d, f, vol := issue597Volume(t, devices[0].Name())
+	devNum, _ := issue705Device(t)
+	d, f, vol := issue597Volume(t, devNum)
 	f.setFlag(t, "active")
 	config := vol.NewVMBlockFilesystemVolume()
 
 	// The backup file is written to the config volume while two requests have the disk mounted.
-	err = d.MountVolume(config, nil)
+	err := d.MountVolume(config, nil)
 	require.NoError(t, err)
 	for range 2 {
 		config.MountRefCountIncrement()

@@ -28,6 +28,7 @@ type VolumeUsage struct {
 type MountInfo struct {
 	DiskPath    string                               // The location of the block disk (if supported).
 	BackingPath []string                             // The location of the block disk (backing disk for qcow2).
+	VolumePaths []string                             // The paths naming the volumes of the block disk and of its backing disks (qcow2).
 	PostHooks   []func(inst instance.Instance) error // Hooks to be called following a mount.
 }
 

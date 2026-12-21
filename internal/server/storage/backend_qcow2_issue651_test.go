@@ -82,12 +82,13 @@ func TestIssue653LayerWithoutRecord(t *testing.T) {
 		issue653Chain(t, f, "vm1", "vm1@snap1", "vm1@snap0")
 		vol := f.b.GetVolume(drivers.VolumeTypeVM, drivers.ContentTypeBlock, "vm1", config)
 
-		paths, err := f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "vm1"), api.ProjectDefaultName)
+		paths, volumePaths, err := f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "vm1"), api.ProjectDefaultName)
 		require.NoError(t, err)
+		require.Equal(t, []string{filepath.Join(f.d.dir, "vm1"), filepath.Join(f.d.dir, "vm1@snap1"), filepath.Join(f.d.dir, "vm1@snap0")}, volumePaths)
 		require.Equal(t, []string{filepath.Join(f.d.dir, "vm1@snap1"), filepath.Join(f.d.dir, "vm1@snap0")}, paths)
 
 		require.NoError(t, VolumeDBDelete(f.b, api.ProjectDefaultName, "vm1/snap0", drivers.VolumeTypeVM))
-		_, err = f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "vm1"), api.ProjectDefaultName)
+		_, _, err = f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "vm1"), api.ProjectDefaultName)
 		require.ErrorContains(t, err, `"vm1/snap0"`)
 		require.ErrorContains(t, err, filepath.Join(f.d.dir, "vm1@snap0"))
 		require.ErrorContains(t, err, "delete it")
@@ -99,7 +100,7 @@ func TestIssue653LayerWithoutRecord(t *testing.T) {
 		vol := f.b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentTypeBlock, "default_vol", config)
 
 		require.NoError(t, VolumeDBDelete(f.b, api.ProjectDefaultName, "vol/snap0", drivers.VolumeTypeCustom))
-		_, err := f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "default_vol"), api.ProjectDefaultName)
+		_, _, err := f.b.qcow2BackingPaths(vol, filepath.Join(f.d.dir, "default_vol"), api.ProjectDefaultName)
 		require.ErrorContains(t, err, filepath.Join(f.d.dir, "default_vol@snap0"))
 		require.ErrorContains(t, err, `"vol"`)
 	})

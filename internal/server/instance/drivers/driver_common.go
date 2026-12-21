@@ -1900,9 +1900,46 @@ func (d *common) lockSnapshots() (unlock locking.UnlockFunc, waited bool, err er
 		return unlock, false, nil
 	}
 
+	d.logger.Info("Waiting for a change of the instance's snapshots or for its start")
 	unlock, err = locking.Lock(d.state.ShutdownCtx, lockName)
 
 	return unlock, true, err
+}
+
+// lockSnapshotsAfterStart is lockSnapshots for a deletion, which lets the start of a stopped instance go first, as a merge without its help can take long.
+func (d *common) lockSnapshotsAfterStart() (locking.UnlockFunc, error) {
+	parentName, _, _ := api.GetParentAndSnapshotName(d.Name())
+
+	for {
+		unlock, _, err := d.lockSnapshots()
+		if err != nil {
+			return nil, err
+		}
+
+		op := operationlock.Get(d.Project().Name, parentName)
+		if op == nil || !op.ActionMatch(operationlock.ActionStart, operationlock.ActionRestart) {
+			return unlock, nil
+		}
+
+		parent, err := instance.LoadByProjectAndName(d.state, d.Project().Name, parentName)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+
+		// A restart leaves the instance running until its guest has shut down.
+		if parent.IsRunning() {
+			return unlock, nil
+		}
+
+		// The start waits for the same lock.
+		unlock()
+		_ = op.Wait(d.state.ShutdownCtx)
+		err = d.state.ShutdownCtx.Err()
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 // deleteSnapshots calls the deleteFunc on each of the instance's snapshots in reverse order.
