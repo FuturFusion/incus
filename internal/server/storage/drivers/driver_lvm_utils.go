@@ -971,13 +971,51 @@ func (d *lvm) resizeLogicalVolume(lvPath string, sizeBytes int64) error {
 	return nil
 }
 
-// copyThinpoolVolume makes an optimised copy of a thinpool volume by using thinpool snapshots.
+// copyThinpoolVolume makes an optimised copy of a thinpool volume by using thinpool snapshots, for a VM together with its filesystem volume.
 func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []Volume, refresh bool) error {
 	reverter := revert.New()
 	defer reverter.Fail()
 
-	removeVols := []string{}
+	removeVolPaths := []string{}
+	err := d.prepareThinpoolVolume(vol, srcVol, srcSnapshots, refresh, reverter, &removeVolPaths)
+	if err != nil {
+		return err
+	}
 
+	if vol.IsVMBlock() {
+		srcFSSnapshots := make([]Volume, 0, len(srcSnapshots))
+		for _, srcSnapshot := range srcSnapshots {
+			srcFSSnapshots = append(srcFSSnapshots, srcSnapshot.NewVMBlockFilesystemVolume())
+		}
+
+		err = d.prepareThinpoolVolume(vol.NewVMBlockFilesystemVolume(), srcVol.NewVMBlockFilesystemVolume(), srcFSSnapshots, refresh, reverter, &removeVolPaths)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Finally clean up original volumes left that were renamed with a tmpVolSuffix suffix.
+	for i, removeVolPath := range removeVolPaths {
+		err := d.removeLogicalVolume(removeVolPath)
+		if err != nil {
+			if i == 0 {
+				return fmt.Errorf("Error removing LVM volume %q: %w", removeVolPath, err)
+			}
+
+			// With one original gone, the refresh can only be kept.
+			d.logger.Warn("Failed removing replaced LVM logical volume", logger.Ctx{"dev": removeVolPath, "err": err})
+			continue
+		}
+
+		reverter.Success()
+	}
+
+	reverter.Success()
+	return nil
+}
+
+// prepareThinpoolVolume copies a single volume and records the renamed original in removeVolPaths, for removal once the whole copy is complete.
+func (d *lvm) prepareThinpoolVolume(vol, srcVol Volume, srcSnapshots []Volume, refresh bool, reverter *revert.Reverter, removeVolPaths *[]string) error {
 	// If copying snapshots is indicated, check the source isn't itself a snapshot.
 	if len(srcSnapshots) > 0 && !srcVol.IsSnapshot() {
 		// Create the parent snapshot directory.
@@ -1044,7 +1082,7 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []Volume, refr
 		}
 
 		// Record this volume to be removed at the very end.
-		removeVols = append(removeVols, tmpVolName)
+		*removeVolPaths = append(*removeVolPaths, tmpVolPath)
 
 		reverter.Add(func() {
 			// Rename the original volume back to the original name.
@@ -1110,15 +1148,6 @@ func (d *lvm) copyThinpoolVolume(vol, srcVol Volume, srcSnapshots []Volume, refr
 		return err
 	}
 
-	// Finally clean up original volumes left that were renamed with a tmpVolSuffix suffix.
-	for _, removeVolName := range removeVols {
-		err := d.removeLogicalVolume(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, removeVolName))
-		if err != nil {
-			return fmt.Errorf("Error removing LVM volume %q: %w", vol.name, err)
-		}
-	}
-
-	reverter.Success()
 	return nil
 }
 
