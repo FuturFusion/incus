@@ -79,9 +79,8 @@ esac
 
 // TestLVMQcow2CopiedChainActivation checks activation ownership and deferred cleanup.
 func TestLVMQcow2CopiedChainActivation(t *testing.T) {
-	entries, err := os.ReadDir("/sys/dev/block")
-	require.NoError(t, err)
-	require.NotEmpty(t, entries, "An existing block device number is required for fake active LVs")
+	// Fake active LVs need a real block device number.
+	devNum := testBlockDevices(t)[0].number
 
 	type qcow2CopyLV struct {
 		name       string
@@ -192,7 +191,7 @@ func TestLVMQcow2CopiedChainActivation(t *testing.T) {
 			}
 
 			files := map[string]string{
-				"devnum":    entries[0].Name() + "\n",
+				"devnum":    devNum + "\n",
 				"lv-names":  strings.Join(lvNames, "\n") + "\n",
 				"events":    "",
 				"fail-info": "\n",

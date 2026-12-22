@@ -484,15 +484,13 @@ func TestIssue693DeleteStoppedOther(t *testing.T) {
 
 // TestIssue693CleanupReplaced checks what ends an interrupted deletion: an active merged layer's lock is shared again, and the replaced volume goes unless something holds it.
 func TestIssue693CleanupReplaced(t *testing.T) {
-	devices, err := os.ReadDir("/sys/dev/block")
-	if err != nil || len(devices) == 0 {
-		t.Skip("No block device to stand for an active volume")
-	}
+	// A block device of the test's own stands for the active volume.
+	device := testBlockDevices(t)[0]
 
 	lvdisplay := `#!/bin/sh
 for last in "$@"; do :; done
 number=-1:-1
-[ ! -e "$INCUS_153_DIR/active" ] || number=` + devices[0].Name() + `
+[ ! -e "$INCUS_153_DIR/active" ] || number=` + device.number + `
 printf '%s:vg:3:1:-1:0:0:-1:0:0:-1:%s\n' "$last" "$number"
 `
 

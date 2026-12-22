@@ -270,12 +270,7 @@ func TestLVMReleaseExclusiveFailure(t *testing.T) {
 // TestLVMGrowLockRestoresActivation checks the exclusive lock of an online grow, taken through acquireExclusiveIfActive.
 func TestLVMGrowLockRestoresActivation(t *testing.T) {
 	// The fake lvdisplay needs a real block device number for an active volume, the driver only resolves its path.
-	entries, err := os.ReadDir("/sys/dev/block")
-	if err != nil || len(entries) == 0 {
-		t.Skip("No block device in /sys/dev/block to stand in for an active logical volume")
-	}
-
-	devNum := entries[0].Name()
+	devNum := testBlockDevices(t)[0].number
 
 	tests := []struct {
 		name   string

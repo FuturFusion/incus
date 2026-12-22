@@ -4,7 +4,6 @@ package drivers
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,22 +16,9 @@ import (
 func issue705Device(t *testing.T) (string, string) {
 	t.Helper()
 
-	devices, _ := os.ReadDir("/sys/dev/block")
-	for _, device := range devices {
-		target, err := os.Readlink(filepath.Join("/sys/dev/block", device.Name()))
-		require.NoError(t, err)
+	device := testBlockDevices(t)[0]
 
-		devPath := filepath.Join("/dev", filepath.Base(target))
-		mounted, err := deviceMounted(devPath)
-		require.NoError(t, err)
-		if !mounted {
-			return device.Name(), devPath
-		}
-	}
-
-	t.Skip("No block device to stand for the logical volumes")
-
-	return "", ""
+	return device.number, device.path
 }
 
 // TestIssue705ConfigVolumeOfMountedSnapshot checks that the config volume of a VM isn't deactivated, which would fail for two minutes, before the last of the mounts of its snapshots' configs is gone.

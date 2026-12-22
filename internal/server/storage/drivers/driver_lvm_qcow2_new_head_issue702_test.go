@@ -129,14 +129,7 @@ type issue702Fixture struct {
 func issue702Setup(t *testing.T, volumes map[string]string) *issue702Fixture {
 	t.Helper()
 
-	devices, err := os.ReadDir("/sys/dev/block")
-	require.NoError(t, err)
-	if len(devices) < 2 {
-		t.Skip("No two block devices to resolve the logical volumes to")
-	}
-
-	newDevice, err := os.Readlink(filepath.Join("/sys/dev/block", devices[1].Name()))
-	require.NoError(t, err)
+	devices := testBlockDevices(t)
 
 	f := &issue702Fixture{dir: t.TempDir()}
 	require.NoError(t, os.Mkdir(filepath.Join(f.dir, "lv"), 0o700))
@@ -152,9 +145,9 @@ func issue702Setup(t *testing.T, volumes map[string]string) *issue702Fixture {
 	t.Setenv("PATH", bin)
 	t.Setenv("ISSUE702_DIR", f.dir)
 	t.Setenv("ISSUE702_BACKING", "/dev/vg/custom_vol-snap0.block")
-	t.Setenv("ISSUE702_DEVICE", devices[0].Name())
-	t.Setenv("ISSUE702_NEW_DEVICE", devices[1].Name())
-	t.Setenv("ISSUE702_NEW_PATH", filepath.Join("/dev", filepath.Base(newDevice)))
+	t.Setenv("ISSUE702_DEVICE", devices[0].number)
+	t.Setenv("ISSUE702_NEW_DEVICE", devices[1].number)
+	t.Setenv("ISSUE702_NEW_PATH", devices[1].path)
 	t.Setenv("ISSUE702_FAIL", "")
 
 	f.d = newTestLVM(true, nil, logger.Log)

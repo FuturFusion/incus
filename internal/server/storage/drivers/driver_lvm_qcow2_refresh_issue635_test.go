@@ -82,19 +82,8 @@ type issue635Chain struct {
 func newIssue635Chain(t *testing.T, volType VolumeType, lvs []string) *issue635Chain {
 	t.Helper()
 
-	entries, err := os.ReadDir("/sys/dev/block")
-	require.NoError(t, err)
-	require.NotEmpty(t, entries, "An existing block device number is required for fake active LVs")
-
-	// Virtual devices come and go with other tests, so a disk is taken when there is one.
-	devnum := entries[0].Name()
-	for _, entry := range entries {
-		target, err := os.Readlink(filepath.Join("/sys/dev/block", entry.Name()))
-		if err == nil && !strings.Contains(target, "/virtual/") {
-			devnum = entry.Name()
-			break
-		}
-	}
+	// Fake active LVs need a real block device number.
+	devnum := testBlockDevices(t)[0].number
 
 	dir := t.TempDir()
 	for _, command := range []string{"lvs", "lvdisplay", "lvchange"} {
@@ -102,7 +91,7 @@ func newIssue635Chain(t *testing.T, volType VolumeType, lvs []string) *issue635C
 		require.NoError(t, err)
 	}
 
-	err = os.WriteFile(filepath.Join(dir, "qemu-img"), []byte(issue635QemuImg), 0o755)
+	err := os.WriteFile(filepath.Join(dir, "qemu-img"), []byte(issue635QemuImg), 0o755)
 	require.NoError(t, err)
 
 	t.Setenv("INCUS_LVM_QCOW2_COPY_STATE", dir)

@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -58,11 +59,13 @@ func TestIssue580LVMShrinkOrigin(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			// Any block device can stand for the logical volume, only a shrink looks it up.
 			devNum := "-1:-1"
-			devices, _ := os.ReadDir("/sys/dev/block")
-			if len(devices) > 0 {
-				devNum = devices[0].Name()
+			devices, err := testBlockDevicesOnce()
+			if err == nil {
+				devNum = devices[0].number
+			} else if !errors.Is(err, errNoTestLoopDevice) {
+				require.NoError(t, err)
 			} else if row.want != nil {
-				t.Skip("No block device to stand for the logical volume")
+				t.Skipf("No block device to stand for the logical volume: %v", err)
 			}
 
 			t.Setenv("INCUS_DIR", t.TempDir())
