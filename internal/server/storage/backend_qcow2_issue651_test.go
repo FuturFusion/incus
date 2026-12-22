@@ -117,6 +117,15 @@ func (i *issue657Instance) ExportQcow2Block(_ string, _ int) (func(), string, er
 	return func() {}, i.export, nil
 }
 
+// OpenBackupNBD serves a backup's frozen view from the same export.
+func (i *issue657Instance) OpenBackupNBD(view *BackupNBD) (func(), error) {
+	view.Path = func(_ string, _ int, _ bool) (string, error) {
+		return i.export, nil
+	}
+
+	return func() {}, nil
+}
+
 // issue657Writer stops the export at its first write, which comes once the disk is attached for the transfer.
 type issue657Writer struct {
 	once    sync.Once
@@ -224,7 +233,7 @@ func TestIssue657StoppedDuringTransfer(t *testing.T) {
 				dbVol, errLoad := VolumeDBGet(f.b, api.ProjectDefaultName, "vol", drivers.VolumeTypeCustom)
 				require.NoError(t, errLoad)
 				vol := f.b.GetVolume(f.vol.Type(), f.vol.ContentType(), f.vol.Name(), f.vol.Config())
-				err = f.b.qcow2BackupVolume(vol, dbVol, api.ProjectDefaultName, instancewriter.NewInstanceTarWriter(w, nil), "backup", []string{"snap1", "snap0", "snap2"}, nil)
+				err = f.b.qcow2BackupVolume(vol, dbVol, api.ProjectDefaultName, instancewriter.NewInstanceTarWriter(w, nil), "backup", []string{"snap1", "snap0", "snap2"}, nil, nil)
 			}
 
 			require.True(t, w.started, "The transfer didn't start: %v", err)

@@ -194,7 +194,7 @@ func TestQcow2Issue601ExportedLayer(t *testing.T) {
 
 				// The fixture's volume still refers to the driver it was created with.
 				vol := f.b.GetVolume(f.vol.Type(), f.vol.ContentType(), f.vol.Name(), f.vol.Config())
-				err = f.b.qcow2BackupVolume(vol, dbVol, api.ProjectDefaultName, nil, "backup", snapshots, nil)
+				err = f.b.qcow2BackupVolume(vol, dbVol, api.ProjectDefaultName, nil, "backup", snapshots, nil, nil)
 
 			default:
 				t.Fatalf("Unknown operation %q", tt.operation)

@@ -62,6 +62,16 @@ func (i *issue274Instance) ExportQcow2Block(_ string, index int) (func(), string
 	return nil, "", i.errExport
 }
 
+// OpenBackupNBD records the frozen reads of a backup like exports.
+func (i *issue274Instance) OpenBackupNBD(view *BackupNBD) (func(), error) {
+	view.Path = func(device string, layer int, _ bool) (string, error) {
+		_, _, err := i.ExportQcow2Block(device, layer)
+		return "", err
+	}
+
+	return func() {}, nil
+}
+
 // issue274SnapshotInstance is a snapshot of vm1, which never runs by itself.
 type issue274SnapshotInstance struct {
 	*issue153Instance
@@ -356,7 +366,7 @@ func TestQcow2Issue274Custom(t *testing.T) {
 			case "backup":
 				dbVol, errLoad := VolumeDBGet(f.b, api.ProjectDefaultName, "vol", drivers.VolumeTypeCustom)
 				require.NoError(t, errLoad)
-				err = f.b.qcow2BackupVolume(f.vol, dbVol, api.ProjectDefaultName, nil, "backup", nil, nil)
+				err = f.b.qcow2BackupVolume(f.vol, dbVol, api.ProjectDefaultName, nil, "backup", nil, nil, nil)
 
 			default:
 				t.Fatalf("Unknown operation %q", tt.operation)

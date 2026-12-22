@@ -236,7 +236,7 @@ func TestQcow2Issue495RunningChain(t *testing.T) {
 			case "backup":
 				dbVol, loadErr := VolumeDBGet(f.b, api.ProjectDefaultName, f.parentName, f.vol.Type())
 				require.NoError(t, loadErr)
-				err = f.b.qcow2BackupVolume(f.vol, dbVol, api.ProjectDefaultName, nil, "backup", nil, nil)
+				err = f.b.qcow2BackupVolume(f.vol, dbVol, api.ProjectDefaultName, nil, "backup", nil, nil, nil)
 
 			case "rename":
 				if tt.vm {

@@ -187,6 +187,7 @@ type qemuNBDOverlayPolicy struct {
 	ready chan struct{} // Closed once the export is set up, the watch acts on its own from then on.
 
 	reclaimed map[string]bool // The snapshots the break removed, their names may be another operation's since.
+	cause     chan error      // Gets why the export broke, if set.
 }
 
 // qemuOverlayWatch aborts a live migration whose snapshots outgrow their budget, leave other writers too little free space or fail a guest write, or breaks a read-only NBD export whose snapshots run out of room.
@@ -535,6 +536,11 @@ func (w *qemuOverlayWatch) nodes() []string {
 
 // breakNBD cancels the backup jobs of an NBD export and frees their snapshots: the export's reads fail from now on, the guest writes on.
 func (w *qemuOverlayWatch) breakNBD(cause error) {
+	select {
+	case w.nbd.cause <- cause:
+	default:
+	}
+
 	w.logger.Error("Breaking read-only NBD export to protect filesystem space", logger.Ctx{"err": cause, "path": w.path, "budget": w.budget, "reserve": w.reserve, "margin": w.margin})
 
 	// Every job stops copying before any snapshot goes, a running job keeps its snapshot in use.

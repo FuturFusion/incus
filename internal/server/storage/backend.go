@@ -44,6 +44,7 @@ import (
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
 	"github.com/lxc/incus/v7/internal/server/locking"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
@@ -3980,6 +3981,27 @@ func (b *backend) CleanupInstancePaths(inst instance.Instance, op *operations.Op
 	return nil
 }
 
+// BackupNBD is the view of a running VM's disks, frozen at one moment, that a backup reads them from.
+type BackupNBD struct {
+	Devices []string                                                      // The disks to freeze, set by the backup.
+	Path    func(device string, layer int, snapshot bool) (string, error) // The NBD URL of a disk's layer by position, the last one frozen, set by the instance.
+	Failed  chan error                                                    // Gets why the view broke.
+}
+
+// openBackupNBD freezes the disks of a running VM for a backup, and returns the view and its end.
+func openBackupNBD(inst instance.Instance, devices []string) (*BackupNBD, func(), error) {
+	view := &BackupNBD{Devices: devices, Failed: make(chan error, 1)}
+	vm, ok := inst.(interface {
+		OpenBackupNBD(*BackupNBD) (func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("Instance can't freeze its disks for a backup")
+	}
+
+	stop, err := vm.OpenBackupNBD(view)
+	return view, stop, err
+}
+
 // BackupInstance creates an instance backup.
 func (b *backend) BackupInstance(inst instance.Instance, tarWriter *instancewriter.InstanceTarWriter, optimized bool, snapshots bool, dependentVolumes bool, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "optimized": optimized, "snapshots": snapshots})
@@ -4019,6 +4041,21 @@ func (b *backend) BackupInstance(inst instance.Instance, tarWriter *instancewrit
 		return err
 	}
 
+	// A running VM's qcow2 disks are read at one moment, frozen before the backup file and the snapshot list.
+	var view *BackupNBD
+	devices, err := b.qcow2BackupDevices(inst, dbVol, dependentVolumes)
+	if err == nil && len(devices) > 0 {
+		var end func()
+		view, end, err = openBackupNBD(inst, devices)
+		if err == nil {
+			defer end()
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
 	// Ensure the backup file reflects current config.
 	err = b.UpdateInstanceBackupFile(inst, snapshots, op)
 	if err != nil {
@@ -4045,7 +4082,7 @@ func (b *backend) BackupInstance(inst instance.Instance, tarWriter *instancewrit
 	}
 
 	if dbVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
-		err = b.qcow2BackupVolume(vol, dbVol, inst.Project().Name, tarWriter, backup.DefaultBackupPrefix, snapNames, op)
+		err = b.qcow2BackupVolume(vol, dbVol, inst.Project().Name, tarWriter, backup.DefaultBackupPrefix, snapNames, op, view)
 		if err != nil {
 			return err
 		}
@@ -4070,7 +4107,12 @@ func (b *backend) BackupInstance(inst instance.Instance, tarWriter *instancewrit
 			}
 
 			volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
-			err = diskPool.BackupCustomVolume(storageProjectName, volName, tarWriter, filepath.Join(backup.DefaultBackupPrefix, dev.Name), optimized, snapshots, op)
+			diskBackend, ok := diskPool.(*backend)
+			if !ok {
+				return errors.New("Pool is not a backend")
+			}
+
+			err = diskBackend.backupCustomVolume(storageProjectName, volName, tarWriter, filepath.Join(backup.DefaultBackupPrefix, dev.Name), optimized, snapshots, op, view)
 			if err != nil {
 				return err
 			}
@@ -5198,6 +5240,17 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 
 		// The snapshot holds the checked content.
 		delete(srcDBVol.Config, drivers.BlockFormatCheckKey)
+	}
+
+	// QEMU can't take the snapshot while a backup or an NBD export reads the running VM's qcow2 disks; an export started meanwhile waits for it, a backup is refused.
+	qcow2Disks, _ := b.qcow2BackupDevices(src, srcDBVol, true)
+	if len(qcow2Disks) > 0 {
+		unlockNBD, err := NBDOperationLock(src.Project().Name, src.Name(), 0)
+		if err != nil {
+			return fmt.Errorf("%w while a backup or an NBD export reads its disks", operationlock.ErrSnapshotsLocked)
+		}
+
+		defer unlockNBD()
 	}
 
 	reverter := revert.New()
@@ -10757,6 +10810,55 @@ func (b *backend) ImportInstance(inst instance.Instance, poolVol *backupConfig.C
 
 // BackupCustomVolume creates a custom volume backup.
 func (b *backend) BackupCustomVolume(projectName string, volName string, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots bool, op *operations.Operation) error {
+	return b.backupCustomVolume(projectName, volName, writer, basePrefix, optimized, snapshots, op, nil)
+}
+
+// qcow2BackupDevices returns the devices of a running VM's qcow2 disks that its backup reads, none for other instances, and with an error those it found.
+func (b *backend) qcow2BackupDevices(inst instance.Instance, rootVol *db.StorageVolume, dependentVolumes bool) ([]string, error) {
+	if inst.Type() != instancetype.VM || !inst.IsRunning() {
+		return nil, nil
+	}
+
+	rootDevName, _, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	if err != nil {
+		return nil, err
+	}
+
+	devices := []string{}
+	if rootVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
+		devices = append(devices, rootDevName)
+	}
+
+	if !dependentVolumes {
+		return devices, nil
+	}
+
+	storageProjectName, err := project.StorageVolumeProject(b.state.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return devices, err
+	}
+
+	// The dependent disks the backup goes through.
+	err = inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+		diskPool, err := LoadByName(b.state, dev.Config["pool"])
+		if err != nil {
+			return err
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+		vol, err := VolumeDBGet(diskPool, storageProjectName, volName, drivers.VolumeTypeCustom)
+		if err == nil && vol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && vol.ContentType == db.StoragePoolVolumeContentTypeNameBlock {
+			devices = append(devices, dev.Name)
+		}
+
+		return err
+	})
+
+	return devices, err
+}
+
+// backupCustomVolume is BackupCustomVolume, which reads a qcow2 volume through view if given.
+func (b *backend) backupCustomVolume(projectName string, volName string, writer instancewriter.InstanceWriter, basePrefix string, optimized bool, snapshots bool, op *operations.Operation, view *BackupNBD) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "volume": volName, "optimized": optimized, "snapshots": snapshots})
 	l.Debug("BackupCustomVolume started")
 	defer l.Debug("BackupCustomVolume finished")
@@ -10815,7 +10917,7 @@ func (b *backend) BackupCustomVolume(projectName string, volName string, writer 
 	}
 
 	if volume.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
-		err = b.qcow2BackupVolume(vol, volume, projectName, writer, basePrefix, snapNames, op)
+		err = b.qcow2BackupVolume(vol, volume, projectName, writer, basePrefix, snapNames, op, view)
 		if err != nil {
 			return err
 		}
@@ -13265,7 +13367,7 @@ func (b *backend) qcow2ConnectHead(vol drivers.Volume, diskPath string) (string,
 	return drivers.ConnectQemuNbd(diskPath, "qcow2", "unmap", false)
 }
 
-func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume, projectName string, writer instancewriter.InstanceWriter, basePrefix string, snapshots []string, op *operations.Operation) error {
+func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume, projectName string, writer instancewriter.InstanceWriter, basePrefix string, snapshots []string, op *operations.Operation, view *BackupNBD) error {
 	if len(snapshots) > 0 {
 		// Check requested snapshot match those in storage.
 		err := vol.SnapshotsMatch(snapshots, op)
@@ -13281,11 +13383,20 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 	}
 
 	inst, deviceName, err := InstanceByVolumeName(b.state, b.name, projectName, dbVol.Name, volumeDBType)
-	if err != nil && !errors.Is(err, ErrVolumeNotAttachedToRunningInstance) {
+	if err != nil && (view != nil || !errors.Is(err, ErrVolumeNotAttachedToRunningInstance)) {
 		return err
 	}
 
-	if inst != nil {
+	// The volume of a running VM is read at one moment, on its own unless its VM's backup froze it with the other disks.
+	if inst != nil && inst.IsRunning() && view == nil {
+		var end func()
+		view, end, err = openBackupNBD(inst, []string{deviceName})
+		if err != nil {
+			return err
+		}
+
+		defer end()
+	} else if inst != nil && view == nil {
 		unlock, err := nbdOperationLock(inst.Project().Name, inst.Name())
 		if err != nil {
 			return err
@@ -13311,8 +13422,8 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 			return "", nil, fmt.Errorf(errMsg+": %w", err)
 		}
 
-		if inst != nil && inst.IsRunning() {
-			cleanupExport, path, err := inst.ExportQcow2Block(deviceName, blockIndex)
+		if view != nil {
+			path, err := view.Path(deviceName, blockIndex, v.IsSnapshot())
 			if err != nil {
 				return "", nil, err
 			}
@@ -13322,12 +13433,7 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 				return "", nil, err
 			}
 
-			cleanup := func() {
-				_ = drivers.DisconnectQemuNbd(nbdPath)
-				cleanupExport()
-			}
-
-			return nbdPath, cleanup, nil
+			return nbdPath, func() { _ = drivers.DisconnectQemuNbd(nbdPath) }, nil
 		}
 
 		nbdPath, err := drivers.ConnectQemuNbd(blockPath, "qcow2", "", true)
@@ -13342,8 +13448,17 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 		return nbdPath, cleanup, nil
 	}
 
+	// A frozen view is read by the chain it froze, and a failed read tells why it broke.
+	running := view != nil || inst != nil && inst.IsRunning()
+	transferError := func(err error) error {
+		if view != nil && len(view.Failed) > 0 {
+			err = fmt.Errorf("%w: %w", <-view.Failed, err)
+		}
+
+		return qcow2TransferError(inst, running, err)
+	}
+
 	// QEMU is unaware of snapshot names, so block devices are selected by their position in the chain.
-	running := inst != nil && inst.IsRunning()
 	blockIndexes, volBlockIndex, err := b.qcow2BlockIndexes(vol, projectName, dbVol.Name, running)
 	if err != nil {
 		return err
@@ -13367,13 +13482,13 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 				mountPath := snapsMountPath[snapVol.Name()]
 				diskPath, cleanup, err := getDiskPath(snapVol, blockIndex)
 				if err != nil {
-					return err
+					return transferError(err)
 				}
 
 				err = drivers.BackupVolume(b.driver, snapVol, writer, mountPath, diskPath, prefix)
 				if err != nil {
 					cleanup()
-					return qcow2TransferError(inst, running, err)
+					return transferError(err)
 				}
 
 				cleanup()
@@ -13390,13 +13505,13 @@ func (b *backend) qcow2BackupVolume(vol drivers.Volume, dbVol *db.StorageVolume,
 	err = vol.MountWithSnapshotsTask(func(mountPath string, _ map[string]string, op *operations.Operation) error {
 		diskPath, cleanup, err := getDiskPath(vol, volBlockIndex)
 		if err != nil {
-			return err
+			return transferError(err)
 		}
 
 		err = drivers.BackupVolume(b.driver, vol, writer, mountPath, diskPath, filepath.Join(basePrefix, drivers.BackupPrefix(vol)))
 		if err != nil {
 			cleanup()
-			return qcow2TransferError(inst, running, err)
+			return transferError(err)
 		}
 
 		cleanup()

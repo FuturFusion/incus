@@ -18156,11 +18156,23 @@ func (d *qemu) releaseNBDSession() {
 // When reuse is true, an additional connection to an already running NBD server is returned instead.
 // The NBD server is stopped once all of its connections are closed.
 func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
+	return d.connectNBDAllDisks(reuse, nil, nbdAllDisksLockTimeout)
+}
+
+// OpenBackupNBD freezes the view's disks at one moment for a backup, which reads them through the view until the returned function ends it.
+// Unlike a session of ConnectNBDAllDisks, nobody else can connect to it, and it doesn't wait for the NBD lock.
+func (d *qemu) OpenBackupNBD(view *storagePools.BackupNBD) (func(), error) {
+	_, stop, err := d.connectNBDAllDisks(false, view, 0)
+	return stop, err
+}
+
+// connectNBDAllDisks is ConnectNBDAllDisks, or with a view OpenBackupNBD.
+func (d *qemu) connectNBDAllDisks(reuse bool, view *storagePools.BackupNBD, lockTimeout time.Duration) (net.Conn, func(), error) {
 	// A new session holds the instance's NBD lock until its teardown is done, waiting for the previous one's.
 	var releaseOperation func()
 	if !reuse {
 		var err error
-		releaseOperation, err = storagePools.NBDOperationLock(d.Project().Name, d.Name(), nbdAllDisksLockTimeout)
+		releaseOperation, err = storagePools.NBDOperationLock(d.Project().Name, d.Name(), lockTimeout)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -18243,7 +18255,13 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		return nil, nil, err
 	}
 
+	// A backup names the disks it reads.
+	if view != nil {
+		candidates = view.Devices
+	}
+
 	deviceNames := []string{}
+	chains := map[string][]string{}
 	for _, devName := range candidates {
 		nodeName := d.blockNodeName(linux.PathNameEncode(devName))
 
@@ -18253,10 +18271,16 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			return nil, nil, err
 		}
 
+		chains[devName] = chain
 		if len(chain) == 0 {
 			// The root disk is always attached, so the export must not go on without it.
 			if devName == rootDiskName {
 				return nil, nil, fmt.Errorf("No block device found for root disk %q", devName)
+			}
+
+			// A backup needs each disk it names.
+			if view != nil {
+				return nil, nil, fmt.Errorf("No block device found for disk %q", devName)
 			}
 
 			// Filesystem shares as well as detached or missing optional disks have no block node to export.
@@ -18300,7 +18324,20 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		}
 	}
 
-	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), 0)
+	// A backup reaches its socket through a short path, as a unix socket's path is limited.
+	socket := d.nbdPath()
+	if view != nil {
+		runDir, err := os.OpenFile(d.RunPath(), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		socket = fmt.Sprintf("/proc/%d/fd/%d/%s", os.Getpid(), runDir.Fd(), filepath.Base(socket))
+		unlock := releaseOperation
+		releaseOperation = func() { _ = runDir.Close(); unlock() }
+	}
+
+	nbdConn, err := monitor.NBDServerStart(socket, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed starting NBD server: %w", err)
 	}
@@ -18336,6 +18373,9 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 	}
 
 	reverter.Add(overlayWatch.stop)
+	if view != nil {
+		overlayWatch.nbd.cause = view.Failed
+	}
 
 	type exportTarget struct {
 		deviceName  string
@@ -18458,8 +18498,33 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		return nil, nil, fmt.Errorf("Read-only NBD export refused: %w", err)
 	}
 
-	// Register the session, it's stopped once its last connection is released and then releases the NBD lock.
 	sessionUnlock := releaseOperation
+
+	// A backup reads the frozen tops and its snapshots' layers, which nobody writes to, from the same server.
+	if view != nil {
+		view.Path = func(device string, layer int, snapshot bool) (string, error) {
+			chain := chains[device]
+			if layer < 0 || layer >= len(chain) || snapshot != (layer < len(chain)-1) {
+				return "", fmt.Errorf("Layer %d of disk %q isn't in the backup's frozen view", layer, device)
+			}
+
+			name := device
+			if snapshot {
+				name = chain[layer]
+				err := monitor.NBDBlockExportAdd(name, name, false, "", nil)
+				if err != nil {
+					return "", fmt.Errorf("Failed exporting snapshot layer %q: %w", name, err)
+				}
+			}
+
+			return fmt.Sprintf("nbd+unix:///%s?socket=%s", url.PathEscape(name), socket), nil
+		}
+
+		releaseOperation = nil
+		return nbdConn, func() { stop(); sessionUnlock() }, nil
+	}
+
+	// Register the session, it's stopped once its last connection is released and then releases the NBD lock.
 	nbdSessionsMu.Lock()
 	nbdSessions[d.id] = &nbdSession{connections: 1, stop: func() { stop(); sessionUnlock() }}
 	releaseOperation = nil
