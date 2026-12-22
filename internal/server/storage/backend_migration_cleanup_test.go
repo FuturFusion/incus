@@ -88,6 +88,11 @@ func (i *migrationCleanupInstance) Type() instancetype.Type {
 	return instancetype.VM
 }
 
+// IsRunning reports the VM as stopped.
+func (i *migrationCleanupInstance) IsRunning() bool {
+	return false
+}
+
 // IsSnapshot reports that the fixture is a parent instance.
 func (i *migrationCleanupInstance) IsSnapshot() bool {
 	return false

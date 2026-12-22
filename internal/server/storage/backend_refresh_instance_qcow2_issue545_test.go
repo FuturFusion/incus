@@ -76,6 +76,12 @@ func (i *refreshGuardTarget) Project() api.Project { return api.Project{Name: ap
 // Snapshots returns the instance's snapshots.
 func (i *refreshGuardTarget) Snapshots() ([]instance.Instance, error) { return i.snapshots, nil }
 
+// Type returns a VM.
+func (i *refreshGuardTarget) Type() instancetype.Type { return instancetype.VM }
+
+// IsRunning reports the refreshed VM as stopped.
+func (i *refreshGuardTarget) IsRunning() bool { return false }
+
 // TestRefreshCleanupQcow2Guard checks which snapshots the cleanup of a failed refresh tries to delete, last transferred first.
 func TestRefreshCleanupQcow2Guard(t *testing.T) {
 	base := time.Unix(1700000000, 0).UTC()

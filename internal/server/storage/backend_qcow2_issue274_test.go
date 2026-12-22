@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -19,6 +20,7 @@ import (
 	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/state"
@@ -418,6 +420,127 @@ func TestQcow2Issue274Custom(t *testing.T) {
 				require.Equal(t, []string{"export:" + node}, f.inst.selections)
 				require.Equal(t, 1, f.inst.calls)
 			}
+		})
+	}
+}
+
+// TestQcow2Issue767VM checks that a refused deletion leaves the running VM's snapshot intact.
+func TestQcow2Issue767VM(t *testing.T) {
+	f := issue274NewFixture(t, true)
+	driver := &issue495Driver{issue274Driver: f.driver, deleting: true}
+	f.b.driver = driver
+	fsVol := issue625Mounted(t, f.vol, f.snapVol)
+	configPath := filepath.Join(f.vol.MountPath()+".incustmp", drivers.Qcow2ConfigVolumeBase+"-snap0")
+	snapshot := &issue153Instance{name: "vm1/snap0"}
+	before := f.observe(t)
+
+	unlock, err := NBDOperationLock(api.ProjectDefaultName, "vm1", 0)
+	require.NoError(t, err)
+	err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
+	unlock()
+	require.ErrorIs(t, err, ErrSnapshotNBD)
+	require.ErrorIs(t, err, operationlock.ErrSnapshotsLocked)
+	require.Empty(t, driver.lookups)
+	f.assertUnchanged(t, before)
+	require.True(t, linux.IsMountPoint(fsVol.MountPath()))
+	require.DirExists(t, configPath)
+
+	err = f.b.DeleteInstanceSnapshot(snapshot, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"snap0<-snap1"}, f.running.commits)
+	require.NoDirExists(t, configPath)
+	_, err = VolumeDBGet(f.b, api.ProjectDefaultName, snapshot.Name(), drivers.VolumeTypeVM)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound), "%v", err)
+}
+
+// TestQcow2Issue767Custom checks both snapshot operations under the attached VM's NBD lock.
+func TestQcow2Issue767Custom(t *testing.T) {
+	f := issue274NewFixture(t, false)
+	before := f.observe(t)
+	unlock, err := NBDOperationLock(api.ProjectDefaultName, "vm1", 0)
+	require.NoError(t, err)
+	defer unlock()
+
+	err = f.b.CreateCustomVolumeSnapshot(api.ProjectDefaultName, "vol", "snap3", time.Time{}, false, nil)
+	require.ErrorIs(t, err, ErrSnapshotNBD)
+	f.assertUnchanged(t, before)
+
+	err = f.b.DeleteCustomVolumeSnapshot(api.ProjectDefaultName, "vol/snap0", nil)
+	require.ErrorIs(t, err, ErrSnapshotNBD)
+	f.assertUnchanged(t, before)
+
+	// A dependent disk must still resolve to the VM without taking its lock again.
+	parent, err := VolumeDBGet(f.b, api.ProjectDefaultName, "vol", drivers.VolumeTypeCustom)
+	require.NoError(t, err)
+	parent.Config["dependent"] = "true"
+	inst, devName, release, err := f.b.lockCustomSnapshot(parent, api.ProjectDefaultName)
+	require.NoError(t, err)
+	release()
+	require.Equal(t, f.inst, inst)
+	require.Equal(t, "data", devName)
+}
+
+// TestQcow2Issue767CustomNBD checks the lock on failed setup and during a live export's teardown.
+func TestQcow2Issue767CustomNBD(t *testing.T) {
+	f := issue274NewFixture(t, false)
+	issue765RealPools(t, f)
+	nbd := issue571Setup(t, true)
+	nbd.inst.name = f.inst.Name()
+	nbd.d.Driver = f.driver
+	f.b.driver = nbd.d
+	issue765Use(t, f, nbd.inst)
+
+	var lockedAtDisconnect bool
+	nbd.inst.teardown = func() {
+		unlock, err := NBDOperationLock(api.ProjectDefaultName, "vm1", 0)
+		lockedAtDisconnect = err != nil
+		if err == nil {
+			unlock()
+		}
+	}
+
+	conn, cleanup, err := f.b.GetCustomVolumeNBD(api.ProjectDefaultName, "vol", false)
+	require.NoError(t, err)
+	_ = conn.Close()
+	cleanup()
+	require.True(t, lockedAtDisconnect)
+	nbd.inst.requireUnlocked(t)
+
+	nbd.inst.connectErr = errors.New("Connection failed")
+	_, _, err = f.b.GetCustomVolumeNBD(api.ProjectDefaultName, "vol", false)
+	require.ErrorIs(t, err, nbd.inst.connectErr)
+	nbd.inst.requireUnlocked(t)
+}
+
+// TestQcow2Issue767ProcessEnded checks that the deletions within the stop that deletes an ephemeral VM take no NBD lock once its QEMU has ended: the
+// instance's deletion still counts the VM as running, and the deletion of a dependent volume's snapshot, whose flag the device removal cleared, must not
+// meet the lock of the instance's.
+func TestQcow2Issue767ProcessEnded(t *testing.T) {
+	for _, vm := range []bool{true, false} {
+		t.Run(fmt.Sprintf("vm=%v", vm), func(t *testing.T) {
+			f := issue274NewFixture(t, vm)
+			op, err := operationlock.Create(api.ProjectDefaultName, "vm1", nil, operationlock.ActionStop, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { op.Done(nil) })
+			op.SetProcessEnded()
+
+			// The instance's deletion holds the lock.
+			unlock, err := NBDOperationLock(api.ProjectDefaultName, "vm1", 0)
+			require.NoError(t, err)
+			defer unlock()
+
+			if vm {
+				err = f.b.DeleteInstanceSnapshot(&issue153Instance{name: "vm1/snap0"}, false, nil)
+				require.NotErrorIs(t, err, ErrSnapshotNBD)
+				return
+			}
+
+			parent, err := VolumeDBGet(f.b, api.ProjectDefaultName, "vol", drivers.VolumeTypeCustom)
+			require.NoError(t, err)
+			inst, _, release, err := f.b.lockCustomSnapshot(parent, api.ProjectDefaultName)
+			require.NoError(t, err)
+			release()
+			require.Equal(t, f.inst, inst)
 		})
 	}
 }

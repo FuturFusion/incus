@@ -76,6 +76,11 @@ func (i *migrationTestInstance) Type() instancetype.Type {
 	return instancetype.VM
 }
 
+// IsRunning reports the VM as stopped.
+func (i *migrationTestInstance) IsRunning() bool {
+	return false
+}
+
 // IsSnapshot returns false.
 func (i *migrationTestInstance) IsSnapshot() bool {
 	return false

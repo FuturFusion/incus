@@ -53,6 +53,11 @@ func (i *issue237Instance) Type() instancetype.Type {
 	return instancetype.VM
 }
 
+// IsRunning reports the VM as stopped, as its snapshots are deleted offline.
+func (i *issue237Instance) IsRunning() bool {
+	return false
+}
+
 // Location returns the member the instance record names.
 func (i *issue237Instance) Location() string {
 	return i.location

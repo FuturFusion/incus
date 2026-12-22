@@ -148,7 +148,9 @@ For a running virtual machine, the export reads its disks that use `block.type=q
 Before the guest first overwrites a block of such a disk during the export, the block's old content is copied into temporary snapshot files on the server that runs the virtual machine.
 Those files use the storage for backups, set with {config:option}`server-miscellaneous:storage.backups_volume`, when that is a separate file system with more free space than the file system holding `INCUS_DIR/virtual-machines-bitmaps`, and that file system otherwise (`INCUS_DIR` defaults to `/var/lib/incus`).
 That storage needs room for all the blocks the guest overwrites during the export: the export is refused when too little space is free at its start, and fails if that space runs out before it has read the disks, without pausing or failing the guest.
-While the export reads those disks, a snapshot of the virtual machine is refused, and a scheduled snapshot is made at the first scheduler run after the export.
+
+While the export or a backup tool's NBD session reads those disks, Incus refuses requests to create, delete or restore snapshots of the virtual machine or its attached `qcow2` custom volumes and explains why.
+Incus postpones scheduled snapshots and the deletion of expired snapshots until the export or session ends.
 
 ### Restore an instance from an export file
 

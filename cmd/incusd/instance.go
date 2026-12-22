@@ -1058,6 +1058,10 @@ func pruneExpiredInstanceSnapshot(s *state.State, snapshot instance.Instance) er
 	defer releaseVolumes()
 
 	err = current.Delete(true, true)
+	if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}

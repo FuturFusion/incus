@@ -22,6 +22,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	"github.com/lxc/incus/v7/internal/server/db/query"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
@@ -1895,7 +1896,7 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 		err = pool.DeleteCustomVolumeSnapshot(v.ProjectName, v.Name, nil)
 		release()
 		customVolSnapshotsPruneRunning.Delete(v.ID)
-		if err != nil {
+		if err != nil && !errors.Is(err, operationlock.ErrSnapshotsLocked) {
 			failures = append(failures, fmt.Errorf("Error deleting custom volume snapshot %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
 		}
 	}
@@ -1950,6 +1951,11 @@ func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volume
 
 		err = pool.CreateCustomVolumeSnapshot(v.ProjectName, v.Name, snapshotName, expiry, false, nil)
 		release()
+		if errors.Is(err, operationlock.ErrSnapshotsLocked) {
+			waiting[key] = after
+			continue
+		}
+
 		if err != nil {
 			failures = append(failures, fmt.Errorf("Error creating snapshot for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))
 		}

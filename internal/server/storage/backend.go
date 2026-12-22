@@ -87,13 +87,16 @@ var BackupFileHolder func(s *state.State, probeURL string) (incus.InstanceServer
 const backupHandOffTimeout = 30 * time.Second
 
 var (
+	// ErrSnapshotNBD reports that a backup or an NBD export is using the instance's disks.
+	ErrSnapshotNBD = fmt.Errorf("%w while a backup or an NBD export reads its disks", operationlock.ErrSnapshotsLocked)
+
 	// offlineNBDPrepareTimeout bounds the wait for volume preparation and qemu-nbd startup.
 	offlineNBDPrepareTimeout = 30 * time.Second
 
 	// offlineNBDSocketTimeout bounds the wait for the socket and errors delayed by driver cleanup.
 	offlineNBDSocketTimeout = 30 * time.Second
 
-	// nbdRootDiskLockTimeout bounds how long a root-disk NBD export waits for the instance's NBD lock.
+	// nbdRootDiskLockTimeout bounds how long a single-disk NBD export waits for the instance's NBD lock.
 	nbdRootDiskLockTimeout = 30 * time.Second
 )
 
@@ -5252,7 +5255,7 @@ func (b *backend) CreateInstanceSnapshot(inst instance.Instance, src instance.In
 	if len(qcow2Disks) > 0 {
 		unlockNBD, err := NBDOperationLock(src.Project().Name, src.Name(), 0)
 		if err != nil {
-			return fmt.Errorf("%w while a backup or an NBD export reads its disks", operationlock.ErrSnapshotsLocked)
+			return ErrSnapshotNBD
 		}
 
 		defer unlockNBD()
@@ -5676,6 +5679,18 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 	src, err := instance.LoadByProjectAndName(b.state, inst.Project().Name, parentName)
 	if err != nil {
 		return err
+	}
+
+	// If disk discovery fails, still check for an export before merging the root disk. The stop that deletes an ephemeral VM still counts it as running,
+	// but its QEMU has ended and with it every export.
+	qcow2Disks, lookupErr := b.qcow2BackupDevices(src, parentDBVol, cleanupDependencies)
+	if (len(qcow2Disks) > 0 || lookupErr != nil) && !operationlock.Get(src.Project().Name, src.Name()).ProcessEnded() {
+		unlockNBD, err := NBDOperationLock(src.Project().Name, src.Name(), 0)
+		if err != nil {
+			return ErrSnapshotNBD
+		}
+
+		defer unlockNBD()
 	}
 
 	parentVol := b.GetVolume(volType, contentType, parentStorageName, parentDBVol.Config)
@@ -9227,6 +9242,30 @@ func (b *backend) CreateCustomVolumeSnapshot(projectName, volName string, newSna
 	return b.createCustomVolumeSnapshot(projectName, volName, newSnapshotName, newExpiryDate, instanceStateful, nil, op)
 }
 
+// lockCustomSnapshot finds the live disk and excludes NBD exports during a standalone snapshot change.
+func (b *backend) lockCustomSnapshot(vol *db.StorageVolume, projectName string) (instance.Instance, string, func(), error) {
+	if vol.Config["block.type"] != drivers.BlockVolumeTypeQcow2 {
+		return nil, "", func() {}, nil
+	}
+
+	inst, devName, err := b.volumeUsedByRunningInstance(vol, projectName)
+	if err != nil {
+		return nil, "", nil, err
+	}
+
+	// The instance snapshot operation already holds the lock for dependent volumes, and a VM whose QEMU has ended has no export left.
+	if inst == nil || inst.Type() != instancetype.VM || util.IsTrue(vol.Config["dependent"]) || operationlock.Get(inst.Project().Name, inst.Name()).ProcessEnded() {
+		return inst, devName, func() {}, nil
+	}
+
+	unlock, err := NBDOperationLock(inst.Project().Name, inst.Name(), 0)
+	if err != nil {
+		return nil, "", nil, ErrSnapshotNBD
+	}
+
+	return inst, devName, unlock, nil
+}
+
 // createCustomVolumeSnapshot creates a snapshot of a custom volume, as part of the batch if any.
 func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSnapshotName string, newExpiryDate time.Time, instanceStateful bool, batch *qcow2SnapshotBatch, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "volName": volName, "newSnapshotName": newSnapshotName, "newExpiryDate": newExpiryDate})
@@ -9293,6 +9332,13 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 		return err
 	}
 
+	inst, devName, unlockNBD, err := b.lockCustomSnapshot(parentVol, projectName)
+	if err != nil {
+		return err
+	}
+
+	defer unlockNBD()
+
 	// A pending block format check runs before the snapshot turns the volume's content into a layer.
 	if parentVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 && util.IsTrue(parentVol.Config[drivers.BlockFormatCheckKey]) {
 		checkVol := b.GetVolume(drivers.VolumeTypeCustom, contentType, project.StorageVolume(projectName, volName), parentVol.Config)
@@ -9321,18 +9367,9 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 	volStorageName := project.StorageVolume(projectName, fullSnapshotName)
 	vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, parentVol.Config)
 
-	var inst instance.Instance
-	var devName string
 	releaseLayer := func() {}
-	if parentVol.Config["block.type"] == drivers.BlockVolumeTypeQcow2 {
-		inst, devName, err = b.volumeUsedByRunningInstance(parentVol, projectName)
-		if err != nil {
-			return err
-		}
-
-		if vol.IsCustomBlock() && inst != nil {
-			releaseLayer = holdQcow2Layer(vol, reverter)
-		}
+	if vol.IsCustomBlock() && inst != nil {
+		releaseLayer = holdQcow2Layer(vol, reverter)
 	}
 
 	// Create the snapshot on the storage device.
@@ -9527,6 +9564,13 @@ func (b *backend) deleteCustomVolumeSnapshotLocked(projectName, volName string, 
 	if err != nil {
 		return err
 	}
+
+	_, _, unlockNBD, err := b.lockCustomSnapshot(parentVolume, projectName)
+	if err != nil {
+		return err
+	}
+
+	defer unlockNBD()
 
 	// Get the content type.
 	dbContentType, err := VolumeContentTypeNameToContentType(volume.ContentType)
@@ -14284,6 +14328,15 @@ func (b *backend) GetCustomVolumeNBD(projectName string, volName string, writabl
 		return nil, nil, errors.New("Writable NBD requires the instance be stopped")
 	}
 
+	unlock, err := NBDOperationLock(inst.Project().Name, inst.Name(), nbdRootDiskLockTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	reverter := revert.New()
+	defer reverter.Fail()
+	reverter.Add(func() { unlock() })
+
 	var volSize int64
 	var volDiskPath string
 	err = vol.MountTask(func(devPath string, op *operations.Operation) error {
@@ -14303,7 +14356,15 @@ func (b *backend) GetCustomVolumeNBD(projectName string, volName string, writabl
 		return nil, nil, err
 	}
 
-	return inst.ConnectNBD(instanceDeviceName, volSize, writable)
+	conn, disconnect, err := inst.ConnectNBD(instanceDeviceName, volSize, writable)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	reverter.Add(disconnect)
+	cleanup := reverter.Clone().Fail
+	reverter.Success()
+	return conn, cleanup, nil
 }
 
 // connectOfflineNBD spawns qemu-nbd for the given volume.

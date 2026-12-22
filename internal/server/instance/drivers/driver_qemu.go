@@ -8818,6 +8818,17 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		return err
 	}
 
+	// Hold the NBD lock across the stop and restart.
+	if d.IsRunning() {
+		unlockNBD, err := storagePools.NBDOperationLock(d.Project().Name, d.Name(), 0)
+		if err != nil {
+			op.Done(storagePools.ErrSnapshotNBD)
+			return storagePools.ErrSnapshotNBD
+		}
+
+		defer unlockNBD()
+	}
+
 	err = pool.CanRestoreInstanceSnapshot(d, source)
 	if err != nil {
 		op.Done(err)
