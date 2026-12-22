@@ -10760,8 +10760,45 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 		return nil, fmt.Errorf("Failed checking disk format: %w", err)
 	}
 
+	// qemu-img also reads the layers below a qcow2 image, which stay active until it ends.
+	var backingPaths []string
 	if isQcow2 {
 		srcFormat = storageDrivers.BlockVolumeTypeQcow2
+		backingPaths = mountInfo.BackingPath
+	}
+
+	// A snapshot's layers are the snapshots recorded before it, they stay mounted until the export ends.
+	if isQcow2 && d.IsSnapshot() {
+		pool, err := d.getStoragePool()
+		if err != nil {
+			return nil, err
+		}
+
+		parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+		parent, err := instance.LoadByProjectAndName(d.state, d.project.Name, parentName)
+		if err != nil {
+			return nil, err
+		}
+
+		snapshots, err := parent.Snapshots()
+		if err != nil {
+			return nil, err
+		}
+
+		index := slices.IndexFunc(snapshots, func(snap instance.Instance) bool { return snap.Name() == d.name })
+		if index < 0 {
+			return nil, fmt.Errorf("Snapshot %q not found", d.name)
+		}
+
+		for _, snap := range snapshots[:index] {
+			snapMountInfo, err := pool.MountInstanceSnapshot(snap, nil)
+			if err != nil {
+				return nil, err
+			}
+
+			defer logger.WarnOnError(func() error { return pool.UnmountInstanceSnapshot(snap, nil) }, "Failed to unmount snapshot") //nolint:revive
+			backingPaths = append(backingPaths, snapMountInfo.DiskPath)
+		}
 	}
 
 	// Convert to qcow2 image.
@@ -10795,7 +10832,7 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 
 	cmd = append(cmd, mountInfo.DiskPath, fPath)
 
-	_, err = apparmor.QemuImg(d.state.OS, cmd, mountInfo.DiskPath, fPath, tracker)
+	_, err = apparmor.QemuImg(d.state.OS, cmd, mountInfo.DiskPath, fPath, tracker, backingPaths...)
 	if err != nil {
 		return nil, fmt.Errorf("Failed converting instance to qcow2: %w", err)
 	}
