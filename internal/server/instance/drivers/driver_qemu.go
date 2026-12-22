@@ -4188,6 +4188,7 @@ func (d *qemu) RegisterDevices() {
 				// No temporary snapshot holds guest writes in the running QEMU.
 				d.retireMigrationMarkers()
 				d.endLeftMerges(monitor)
+				d.endLeftNBDSessions(monitor)
 			}
 		}
 
@@ -18542,6 +18543,125 @@ func (d *qemu) connectNBDAllDisks(reuse bool, view *storagePools.BackupNBD, lock
 	nbdSessionsMu.Unlock()
 
 	return nbdConn, d.releaseNBDSession, nil
+}
+
+// endLeftNBDSessions removes the NBD exports and frozen views an earlier daemon left before a new session or backup can start, waiting 10 s at most.
+func (d *qemu) endLeftNBDSessions(monitor *qmp.Monitor) {
+	// Taken before the API opens, so a session or backup either waits for the clean-up or is refused as busy.
+	unlock, err := storagePools.NBDOperationLock(d.Project().Name, d.Name(), 0)
+	if err != nil {
+		return
+	}
+
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		defer unlock()
+
+		err := d.removeLeftNBDSessions(monitor)
+		if err != nil {
+			d.logger.Warn("Kept what an earlier daemon left of an NBD export: NBD sessions and backups of the instance are refused, stop and start the instance to clear it", logger.Ctx{"reason": err})
+		}
+	}()
+
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// removeLeftNBDSessions removes only frozen views and their exports, named after a disk or its top. On any doubt it changes nothing, saying why.
+func (d *qemu) removeLeftNBDSessions(monitor *qmp.Monitor) error {
+	exports, exportsErr := monitor.QueryNBDBlockExports()
+	named, namedErr := monitor.QueryNamedBlockNodes()
+	inserted, insertedErr := monitor.QueryBlockNodes()
+	jobs, jobsErr := monitor.QueryBlockJobs()
+	status, statusErr := monitor.Status()
+	transfer, err := monitor.QueryMigrate()
+	err = errors.Join(exportsErr, namedErr, insertedErr, jobsErr, statusErr, err)
+	if err != nil {
+		return err
+	}
+
+	has := func(name string) bool { return slices.Contains(named, name) }
+	backups := map[string]bool{} // Only the views create backup jobs.
+	for _, job := range jobs {
+		backups[job.ID] = job.Type == "backup" && job.Status != "concluded"
+	}
+
+	// Named after the disk or its top, a view of this version has the file node "-snapf", the filter "-cbw" and the export on "-access", one of
+	// e361524aa2 the file node "-file" and the export on the overlay. Anything else, a migration or another running job keeps everything as it is.
+	overlays, accepted := []string{}, []string{}
+	for _, disk := range d.diskBlockNodes() {
+		chain, err := d.qcow2Chain(monitor, named, disk)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range slices.Compact([]string{disk, append([]string{disk}, chain...)[len(chain)]}) {
+			overlay := ephemeralSnapshotName(key)
+			access, filter := ephemeralSnapshotAccessName(overlay), ephemeralSnapshotFilterName(overlay)
+			current, older := has(ephemeralSnapshotFileName(key)), has(overlay+"-file")
+			switch {
+			case !has(overlay) && !has(filter) && !backups[overlay]: // Nothing, or the export node of a broken view.
+			case slices.Contains(d.diskBlockNodes(), overlay) || slices.Contains(inserted, overlay):
+				return fmt.Errorf("Temporary snapshot %q receives guest writes", overlay)
+			case has(overlay) && backups[overlay] && has(filter) && current && !older:
+				overlays = append(overlays, overlay)
+			case has(overlay) && backups[overlay] && !has(filter) && !has(access) && older && !current:
+				overlays, accepted = append(overlays, overlay), append(accepted, overlay)
+			default:
+				return fmt.Errorf("Unrecognised temporary snapshot %q", overlay)
+			}
+
+			if has(access) {
+				accepted = append(accepted, access)
+			}
+		}
+	}
+
+	if len(exports) == 0 && len(accepted) == 0 && len(overlays) == 0 {
+		return nil
+	}
+
+	if (status != "running" && status != "paused") || !slices.Contains([]string{"", "none", "completed", "cancelled", "failed"}, transfer.Status) || slices.ContainsFunc(d.diskBlockNodes(), func(disk string) bool { return has(migrationNBDTarget(disk)) }) {
+		return fmt.Errorf("QEMU run state %q, migration %q, or a migration's NBD node", status, transfer.Status)
+	}
+
+	if slices.ContainsFunc(jobs, func(job qmp.BlockJob) bool {
+		return (job.Type != "backup" && job.Status != "concluded") || (backups[job.ID] && !slices.Contains(overlays, job.ID))
+	}) {
+		return fmt.Errorf("Block jobs %+v", jobs)
+	}
+
+	if slices.ContainsFunc(exports, func(export qmp.BlockExport) bool { return !slices.Contains(accepted, export.NodeName) }) {
+		return fmt.Errorf("NBD exports %+v", exports)
+	}
+
+	d.logger.Warn("Removing the NBD export and temporary snapshots an earlier daemon left", logger.Ctx{"exports": len(exports), "snapshots": overlays})
+	if len(exports) > 0 {
+		err = monitor.NBDServerStop()
+	} else if len(overlays) > 0 {
+		d.logger.Warn("An NBD session that ended before its first export may have left its server: if NBD sessions and backups are refused, stop and start the instance")
+	}
+
+	for _, node := range accepted {
+		if err == nil && !slices.Contains(overlays, node) {
+			err = monitor.RemoveBlockDevice(node)
+		}
+	}
+
+	for _, overlay := range overlays {
+		if err == nil {
+			err = monitor.BlockJobCancelWait(overlay)
+		}
+
+		if err == nil {
+			err = monitor.RemoveBlockDevice(overlay)
+		}
+	}
+
+	return err
 }
 
 // CreateBitmap creates a dirty bitmap.

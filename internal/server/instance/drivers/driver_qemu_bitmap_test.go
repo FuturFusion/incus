@@ -245,6 +245,7 @@ type bug107Monitor struct {
 	writeOffsets    map[string]uint64 // End of the highest write per node, reported by query-blockstats.
 	writeThresholds map[string]uint64 // Write thresholds armed per node.
 	ioStatus        map[string]string // I/O status per guest device, reported by query-block.
+	exports         []qmp.BlockExport // NBD exports, tracked only when not nil (issue 770).
 }
 
 func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
@@ -871,7 +872,19 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		return map[string]any{}, nil
-	case "system_powerdown", "stop", "getfd", "nbd-server-start", "nbd-server-stop", "block-export-add", "migrate-incoming":
+	case "system_powerdown", "stop", "getfd", "nbd-server-start", "migrate-incoming":
+		return map[string]any{}, nil
+	case "nbd-server-stop":
+		if m.exports != nil {
+			m.exports = []qmp.BlockExport{}
+		}
+
+		return map[string]any{}, nil
+	case "block-export-add":
+		if m.exports != nil {
+			m.exports = append(m.exports, qmp.BlockExport{NodeName: args.NodeName, Type: "nbd"})
+		}
+
 		return map[string]any{}, nil
 	case "cont":
 		for name := range m.nodes {
@@ -887,7 +900,13 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 
 		m.activateNode(args.NodeName)
 		return map[string]any{}, nil
-	case "query-block-exports", "query-iothreads":
+	case "query-block-exports":
+		if m.exports != nil {
+			return m.exports, nil
+		}
+
+		return []map[string]any{}, nil
+	case "query-iothreads":
 		return []map[string]any{}, nil
 	case "query-block":
 		result := []map[string]any{}
@@ -1184,6 +1203,11 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		}
 
 		if job.kind() != "commit" {
+			// A backup job's copy-before-write filter goes with it.
+			if job.filter != "" {
+				delete(m.nodes, job.filter)
+			}
+
 			delete(m.jobs, args.Device)
 			return map[string]any{}, nil
 		}
@@ -1325,6 +1349,7 @@ func (m *bug107Monitor) handle(command bug107Command) (any, error) {
 		for fileName, owner := range m.fileNodes {
 			if owner == args.NodeName {
 				delete(m.fileNodes, fileName)
+				delete(m.nodes, fileName)
 			}
 		}
 
