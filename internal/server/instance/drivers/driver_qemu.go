@@ -10620,6 +10620,22 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 
 	d.logger.Info("Exporting instance", ctxMap)
 
+	// A snapshot deletion already past its check could merge into the layers mounted below, so it ends first.
+	unlockSnapshots, qemuPidFd := func() {}, -1
+	if d.IsSnapshot() {
+		pool, err := d.getStoragePool()
+		if err == nil {
+			parentName, _, _ := api.GetParentAndSnapshotName(d.name)
+			unlockSnapshots, err = storagePools.LockVolumeSnapshots(pool.Name(), storageDrivers.VolumeTypeVM, project.Instance(d.project.Name, parentName))
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		defer func() { unlockSnapshots() }()
+	}
+
 	// Start the storage.
 	mountInfo, err := d.mount()
 	if err != nil {
@@ -10792,6 +10808,16 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 			return nil, err
 		}
 
+		// A running VM's QEMU keeps other writers out of the layers, so qemu-img reads them without the image lock while it runs.
+		pid := parent.InitPID()
+		if pid > 0 {
+			fd, err := unix.PidfdOpen(pid, 0)
+			if err == nil {
+				qemuPidFd = fd
+				defer func() { _ = unix.Close(fd) }()
+			}
+		}
+
 		snapshots, err := parent.Snapshots()
 		if err != nil {
 			return nil, err
@@ -10813,10 +10839,18 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 		}
 	}
 
+	// From here on the mounts refuse a deletion of the layers.
+	unlockSnapshots()
+	unlockSnapshots = func() {}
+
 	// Convert to qcow2 image.
 	cmd := []string{
 		"nice", "-n19", // Run with low priority to reduce CPU impact on other processes.
 		"qemu-img", "convert", "-p", "-f", srcFormat, "-O", "qcow2",
+	}
+
+	if qemuPidFd >= 0 {
+		cmd = append(cmd, "-U")
 	}
 
 	if rootfsWriter != nil {
@@ -10847,6 +10881,14 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 	_, err = apparmor.QemuImg(d.state.OS, cmd, mountInfo.DiskPath, fPath, tracker, backingPaths...)
 	if err != nil {
 		return nil, fmt.Errorf("Failed converting instance to qcow2: %w", err)
+	}
+
+	// Once that QEMU stopped, a snapshot deletion could merge into the layers being read.
+	if qemuPidFd >= 0 {
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(qemuPidFd), Events: unix.POLLIN}}, 0)
+		if err != nil || n != 0 {
+			return nil, errors.New("The instance stopped while its snapshot was exported")
+		}
 	}
 
 	// Read converted file info and write file to tarball in the case of unified image

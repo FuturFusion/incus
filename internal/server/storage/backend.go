@@ -5087,6 +5087,11 @@ func VolumeSnapshotsLocked(poolName string, volType drivers.VolumeType, volStora
 	return locking.Locked(volumeSnapshotsLockName(poolName, volType, volStorageName))
 }
 
+// LockVolumeSnapshots waits for the creations, deletions and restores of the volume's snapshots, and holds off new ones until it's unlocked.
+func LockVolumeSnapshots(poolName string, volType drivers.VolumeType, volStorageName string) (locking.UnlockFunc, error) {
+	return locking.Lock(context.TODO(), volumeSnapshotsLockName(poolName, volType, volStorageName))
+}
+
 // attachedVolumeLocks holds the names of the volume locks that instances hold to mount their volumes, whose mounts may repair a volume's layers under them.
 var attachedVolumeLocks sync.Map
 
