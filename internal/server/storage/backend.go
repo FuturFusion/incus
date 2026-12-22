@@ -11990,7 +11990,8 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 	// A live commit runs within the driver, which also gives the snapshot its child's name.
 	committed := false
 
-	if inst != nil && inst.IsRunning() {
+	// The stop that deletes an ephemeral VM still holds its operation after QEMU ended, which keeps it counted as running.
+	if inst != nil && inst.IsRunning() && !operationlock.Get(inst.Project().Name, inst.Name()).ProcessEnded() {
 		// An unfinished deletion took a node out of the running chain, so the positions of the snapshots after it no longer match.
 		for index := 0; index < snapIndex; index++ {
 			earlierVol := b.GetVolume(vol.Type(), vol.ContentType(), ProjectVolume(projectName, volSnaps[index].Name, vol.Type()), nil)

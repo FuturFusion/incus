@@ -1170,6 +1170,9 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	} else if d.ephemeral && migrationStop {
 		d.logger.Info("Keeping stopped ephemeral instance, its stop is a step of a migration")
 	} else if d.ephemeral {
+		// QEMU has ended, so the deletion's checks for a running VM must not ask it although the stop operation is still on.
+		op.SetProcessEnded()
+
 		// Destroy ephemeral virtual machines.
 		err = d.delete(true, true)
 		if err != nil {
@@ -4484,6 +4487,11 @@ func (d *qemu) detachBlockDeviceAndWait(m *qmp.Monitor, blockDevName string) err
 		if api.StatusErrorCheck(err, http.StatusLocked) {
 			time.Sleep(time.Second * time.Duration(2))
 			continue
+		}
+
+		// QEMU is gone, as when a full restart of the guest took over during the wait.
+		if errors.Is(err, qmp.ErrMonitorDisconnect) {
+			return err
 		}
 
 		if time.Now().After(waitUntil) {
@@ -9216,6 +9224,19 @@ func (d *qemu) detachDisk(name string) error {
 		return err
 	}
 
+	// Check if it's a special device or an inherited device for which we can't save state.
+	_, ok = d.localDevices[diskName]
+	needsReset := !ok || slices.Contains([]string{"agent:config", "cloud-init:config"}, config["source"])
+	if needsReset {
+		// Record that a full reset will be needed to get the device back, before it goes, as the guest may restart right after its eject.
+		err = d.VolatileSet(map[string]string{
+			"volatile.vm.needs_reset": "true",
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	err = d.deviceStop(dev, true, "")
 	if err != nil {
 		return err
@@ -9227,17 +9248,7 @@ func (d *qemu) detachDisk(name string) error {
 		d.logger.Error("Failed recording device addresses", logger.Ctx{"err": err})
 	}
 
-	// Check if it's a special device or an inherited device for which we can't save state.
-	_, ok = d.localDevices[diskName]
-	if !ok || slices.Contains([]string{"agent:config", "cloud-init:config"}, config["source"]) {
-		// Record that the instance devices got modified and a full reset will be needed to get a consistent state.
-		err = d.VolatileSet(map[string]string{
-			"volatile.vm.needs_reset": "true",
-		})
-		if err != nil {
-			return err
-		}
-
+	if needsReset {
 		return nil
 	}
 

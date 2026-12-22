@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
@@ -118,6 +119,7 @@ type InstanceOperation struct {
 	reusable          bool
 	instanceInitiated bool
 	op                *operations.Operation
+	processEnded      atomic.Bool
 }
 
 // Create creates a new operation lock for an Instance if one does not already exist and returns it.
@@ -557,6 +559,21 @@ func (op *InstanceOperation) GetInstanceInitiated() bool {
 	}
 
 	return op.instanceInitiated
+}
+
+// SetProcessEnded records that the instance's process has ended while the operation still runs.
+func (op *InstanceOperation) SetProcessEnded() {
+	op.processEnded.Store(true)
+}
+
+// ProcessEnded returns whether the instance's process has ended while the operation still runs.
+func (op *InstanceOperation) ProcessEnded() bool {
+	// This function can be called on a nil struct.
+	if op == nil {
+		return false
+	}
+
+	return op.processEnded.Load()
 }
 
 // GetOperation gets the API background operation.
