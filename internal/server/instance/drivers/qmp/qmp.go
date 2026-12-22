@@ -299,6 +299,7 @@ var commandTimeouts = map[string]commandTimeout{
 	"change-backing-file":       blockCommandTimeout,
 	"job-complete":              blockCommandTimeout,
 	"job-dismiss":               blockCommandTimeout,
+	"job-finalize":              blockCommandTimeout,
 	"migrate":                   blockCommandTimeout,
 	"migrate-continue":          blockCommandTimeout,
 	"migrate-incoming":          blockCommandTimeout,
