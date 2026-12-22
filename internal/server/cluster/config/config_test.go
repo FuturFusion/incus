@@ -77,6 +77,27 @@ func TestConfigLoad_MaxVotersValidator(t *testing.T) {
 	require.EqualError(t, err, "cannot set 'cluster.max_voters' to '4': Value must be an odd number equal to or higher than 3")
 }
 
+// The memory reserve is a size or a percentage, and not zero.
+func TestConfigLoad_MemoryReserveValidator(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	config, err := clusterConfig.Load(context.Background(), tx)
+	require.NoError(t, err)
+	assert.Empty(t, config.InstancesMemoryReserve())
+
+	for _, value := range []string{"16GiB", "10%", ""} {
+		_, err = config.Patch(map[string]string{"instances.memory.reserve": value})
+		require.NoError(t, err, value)
+		assert.Equal(t, value, config.InstancesMemoryReserve())
+	}
+
+	for _, value := range []string{"0", "0%", "-5%", "much"} {
+		_, err = config.Patch(map[string]string{"instances.memory.reserve": value})
+		assert.Error(t, err, value)
+	}
+}
+
 // If some previously set values are missing from the ones passed to Replace(),
 // they are deleted from the configuration.
 func TestConfig_ReplaceDeleteValues(t *testing.T) {

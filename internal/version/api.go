@@ -606,6 +606,7 @@ var APIExtensions = []string{
 	"events_target",
 	"fincus_instance_migration_move",
 	"fincus_storage_block_format_check",
+	"fincus_instances_memory_reserve",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

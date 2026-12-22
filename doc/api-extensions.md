@@ -3650,3 +3650,8 @@ A stopped source is recovered cold, its guest boots again from its disk.
 ## `fincus_storage_block_format_check`
 
 Adds the server-managed `volatile.block.format_check` key to the block volumes of `lvmcluster` storage pools. A volume carrying it gets its content checked once against its `block.type` at its next use, and content in the other format is rewritten into the declared one. The server marks the existing block volumes once every cluster member supports this extension.
+
+## `fincus_instances_memory_reserve`
+
+This adds the {config:option}`server-miscellaneous:instances.memory.reserve` server configuration key.
+When it's set, `POST /1.0/instances/<name>` refuses the live migration of a virtual machine to a cluster member that has too little memory for it.

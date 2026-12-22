@@ -233,6 +233,11 @@ func (c *Config) InstancesNICHostname() string {
 	return c.m.GetString("instances.nic.host_name")
 }
 
+// InstancesMemoryReserve returns the memory of each cluster member that a VM moving there must leave free, as a size or a percentage. If empty, the memory isn't checked.
+func (c *Config) InstancesMemoryReserve() string {
+	return c.m.GetString("instances.memory.reserve")
+}
+
 // InstancesPlacementScriptlet returns the instances placement scriptlet source code.
 func (c *Config) InstancesPlacementScriptlet() string {
 	return c.m.GetString("instances.placement.scriptlet")
@@ -985,6 +990,15 @@ var ConfigSchema = config.Schema{
 	//  defaultdesc: `false`
 	//  shortdesc: Whether to run LXCFS on a per-instance basis
 	"instances.lxcfs.per_instance": {Type: config.Bool, Validator: validate.Optional(validate.IsBool)},
+
+	// gendoc:generate(entity=server, group=miscellaneous, key=instances.memory.reserve)
+	// When set, the live migration of a virtual machine to another cluster member is refused if that member has too little memory for it.
+	// The value is a size or a percentage of the member's memory. See {ref}`cluster-move-memory`.
+	// ---
+	//  type: string
+	//  scope: global
+	//  shortdesc: Memory of each cluster member that moving virtual machines must leave to the host
+	"instances.memory.reserve": {Validator: validate.Optional(internalInstance.InstanceConfigKeysAny["limits.memory"])},
 
 	// gendoc:generate(entity=server, group=miscellaneous, key=instances.migration.bwlimit)
 	// The upper limit to be placed on the bandwidth used by the memory and state

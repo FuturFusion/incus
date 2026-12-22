@@ -519,6 +519,9 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			}
 
 			targetMemberInfo = &filteredCandidateMembers[0]
+			targetCandidates = filteredCandidateMembers
+		} else {
+			targetCandidates = []db.NodeInfo{*targetMemberInfo}
 		}
 
 		if targetMemberInfo.IsOffline(s.GlobalConfig.OfflineThreshold()) {
@@ -575,8 +578,19 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 			targetMemberInfo = nil
 		}
 
+		// Check that a running VM finds room for its memory on the target.
+		releaseMemory := func() {}
+		if s.GlobalConfig.InstancesMemoryReserve() != "" && req.Live && inst.Type() == instancetype.VM && targetMemberInfo != nil {
+			targetMemberInfo, releaseMemory, err = reserveMoveMemory(s, r, inst, targetCandidates)
+			if err != nil {
+				return response.BadRequest(err)
+			}
+		}
+
 		// Setup the instance move operation.
 		run := func(op *operations.Operation) error {
+			defer releaseMemory()
+
 			inst.SetOperation(op)
 			return migrateInstance(context.TODO(), s, inst, req, sourceMemberInfo, targetMemberInfo, targetGroupName, healRelocation, op, nil)
 		}
@@ -585,6 +599,7 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", name)}
 		op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.InstanceMigrate, resources, nil, run, nil, nil, r)
 		if err != nil {
+			releaseMemory()
 			return response.InternalError(err)
 		}
 

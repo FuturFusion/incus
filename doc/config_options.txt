@@ -6262,6 +6262,14 @@ container instead, using more system resources but reducing the impact
 of a crash.
 ```
 
+```{config:option} instances.memory.reserve server-miscellaneous
+:scope: "global"
+:shortdesc: "Memory of each cluster member that moving virtual machines must leave to the host"
+:type: "string"
+When set, the live migration of a virtual machine to another cluster member is refused if that member has too little memory for it.
+The value is a size or a percentage of the member's memory. See {ref}`cluster-move-memory`.
+```
+
 ```{config:option} instances.migration.bwlimit server-miscellaneous
 :defaultdesc: "`128MiB` (QEMU default)"
 :scope: "global"
