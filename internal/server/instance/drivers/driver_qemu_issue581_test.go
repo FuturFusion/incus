@@ -353,9 +353,15 @@ func issue581RunConf(t *testing.T, name string, dev deviceConfig.Device) *device
 		mount.Opts = []string{"bus=" + dev["io.bus"]}
 	}
 
-	if dev["path"] != "" {
+	// A root disk is file-backed here, any other path is a share.
+	if dev["path"] != "" && dev["path"] != "/" {
 		mount.FSType = "9p"
 		mount.TargetPath = dev["path"]
+	}
+
+	// The agent disk is an ISO image, which QEMU gets as a CD.
+	if dev["source"] == "agent:config" {
+		mount.FSType = "iso9660"
 	}
 
 	return &deviceConfig.RunConfig{Mounts: []deviceConfig.MountEntryItem{mount}}
@@ -672,6 +678,118 @@ func TestIssue581StartForgetsBootState(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, tc.kept, count)
+		})
+	}
+}
+
+// TestIssue761AgentDiskWithHotpluggedDisks checks the recording and replay of disk addresses for a VM with the agent disk at its start and disks added while it runs: a QEMU
+// continuing its saved state, as a live move or a restore with memory starts it, gets every disk at its recorded address (issue 761). The guest's agent setup ejects the agent
+// disk, which takes it out of the running QEMU but not out of the VM's configuration, so the first disk added after it takes its SCSI target.
+// It doesn't cover the update that adds the disks, only the device changes and the records they make.
+func TestIssue761AgentDiskWithHotpluggedDisks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		eject    bool
+		recorded map[string]int
+	}{
+		{name: "ejected", eject: true, recorded: map[string]int{"root": 0, "d1": 1, "d2": 2, "d3": 3}},
+		{name: "kept", recorded: map[string]int{"root": 0, "agent": 1, "d1": 2, "d2": 3, "d3": 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newIssue581Env(t)
+			agentID := qemuDeviceIDPrefix + "agent"
+
+			boot := deviceConfig.Devices{
+				"agent": {"type": "disk", "source": "agent:config"},
+				"eth0":  {"type": "nic"},
+				"root":  {"type": "disk", "path": "/"},
+			}
+
+			source, running := newIssue581VM(t, "a", nil)
+			require.NoError(t, issue581Boot(t, source, running, issue581BootState, boot))
+			require.Equal(t, "scsi-cd", running.devices[agentID].driver)
+
+			running.mu.Lock()
+			running.enumerated = true
+			running.mu.Unlock()
+
+			// On the guest's eject QEMU's tray event makes the monitor take the device out and record the layout again (detachDisk), the configuration keeps it.
+			if tc.eject {
+				monitor, err := source.qmpConnect()
+				require.NoError(t, err)
+				require.NoError(t, monitor.RemoveDevice(agentID))
+				require.NoError(t, source.saveDeviceLayout())
+			}
+
+			// The disks are added while the VM runs, and recorded as an update does after it changed devices.
+			devices := boot.Clone()
+			for _, name := range []string{"d1", "d2", "d3"} {
+				dev := deviceConfig.Device{"type": "disk", "dependent": "true"}
+				devices[name] = dev
+				require.NoError(t, source.deviceAttachBlockDevice(name, dev, issue581RunConf(t, name, dev).Mounts[0]))
+			}
+
+			require.NoError(t, source.saveDeviceLayout())
+
+			// Every disk QEMU holds is recorded at the address the guest sees it at, also where a start would happen to give it the same one.
+			recorded := map[string]int{}
+			for name, scsiID := range tc.recorded {
+				id := qemuDeviceIDPrefix + name
+				require.Contains(t, running.devices, id, name)
+				require.Equal(t, scsiID, running.devices[id].scsiID, name)
+				recorded[id] = scsiID
+			}
+
+			bs, err := source.getBootState()
+			require.NoError(t, err)
+			require.NotNil(t, bs.Devices)
+			require.Equal(t, recorded, bs.Devices.SCSI)
+
+			// A live move or a restore with memory starts QEMU on the saved state with all of the configured devices, and hands it each recorded address.
+			target, restored := newIssue581VM(t, "b", nil)
+			target.stateful = true
+			require.NoError(t, issue581Boot(t, target, restored, source.localConfig["volatile.vm.boot_state"], devices))
+
+			given := map[string]any{}
+			for _, args := range restored.adds {
+				if issue581Arg(args, "bus") == "qemu_scsi.0" {
+					given[issue581Arg(args, "id")] = args["scsi-id"]
+				}
+			}
+
+			for id, scsiID := range recorded {
+				require.Equal(t, float64(scsiID), given[id], id)
+			}
+
+			for id := range running.devices {
+				require.Equal(t, running.devices[id], restored.devices[id], id)
+			}
+
+			require.Equal(t, running.rootPorts, restored.rootPorts, "Root ports")
+
+			if !tc.eject {
+				require.Equal(t, running.devices, restored.devices)
+				return
+			}
+
+			// The ejected agent disk comes back as a CD at the first target no other disk has.
+			require.Len(t, restored.devices, len(running.devices)+1)
+			require.Equal(t, "scsi-cd", restored.devices[agentID].driver)
+			require.Equal(t, 4, restored.devices[agentID].scsiID)
+
+			// Without the record a start takes the configured disks in its own order, the shift measured before issue 581: the guest's d1 is then the agent disk,
+			// its d2 holds d1 and its d3 holds d2.
+			fresh, started := newIssue581VM(t, "c", nil)
+			require.NoError(t, issue581Boot(t, fresh, started, issue581BootState, devices))
+
+			addresses := map[string]int{}
+			for _, name := range []string{"root", "agent", "d1", "d2", "d3"} {
+				id := qemuDeviceIDPrefix + name
+				require.Contains(t, started.devices, id, name)
+				addresses[name] = started.devices[id].scsiID
+			}
+
+			require.Equal(t, map[string]int{"root": 0, "agent": 1, "d1": 2, "d2": 3, "d3": 4}, addresses)
 		})
 	}
 }
