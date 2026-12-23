@@ -2631,6 +2631,12 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 	stalePID := d.findQemuPID()
 	if stalePID > 0 {
 		err = fmt.Errorf("QEMU process %d is still running for this instance", stalePID)
+	} else {
+		// A snapshot that an earlier daemon left before its first volume would fail the start.
+		err = d.removeUnfinishedSnapshots()
+	}
+
+	if err != nil {
 		op.Done(err)
 		return err
 	}
@@ -4165,6 +4171,15 @@ func (d *qemu) RegisterDevices() {
 	d.devicesRegister(d)
 
 	if d.IsRunning() {
+		unlock, _ := locking.TryLock(snapshotsLockName(d.Project().Name, d.Name()))
+		if unlock != nil {
+			err := d.removeUnfinishedSnapshots()
+			unlock()
+			if err != nil {
+				d.logger.Warn("Failed checking for snapshots that an earlier daemon left unfinished", logger.Ctx{"err": err})
+			}
+		}
+
 		monitor, err := d.qmpConnect()
 		if err == nil {
 			snapshots, discoverErr := d.retainedEphemeralSnapshots(monitor)
@@ -8778,6 +8793,78 @@ func (d *qemu) restoreAfterStateSave(monitor *qmp.Monitor, wasPaused bool) error
 	}
 
 	d.resyncAgentClock()
+	return nil
+}
+
+// removeUnfinishedSnapshots removes records of snapshots an earlier daemon left without any volume, as they fail every backup file update; the caller holds the snapshots lock.
+func (d *qemu) removeUnfinishedSnapshots() error {
+	var names []string
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) (err error) {
+		names, err = tx.GetInstanceSnapshotsNames(ctx, d.project.Name, d.name)
+		return err
+	})
+	if err != nil || len(names) == 0 {
+		return err
+	}
+
+	pool, err := d.getStoragePool()
+	if err != nil {
+		return err
+	}
+
+	volSnaps, err := storagePools.VolumeDBSnapshotsGet(pool, d.project.Name, d.name, storageDrivers.VolumeTypeVM)
+	if err != nil {
+		return err
+	}
+
+	for _, name := range names {
+		if !slices.ContainsFunc(volSnaps, func(v db.StorageVolumeArgs) bool { return v.Name == name }) {
+			_, snapName, _ := api.GetParentAndSnapshotName(name)
+			snap, err := instance.LoadByProjectAndName(d.state, d.project.Name, name)
+			exists, errExists := pool.Driver().HasVolume(pool.GetVolume(storageDrivers.VolumeTypeVM, storageDrivers.ContentTypeBlock, project.Instance(d.project.Name, name), nil))
+			if err == nil && (errExists != nil || exists) {
+				err = errors.Join(errors.New("Its root volume exists or can't be looked up"), errExists)
+			}
+
+			if err == nil {
+				err = snap.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
+					volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
+					diskPool, err := storagePools.LoadByName(d.state, dev.Config["pool"])
+					storageProject, errProject := project.StorageVolumeProject(d.state.DB.Cluster, d.project.Name, db.StoragePoolVolumeTypeCustom)
+					if err != nil || errProject != nil {
+						return errors.Join(err, errProject)
+					}
+
+					_, err = storagePools.VolumeDBGet(diskPool, storageProject, volName+"/"+snapName, storageDrivers.VolumeTypeCustom)
+					if !response.IsNotFoundError(err) {
+						return errors.Join(fmt.Errorf("Dependent volume %q has a snapshot of that name or can't be looked up", volName), err)
+					}
+
+					for _, contentType := range []storageDrivers.ContentType{storageDrivers.ContentTypeBlock, storageDrivers.ContentTypeFS} {
+						exists, errExists := diskPool.Driver().HasVolume(diskPool.GetVolume(storageDrivers.VolumeTypeCustom, contentType, project.StorageVolume(storageProject, volName+"/"+snapName), nil))
+						if errExists != nil || exists {
+							return errors.Join(fmt.Errorf("Dependent volume %q has a volume of that snapshot or it can't be looked up", volName), errExists)
+						}
+					}
+
+					return nil
+				})
+			}
+
+			if err == nil {
+				err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.DeleteInstance(ctx, d.project.Name, name)
+				})
+			}
+
+			if err != nil {
+				return fmt.Errorf("Snapshot %q has no volume record and is kept, delete it once its volumes are checked: %w", name, err)
+			}
+
+			d.logger.Warn("Removed the record of a snapshot that an earlier daemon left before any of its volumes, it held no data", logger.Ctx{"snapshot": name})
+		}
+	}
+
 	return nil
 }
 

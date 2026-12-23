@@ -5783,7 +5783,16 @@ func (b *backend) DeleteInstanceSnapshot(inst instance.Instance, cleanupDependen
 		}
 
 		volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
-		err = diskPool.DeleteCustomVolumeSnapshot(storageProjectName, fmt.Sprintf("%s/%s", volName, snapName), op)
+		// A creation that ended before this disk's snapshot left no record of it, and has nothing to delete there.
+		_, err = VolumeDBGet(diskPool, storageProjectName, fmt.Sprintf("%s/%s", volName, snapName), drivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			return nil
+		}
+
+		if err == nil {
+			err = diskPool.DeleteCustomVolumeSnapshot(storageProjectName, fmt.Sprintf("%s/%s", volName, snapName), op)
+		}
+
 		if err != nil {
 			return fmt.Errorf("Failed to delete snapshot for volume %q: %w", volName, err)
 		}

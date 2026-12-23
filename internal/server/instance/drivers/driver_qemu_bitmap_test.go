@@ -266,7 +266,7 @@ func newBug107Fixture(t *testing.T, names ...string) (*qemu, *bug107Monitor) {
 		logger:          logger.AddContext(logger.Ctx{}),
 		expandedConfig:  map[string]string{"limits.memory": "1GiB"},
 		expandedDevices: deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "test"}},
-		state:           &state.State{OS: &sys.OS{}},
+		state:           &state.State{OS: &sys.OS{}, DB: issue780TestDB(t)},
 	}}
 	if len(names) > 0 {
 		d.name = names[0]

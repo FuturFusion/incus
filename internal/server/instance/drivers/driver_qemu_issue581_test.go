@@ -285,7 +285,7 @@ func newIssue581VM(t *testing.T, name string, config map[string]string) (*qemu, 
 		localConfig:     map[string]string{"volatile.vsock_id": "42", "volatile.uuid.generation": "2c2f8b3e-6f0e-4e43-9d55-3b8a0a1c3d11"},
 		expandedConfig:  map[string]string{"migration.stateful": "true", "raw.qemu": "-bios none"},
 		expandedDevices: deviceConfig.Devices{},
-		state:           &state.State{OS: &sys.OS{}},
+		state:           &state.State{OS: &sys.OS{}, DB: issue780TestDB(t)},
 
 		// The records only have to reach the local config.
 		volatileSetPersistDisable: true,
