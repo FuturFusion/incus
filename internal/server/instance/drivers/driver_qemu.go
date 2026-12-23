@@ -2092,6 +2092,16 @@ func qemuMigrationChannels() uint32 {
 // saveState dumps the current VM state to the state file.
 // Once dumped, the VM is in a paused state and it's up to the caller to resume or kill it.
 func (d *qemu) saveState(monitor *qmp.Monitor) error {
+	return d.saveStateFor(monitor, "")
+}
+
+// stateSaveMarkerPath returns the file that ties a snapshot's state save to the QEMU process making it.
+func (d *qemu) stateSaveMarkerPath() string {
+	return filepath.Join(d.RunPath(), "snapshot-state-save")
+}
+
+// saveStateFor is saveState for a snapshot of a guest in snapshotRunStatus, empty for any other caller.
+func (d *qemu) saveStateFor(monitor *qmp.Monitor, snapshotRunStatus string) error {
 	statePath := d.StatePath()
 	d.logger.Debug("Stateful checkpoint starting", logger.Ctx{"target": statePath})
 	defer d.logger.Debug("Stateful checkpoint finished", logger.Ctx{"target": statePath})
@@ -2166,6 +2176,15 @@ func (d *qemu) saveState(monitor *qmp.Monitor) error {
 	if err != nil {
 		// A refused migration can retain QEMU's write end, so joining the copy here could block.
 		return fmt.Errorf("Failed initializing state save to %q: %w", stateFile.Name(), err)
+	}
+
+	// QEMU accepted this save, so a takeover after an incusd death can tell its postmigrate from another transfer's.
+	if snapshotRunStatus == "running" || snapshotRunStatus == "paused" {
+		pid, _ := d.pid()
+		if pid <= 0 || os.WriteFile(d.stateSaveMarkerPath(), fmt.Appendf(nil, "%s %d", snapshotRunStatus, pid), 0o600) != nil {
+			_ = os.Remove(d.stateSaveMarkerPath())
+			d.logger.Warn("Failed marking the snapshot's state save, a takeover won't resume the guest", logger.Ctx{"pid": pid})
+		}
 	}
 
 	err = monitor.MigrateWait(context.Background(), "completed")
@@ -4211,6 +4230,7 @@ func (d *qemu) RegisterDevices() {
 				}()
 			} else if err == nil {
 				// No temporary snapshot holds guest writes in the running QEMU.
+				d.resumeInterruptedStateSave(monitor)
 				d.retireMigrationMarkers()
 				d.endLeftMerges(monitor)
 				d.endLeftNBDSessions(monitor)
@@ -8700,6 +8720,18 @@ func (d *qemu) snapshotLocked(name string, expiry time.Time, stateful bool) erro
 			return err
 		}
 
+		// A disk snapshot writes image headers that QEMU can't write once the guest's memory went out, it would end QEMU.
+		if !stateful {
+			runStatus, errStatus := monitor.Status()
+			if errStatus != nil {
+				return fmt.Errorf("Failed getting instance status before snapshot: %w", errStatus)
+			}
+
+			if runStatus == qemuPostMigrate {
+				return errors.New("The instance's memory was handed over or saved by an interrupted operation: stop and start it first")
+			}
+		}
+
 		err = d.recoverRetainedEphemeralSnapshots(monitor)
 		if err != nil {
 			return err
@@ -8744,8 +8776,11 @@ func (d *qemu) snapshotLocked(name string, expiry time.Time, stateful bool) erro
 
 		wasPaused = runStatus == "paused"
 
+		// The save marks itself for a takeover once QEMU accepted it, the mark goes when the snapshot ends.
+		defer func() { _ = os.Remove(d.stateSaveMarkerPath()); _ = os.Remove(d.stateSaveMarkerPath() + ".storage") }()
+
 		// Dump the state.
-		err = d.saveState(monitor)
+		err = d.saveStateFor(monitor, runStatus)
 		if err != nil {
 			// A failed state save may not have paused the guest, so only its partial state file is removed.
 			errRemove := os.Remove(d.StatePath())
@@ -8755,12 +8790,22 @@ func (d *qemu) snapshotLocked(name string, expiry time.Time, stateful bool) erro
 
 			return err
 		}
+
+		// While the disks switch to their new layers a resume would write into the snapshot, so the mark waits aside.
+		err = os.Rename(d.stateSaveMarkerPath(), d.stateSaveMarkerPath()+".storage")
 	}
 
-	// Create the snapshot.
-	err = d.snapshotCommon(d, name, expiry, stateful, func(snapInst instance.Instance) error {
-		return snapInst.(*qemu).delete(true, true) // Internal delete function that doesn't lock.
-	})
+	// Create the snapshot, only once a mark of the save is aside.
+	parked := stateful && err == nil
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		err = d.snapshotCommon(d, name, expiry, stateful, func(snapInst instance.Instance) error {
+			return snapInst.(*qemu).delete(true, true) // Internal delete function that doesn't lock.
+		})
+	}
+
+	if parked && err == nil {
+		_ = os.Rename(d.stateSaveMarkerPath()+".storage", d.stateSaveMarkerPath())
+	}
 
 	// Always restore the run state after a completed local state save, even if snapshot creation or state-file removal failed.
 	if stateful {
@@ -8876,6 +8921,40 @@ func (d *qemu) removeUnfinishedSnapshots() error {
 	}
 
 	return nil
+}
+
+// resumeInterruptedStateSave restores the run state of a guest whose snapshot with memory incusd didn't finish.
+func (d *qemu) resumeInterruptedStateSave(monitor *qmp.Monitor) {
+	// The marker is used once, whatever the outcome.
+	mark, errMark := os.ReadFile(d.stateSaveMarkerPath())
+	missing := errors.Is(errMark, fs.ErrNotExist)
+	errMark = errors.Join(errMark, os.Remove(d.stateSaveMarkerPath()))
+
+	status, err := monitor.Status()
+	if !missing && (errMark != nil || err != nil) {
+		d.logger.Warn("Failed checking snapshot ownership", logger.Ctx{"err": errors.Join(err, errMark)})
+		return
+	}
+
+	if err != nil || status != qemuPostMigrate {
+		return
+	}
+
+	// Only this QEMU's own snapshot save is resumed, never a migration source whose guest may run elsewhere or a stateful stop.
+	pid, errPID := d.pid()
+	paused := string(mark) == fmt.Sprintf("paused %d", pid)
+	if missing || errPID != nil || pid <= 0 || d.stateful || (!paused && string(mark) != fmt.Sprintf("running %d", pid)) {
+		d.logger.Warn("Leaving instance paused because snapshot ownership could not be established: stop and start the instance unless a migration target runs it", logger.Ctx{"marker": string(mark), "err": errPID})
+		return
+	}
+
+	// The state file belongs to the interrupted snapshot, nothing restores from it without the stateful flag.
+	_ = os.Remove(d.StatePath())
+	d.logger.Warn("Resuming instance left paused by an interrupted snapshot with memory", logger.Ctx{"paused": paused})
+	err = d.restoreAfterStateSave(monitor, paused)
+	if err != nil {
+		d.logger.Warn("Failed resuming instance left paused by an interrupted snapshot with memory", logger.Ctx{"err": err})
+	}
 }
 
 // Snapshot takes a new snapshot.
