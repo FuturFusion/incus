@@ -1173,6 +1173,16 @@ func (d *qemu) runStopHook(target string, reason string) error {
 		// QEMU has ended, so the deletion's checks for a running VM must not ask it although the stop operation is still on.
 		op.SetProcessEnded()
 
+		// A running creation of a snapshot ends first, its clean-up removes the same snapshot.
+		var unlock locking.UnlockFunc
+		unlock, _, err = d.lockSnapshots()
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+
+		defer unlock()
+
 		// Destroy ephemeral virtual machines.
 		err = d.delete(true, true)
 		if err != nil {
@@ -10533,17 +10543,20 @@ func (d *qemu) Delete(force bool, cleanupDependencies bool) error {
 		return err
 	}
 
-	// Keep other creations and deletions of the parent's snapshots out until its backup file is updated.
+	// Keep other creations and deletions of the instance's snapshots out: for a snapshot until the parent's backup file is updated,
+	// for the instance until a running creation, whose clean-up removes the same snapshot, has ended.
+	var unlock locking.UnlockFunc
 	if d.IsSnapshot() {
-		var unlock locking.UnlockFunc
-
 		unlock, err = d.lockSnapshotsAfterStart()
-		if err != nil {
-			return err
-		}
-
-		defer unlock()
+	} else {
+		unlock, _, err = d.lockSnapshots()
 	}
+
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
 
 	err = d.delete(force, cleanupDependencies)
 	if err != nil {

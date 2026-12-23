@@ -4008,6 +4008,15 @@ func (d *lxc) onStop(args map[string]string) error {
 		if d.ephemeral && migrationStop {
 			d.logger.Info("Keeping stopped ephemeral instance, its stop is a step of a migration")
 		} else if d.ephemeral {
+			// A running creation of a snapshot ends first, its clean-up removes the same snapshot.
+			unlock, _, err := d.lockSnapshots()
+			if err != nil {
+				op.Done(fmt.Errorf("Failed deleting ephemeral instance: %w", err))
+				return
+			}
+
+			defer unlock()
+
 			err = d.delete(true, true)
 			if err != nil {
 				op.Done(fmt.Errorf("Failed deleting ephemeral instance: %w", err))
@@ -4785,17 +4794,16 @@ func (d *lxc) Delete(force bool, cleanupDependencies bool) error {
 		return err
 	}
 
-	// Keep other creations and deletions of the parent's snapshots out until its backup file is updated.
-	if d.IsSnapshot() {
-		var unlock locking.UnlockFunc
+	// Keep other creations and deletions of the instance's snapshots out: for a snapshot until the parent's backup file is updated,
+	// for the instance until a running creation, whose clean-up removes the same snapshot, has ended.
+	var unlock locking.UnlockFunc
 
-		unlock, _, err = d.lockSnapshots()
-		if err != nil {
-			return err
-		}
-
-		defer unlock()
+	unlock, _, err = d.lockSnapshots()
+	if err != nil {
+		return err
 	}
+
+	defer unlock()
 
 	err = d.delete(force, cleanupDependencies)
 	if err != nil {
