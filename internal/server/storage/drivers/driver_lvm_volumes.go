@@ -388,7 +388,17 @@ func (d *lvm) qcow2FixCopiedChain(vol Volume, srcVol Volume, keepOwn bool, base 
 	activated := []Volume{}
 	defer func() {
 		for _, v := range activated {
-			_, _ = d.deactivateVolume(v)
+			// Another copy may have mounted a source snapshot meanwhile, its mount keeps it active.
+			unlock, err := v.MountLock()
+			if err != nil {
+				continue
+			}
+
+			if !v.MountInUse() {
+				_, _ = d.deactivateVolume(v)
+			}
+
+			unlock()
 		}
 	}()
 
@@ -1874,10 +1884,17 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 		mountVol := snapVol
 		mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(mountVol.ConfigBlockMountOptions(), ","))
 
-		isQcow2 := snapVol.IsVMFilesystem() && snapVol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2
-		if isQcow2 {
+		if isQcow2VMFilesystem(snapVol) {
 			parentName, _, _ := api.GetParentAndSnapshotName(snapVol.name)
 			mountVol = NewVolume(d, d.name, snapVol.volType, snapVol.contentType, parentName, snapVol.config, snapVol.poolConfig)
+
+			// Keep the config LV active until the subvolume mount is visible.
+			unlockParent, err := mountVol.MountLock()
+			if err != nil {
+				return err
+			}
+
+			defer unlockParent()
 
 			// Activate volume if needed.
 			_, err = d.activateVolume(mountVol)

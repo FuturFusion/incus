@@ -1434,6 +1434,10 @@ func deviceMounted(devPath string) (bool, error) {
 	return slices.ContainsFunc(strings.Split(string(mounts), "\n"), func(line string) bool { return strings.HasPrefix(line, devPath+" ") }), nil
 }
 
+func isQcow2VMFilesystem(vol Volume) bool {
+	return vol.IsVMFilesystem() && vol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2
+}
+
 // deactivateVolume deactivates an LVM logical volume if present. Returns true if deactivated, false if not.
 func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 	var volPath string
@@ -1445,6 +1449,16 @@ func (d *lvm) deactivateVolume(vol Volume) (bool, error) {
 		parent, _, _ := api.GetParentAndSnapshotName(vol.Name())
 		if vol.IsSnapshot() {
 			parentVol := NewVolume(d, d.name, vol.volType, vol.contentType, parent, nil, d.config)
+
+			if isQcow2VMFilesystem(vol) {
+				// Keep the mount checks valid through deactivation.
+				unlockParent, err := parentVol.MountLock()
+				if err != nil {
+					return false, err
+				}
+
+				defer unlockParent()
+			}
 
 			// If parent is in use then skip deactivating non-thinpool snapshot volume as it will fail.
 			if parentVol.MountInUse() || (parentVol.contentType == ContentTypeFS && linux.IsMountPoint(parentVol.MountPath())) {
