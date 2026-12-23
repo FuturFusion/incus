@@ -67,6 +67,9 @@ var ErrExecCommandNotExecutable = api.StatusErrorf(http.StatusBadRequest, "Comma
 // ErrInstanceIsStopped indicates that the instance is stopped.
 var ErrInstanceIsStopped error = api.StatusErrorf(http.StatusBadRequest, "The instance is already stopped")
 
+// errRestartInProgress refuses a stop while a restart of the instance may still start it.
+var errRestartInProgress = api.StatusErrorf(http.StatusConflict, "The instance is being restarted, try again once it runs")
+
 // muNUMA is used to serialize NUMA node selection.
 var muNUMA sync.Mutex
 
@@ -1123,6 +1126,31 @@ func (d *common) stopInheritableActions() []operationlock.Action {
 	}
 
 	return actions
+}
+
+// stopAfterRestart answers a stop that found the instance stopped. Without a restart under way that is ErrInstanceIsStopped; a restart by the
+// stop hook or by another request (not the restart's own stop) would start the instance again, so it is waited for until deadline. Nil means that
+// the instance runs now and the caller stops it.
+func (d *common) stopAfterRestart(deadline time.Time, running func() bool) error {
+	op := operationlock.Get(d.Project().Name, d.Name())
+	if op.Action() != operationlock.ActionRestart || (!op.GetInstanceInitiated() && op.GetOperation() == d.op) {
+		return ErrInstanceIsStopped
+	}
+
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	err := op.Wait(ctx)
+	if ctx.Err() == nil && running() && time.Now().Before(deadline) {
+		return nil
+	}
+
+	// A user restart's stop phase ends without error before its start phase begins, and another restart may have begun meanwhile.
+	if ctx.Err() != nil || (err == nil && !op.GetInstanceInitiated()) || operationlock.Get(d.Project().Name, d.Name()) != nil {
+		return errRestartInProgress
+	}
+
+	return ErrInstanceIsStopped
 }
 
 // isMigrationStop returns whether the stop handled under op is a step of a move, migration or evacuation rather than the end of the instance.

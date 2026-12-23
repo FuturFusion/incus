@@ -1126,8 +1126,8 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	if target != "reboot" && !cleanShutdown && op.GetInstanceInitiated() && d.shouldAutoRestart() {
 		autoRestart = true
 
-		// Mark current shutdown as complete.
-		op.Done(nil)
+		// Mark current shutdown as complete, a stop that waited for it must not take the instance for stopped.
+		op.Done(errRestartInProgress)
 
 		// Create a new restart operation, kept private so that other requests can't join it.
 		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionRestart, nil, false, false)
@@ -1206,7 +1206,14 @@ func (d *qemu) Shutdown(timeout time.Duration) error {
 			return fmt.Errorf("The instance cannot be cleanly shutdown as in %s status", statusCode)
 		}
 
-		return ErrInstanceIsStopped
+		// A restart under way is waited for within the timeout.
+		deadline := time.Now().Add(timeout)
+		err := d.stopAfterRestart(deadline, func() bool { return d.statusCode() != api.Stopped })
+		if err != nil {
+			return err
+		}
+
+		timeout = time.Until(deadline)
 	}
 
 	// Save the console log from ring buffer before the instance is shutdown. Must be run prior to creating the operation lock.
@@ -8480,7 +8487,10 @@ func (d *qemu) Stop(stateful bool) error {
 	// Also Stop() is called from migrateSendLive in some cases, and instance status will be Frozen then.
 	statusCode := d.statusCode()
 	if !d.isRunningStatusCode(statusCode) && statusCode != api.Error && statusCode != api.Frozen {
-		return ErrInstanceIsStopped
+		err := d.stopAfterRestart(time.Now().Add(time.Minute), func() bool { return d.statusCode() != api.Stopped })
+		if err != nil {
+			return err
+		}
 	}
 
 	// Check for stateful.
