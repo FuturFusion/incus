@@ -183,218 +183,19 @@ func GetStorage() (*api.ResourcesStorage, error) {
 
 		// Iterate and add to our list
 		for _, entry := range entries {
-			entryName := entry.Name()
-			entryPath := filepath.Join(sysClassBlock, entryName)
-			devicePath := filepath.Join(entryPath, "device")
-
-			// Only keep the main entries not partitions
-			if !sysfsExists(devicePath) {
-				continue
-			}
-
-			// Setup the entry
-			disk := api.ResourcesStorageDisk{}
-			disk.ID = entryName
-
-			// Firmware revision
-			if sysfsExists(filepath.Join(devicePath, "firmware_rev")) {
-				firmwareRevision, err := readKernelFile(filepath.Join(devicePath, "firmware_rev"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "firmware_rev"), err)
-				}
-
-				disk.FirmwareVersion = strings.TrimSpace(string(firmwareRevision))
-			}
-
-			// Device node
-			diskDev, err := readKernelFile(filepath.Join(entryPath, "dev"))
+			disk, err := storageDisk(entries, entry.Name(), linksByPath, linksByID)
 			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					// This happens on multipath devices, just skip as we only care about the main node.
+				// A disk that went away while it was read is left out.
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENODEV) {
 					continue
 				}
 
-				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "dev"), err)
+				return nil, err
 			}
 
-			disk.Device = strings.TrimSpace(string(diskDev))
-
-			// PCI address
-			pciAddr, err := pciAddress(devicePath)
-			if err != nil {
-				return nil, fmt.Errorf("Failed to find PCI address for %q: %w", devicePath, err)
+			if disk != nil {
+				storage.Disks = append(storage.Disks, *disk)
 			}
-
-			if pciAddr != "" {
-				disk.PCIAddress = pciAddr
-			}
-
-			// USB address
-			usbAddr, err := usbAddress(devicePath)
-			if err != nil {
-				return nil, fmt.Errorf("Failed to find USB address for %q: %w", devicePath, err)
-			}
-
-			if usbAddr != "" {
-				disk.USBAddress = usbAddr
-			}
-
-			// NUMA node
-			if sysfsExists(filepath.Join(devicePath, "numa_node")) {
-				numaNode, err := readInt(filepath.Join(devicePath, "numa_node"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "numa_node"), err)
-				}
-
-				if numaNode > 0 {
-					disk.NUMANode = uint64(numaNode)
-				}
-			}
-
-			// Disk model
-			if sysfsExists(filepath.Join(devicePath, "model")) {
-				diskModel, err := readKernelFile(filepath.Join(devicePath, "model"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "model"), err)
-				}
-
-				disk.Model = strings.TrimSpace(string(diskModel))
-			}
-
-			// Disk type
-			if sysfsExists(filepath.Join(devicePath, "subsystem")) {
-				diskSubsystem, err := filepath.EvalSymlinks(filepath.Join(devicePath, "subsystem"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to find %q: %w", filepath.Join(devicePath, "subsystem"), err)
-				}
-
-				disk.Type = filepath.Base(diskSubsystem)
-
-				if disk.Type == "rbd" {
-					// Ignore rbd devices as they aren't local block devices.
-					continue
-				}
-			}
-
-			// Read-only
-			diskRo, err := readUint(filepath.Join(entryPath, "ro"))
-			if err != nil {
-				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "ro"), err)
-			}
-
-			disk.ReadOnly = diskRo == 1
-
-			// Size
-			diskSize, err := readUint(filepath.Join(entryPath, "size"))
-			if err != nil {
-				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "size"), err)
-			}
-
-			disk.Size = diskSize * 512
-
-			// Removable
-			diskRemovable, err := readUint(filepath.Join(entryPath, "removable"))
-			if err != nil {
-				return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "removable"), err)
-			}
-
-			disk.Removable = diskRemovable == 1
-
-			// WWN
-			if sysfsExists(filepath.Join(entryPath, "wwid")) {
-				diskWWN, err := readKernelFile(filepath.Join(entryPath, "wwid"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "wwid"), err)
-				}
-
-				disk.WWN = strings.TrimSpace(string(diskWWN))
-			}
-
-			// Try to guess if dealing with CD-ROM
-			if strings.HasPrefix(disk.ID, "sr") && disk.Removable {
-				disk.Type = "cdrom"
-
-				// Most cdrom drives report this as size regardless of media
-				if disk.Size == 0x1fffff*512 {
-					disk.Size = 0
-				}
-			}
-
-			// Look for partitions
-			disk.Partitions = []api.ResourcesStorageDiskPartition{}
-			for _, subEntry := range entries {
-				subEntryName := subEntry.Name()
-				subEntryPath := filepath.Join(sysClassBlock, subEntryName)
-
-				if !strings.HasPrefix(subEntryName, entryName) {
-					continue
-				}
-
-				if !sysfsExists(filepath.Join(subEntryPath, "partition")) {
-					continue
-				}
-
-				// Setup the entry
-				partition := api.ResourcesStorageDiskPartition{}
-				partition.ID = subEntryName
-
-				// Parse the partition number
-				partitionNumber, err := readUint(filepath.Join(subEntryPath, "partition"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "partition"), err)
-				}
-
-				partition.Partition = partitionNumber
-
-				// Device node
-				partitionDev, err := readKernelFile(filepath.Join(subEntryPath, "dev"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "dev"), err)
-				}
-
-				partition.Device = strings.TrimSpace(string(partitionDev))
-
-				// Read-only
-				partitionRo, err := readUint(filepath.Join(subEntryPath, "ro"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "ro"), err)
-				}
-
-				partition.ReadOnly = partitionRo == 1
-
-				// Size
-				partitionSize, err := readUint(filepath.Join(subEntryPath, "size"))
-				if err != nil {
-					return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "size"), err)
-				}
-
-				partition.Size = partitionSize * 512
-
-				// Add to list
-				disk.Partitions = append(disk.Partitions, partition)
-			}
-
-			// Try to find the udev device path and id
-			disk.DevicePath = linksByPath[filepath.Join("/dev", entryName)]
-			disk.DeviceID = linksByID[filepath.Join("/dev", entryName)]
-
-			// Pull direct disk information
-			err = storageAddDriveInfo(filepath.Join("/dev", entryName), &disk)
-			if err != nil {
-				return nil, fmt.Errorf("Failed to retrieve disk information from %q: %w", filepath.Join("/dev", entryName), err)
-			}
-
-			// If no RPM set and drive is rotational, set to RPM to 1
-			diskRotationalPath := filepath.Join("/sys/class/block/", entryName, "queue/rotational")
-			if disk.RPM == 0 && sysfsExists(diskRotationalPath) {
-				diskRotational, err := readUint(diskRotationalPath)
-				if err == nil {
-					disk.RPM = diskRotational
-				}
-			}
-
-			// Add to list
-			storage.Disks = append(storage.Disks, disk)
 		}
 	}
 
@@ -408,4 +209,219 @@ func GetStorage() (*api.ResourcesStorage, error) {
 	}
 
 	return &storage, nil
+}
+
+// storageDisk returns the disk of the block device entryName, or nil for an entry that isn't a disk of its own.
+func storageDisk(entries []os.DirEntry, entryName string, linksByPath map[string]string, linksByID map[string]string) (*api.ResourcesStorageDisk, error) {
+	entryPath := filepath.Join(sysClassBlock, entryName)
+	devicePath := filepath.Join(entryPath, "device")
+
+	// Only keep the main entries not partitions
+	if !sysfsExists(devicePath) {
+		return nil, nil
+	}
+
+	// Setup the entry
+	disk := api.ResourcesStorageDisk{}
+	disk.ID = entryName
+
+	// Firmware revision
+	if sysfsExists(filepath.Join(devicePath, "firmware_rev")) {
+		firmwareRevision, err := readKernelFile(filepath.Join(devicePath, "firmware_rev"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "firmware_rev"), err)
+		}
+
+		disk.FirmwareVersion = strings.TrimSpace(string(firmwareRevision))
+	}
+
+	// Device node
+	diskDev, err := readKernelFile(filepath.Join(entryPath, "dev"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// This happens on multipath devices, just skip as we only care about the main node.
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "dev"), err)
+	}
+
+	disk.Device = strings.TrimSpace(string(diskDev))
+
+	// PCI address
+	pciAddr, err := pciAddress(devicePath)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to find PCI address for %q: %w", devicePath, err)
+	}
+
+	if pciAddr != "" {
+		disk.PCIAddress = pciAddr
+	}
+
+	// USB address
+	usbAddr, err := usbAddress(devicePath)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to find USB address for %q: %w", devicePath, err)
+	}
+
+	if usbAddr != "" {
+		disk.USBAddress = usbAddr
+	}
+
+	// NUMA node
+	if sysfsExists(filepath.Join(devicePath, "numa_node")) {
+		numaNode, err := readInt(filepath.Join(devicePath, "numa_node"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "numa_node"), err)
+		}
+
+		if numaNode > 0 {
+			disk.NUMANode = uint64(numaNode)
+		}
+	}
+
+	// Disk model
+	if sysfsExists(filepath.Join(devicePath, "model")) {
+		diskModel, err := readKernelFile(filepath.Join(devicePath, "model"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(devicePath, "model"), err)
+		}
+
+		disk.Model = strings.TrimSpace(string(diskModel))
+	}
+
+	// Disk type
+	if sysfsExists(filepath.Join(devicePath, "subsystem")) {
+		diskSubsystem, err := filepath.EvalSymlinks(filepath.Join(devicePath, "subsystem"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to find %q: %w", filepath.Join(devicePath, "subsystem"), err)
+		}
+
+		disk.Type = filepath.Base(diskSubsystem)
+
+		if disk.Type == "rbd" {
+			// Ignore rbd devices as they aren't local block devices.
+			return nil, nil
+		}
+	}
+
+	// Read-only
+	diskRo, err := readUint(filepath.Join(entryPath, "ro"))
+	if err != nil {
+		return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "ro"), err)
+	}
+
+	disk.ReadOnly = diskRo == 1
+
+	// Size
+	diskSize, err := readUint(filepath.Join(entryPath, "size"))
+	if err != nil {
+		return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "size"), err)
+	}
+
+	disk.Size = diskSize * 512
+
+	// Removable
+	diskRemovable, err := readUint(filepath.Join(entryPath, "removable"))
+	if err != nil {
+		return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "removable"), err)
+	}
+
+	disk.Removable = diskRemovable == 1
+
+	// WWN
+	if sysfsExists(filepath.Join(entryPath, "wwid")) {
+		diskWWN, err := readKernelFile(filepath.Join(entryPath, "wwid"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(entryPath, "wwid"), err)
+		}
+
+		disk.WWN = strings.TrimSpace(string(diskWWN))
+	}
+
+	// Try to guess if dealing with CD-ROM
+	if strings.HasPrefix(disk.ID, "sr") && disk.Removable {
+		disk.Type = "cdrom"
+
+		// Most cdrom drives report this as size regardless of media
+		if disk.Size == 0x1fffff*512 {
+			disk.Size = 0
+		}
+	}
+
+	// Look for partitions
+	disk.Partitions = []api.ResourcesStorageDiskPartition{}
+	for _, subEntry := range entries {
+		subEntryName := subEntry.Name()
+		subEntryPath := filepath.Join(sysClassBlock, subEntryName)
+
+		// A partition is listed in its disk's directory too, sda's doesn't hold sdaa1.
+		if !strings.HasPrefix(subEntryName, entryName) || !sysfsExists(filepath.Join(entryPath, subEntryName)) {
+			continue
+		}
+
+		if !sysfsExists(filepath.Join(subEntryPath, "partition")) {
+			continue
+		}
+
+		// Setup the entry
+		partition := api.ResourcesStorageDiskPartition{}
+		partition.ID = subEntryName
+
+		// Parse the partition number
+		partitionNumber, err := readUint(filepath.Join(subEntryPath, "partition"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "partition"), err)
+		}
+
+		partition.Partition = partitionNumber
+
+		// Device node
+		partitionDev, err := readKernelFile(filepath.Join(subEntryPath, "dev"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "dev"), err)
+		}
+
+		partition.Device = strings.TrimSpace(string(partitionDev))
+
+		// Read-only
+		partitionRo, err := readUint(filepath.Join(subEntryPath, "ro"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "ro"), err)
+		}
+
+		partition.ReadOnly = partitionRo == 1
+
+		// Size
+		partitionSize, err := readUint(filepath.Join(subEntryPath, "size"))
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read %q: %w", filepath.Join(subEntryPath, "size"), err)
+		}
+
+		partition.Size = partitionSize * 512
+
+		// Add to list
+		disk.Partitions = append(disk.Partitions, partition)
+	}
+
+	// Try to find the udev device path and id
+	disk.DevicePath = linksByPath[filepath.Join("/dev", entryName)]
+	disk.DeviceID = linksByID[filepath.Join("/dev", entryName)]
+
+	// Pull direct disk information
+	err = storageAddDriveInfo(filepath.Join("/dev", entryName), &disk)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to retrieve disk information from %q: %w", filepath.Join("/dev", entryName), err)
+	}
+
+	// If no RPM set and drive is rotational, set to RPM to 1
+	diskRotationalPath := filepath.Join("/sys/class/block/", entryName, "queue/rotational")
+	if disk.RPM == 0 && sysfsExists(diskRotationalPath) {
+		diskRotational, err := readUint(diskRotationalPath)
+		if err == nil {
+			disk.RPM = diskRotational
+		}
+	}
+
+	return &disk, nil
 }

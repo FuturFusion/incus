@@ -8541,8 +8541,9 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 			return errors.New(`Custom volume "block.filesystem" property cannot be changed`)
 		}
 
-		// Check for config changing that is not allowed when running instances are using it.
-		if changedConfig["security.shifted"] != "" {
+		// Check for config changing that is not allowed when running instances are using it, an unset (an empty value) included.
+		_, shiftedChanged := changedConfig["security.shifted"]
+		if shiftedChanged {
 			err = VolumeUsedByInstanceDevices(b.state, b.name, projectName, &curVol.StorageVolume, true, func(dbInst db.InstanceArgs, project api.Project, usedByDevices []string) error {
 				inst, err := instance.Load(b.state, dbInst, project)
 				if err != nil {
@@ -8550,8 +8551,8 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 				}
 
 				// Confirm that no running instances are using it when changing shifted state.
-				if inst.IsRunning() && changedConfig["security.shifted"] != "" {
-					return errors.New("Cannot modify shifting with running instances using the volume")
+				if inst.IsRunning() {
+					return api.StatusErrorf(http.StatusConflict, "Cannot modify shifting with running instances using the volume")
 				}
 
 				return nil
@@ -9720,7 +9721,7 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 		}
 
 		if inst.IsRunning() {
-			return errors.New("Cannot restore custom volume used by running instances")
+			return api.StatusErrorf(http.StatusConflict, "Cannot restore custom volume used by running instances")
 		}
 
 		return nil
@@ -10239,6 +10240,9 @@ func (b *backend) UpdateInstanceBackupFile(inst instance.Instance, snapshots boo
 		if err != nil {
 			return fmt.Errorf("Failed to create file %q: %w", path, err)
 		}
+
+		// An open file keeps the volume from being unmounted.
+		defer func() { _ = f.Close() }()
 
 		err = f.Chmod(0o400)
 		if err != nil {

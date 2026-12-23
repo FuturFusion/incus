@@ -697,6 +697,9 @@ func instanceMetadataTemplatesPost(d *Daemon, r *http.Request) response.Response
 		return response.SmartError(err)
 	}
 
+	// An open file keeps the instance's volume from being unmounted.
+	defer func() { _ = template.Close() }()
+
 	_, err = util.SafeCopy(template, r.Body)
 	if err != nil {
 		return response.InternalError(err)
