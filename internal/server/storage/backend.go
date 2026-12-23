@@ -4729,6 +4729,18 @@ func (b *backend) mountDisk(disk snapshotDisk, registering bool, op *operations.
 		return nil, repairErr
 	}
 
+	// That chain refuses changes of the disk's snapshots and backups until a restart, so the daemon's start tells it once.
+	if registering && !keepMounts && len(layers) > 0 {
+		inst, devName, err := disk.user()
+		if err == nil && inst != nil {
+			err = qcow2CheckBlockCount(inst, devName, disk.vol.Name(), len(layers), nil)
+		}
+
+		if err != nil {
+			b.logger.Warn("Failed checking the running qcow2 disk against its snapshots", logger.Ctx{"project": disk.projectName, "volume": disk.vol.Name(), "err": err})
+		}
+	}
+
 	return release, nil
 }
 
@@ -12628,6 +12640,11 @@ func qcow2CheckBlockCount(inst instance.Instance, devName string, volName string
 	}
 
 	expectedCount := snapshotCount + 1
+	// One layer less is what a snapshot creation that ended before QEMU's switch leaves until a restart.
+	if blockCount == expectedCount-1 && snapshotCount > 0 {
+		return fmt.Errorf("Cannot use live qcow2 volume %q: its running chain has one layer less than expected, as when a snapshot creation was interrupted before the instance switched to its new layer: stop and start the instance; the newest snapshots may hold writes made after they were taken", volName)
+	}
+
 	if blockCount != expectedCount {
 		return fmt.Errorf("Cannot use live qcow2 volume %q: running block chain has %d nodes, expected %d for %d snapshots", volName, blockCount, expectedCount, snapshotCount)
 	}

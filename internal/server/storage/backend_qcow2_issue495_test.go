@@ -324,7 +324,13 @@ func TestQcow2Issue495RunningChain(t *testing.T) {
 				return
 
 			case "mismatch":
-				require.EqualError(t, err, fmt.Sprintf("Cannot use live qcow2 volume %q: running block chain has %d nodes, expected 4 for 3 snapshots", f.parentName, len(tt.nodes)))
+				want := fmt.Sprintf("Cannot use live qcow2 volume %q: running block chain has %d nodes, expected 4 for 3 snapshots", f.parentName, len(tt.nodes))
+				if len(tt.nodes) == 3 {
+					// One layer less names its likely cause and the remedy (issue 735).
+					want = fmt.Sprintf("Cannot use live qcow2 volume %q: its running chain has one layer less than expected, as when a snapshot creation was interrupted before the instance switched to its new layer: stop and start the instance; the newest snapshots may hold writes made after they were taken", f.parentName)
+				}
+
+				require.EqualError(t, err, want)
 
 			case "lookup":
 				require.ErrorIs(t, err, lookupErr)
