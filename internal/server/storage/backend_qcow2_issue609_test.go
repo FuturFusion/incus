@@ -68,7 +68,7 @@ func TestQcow2Issue609StoppedDelete(t *testing.T) {
 		{name: "no_record", backing: ordered, target: "snap0", noRecord: true, child: "default_vol/snap1"},
 		{name: "two_snapshots", backing: map[string]string{"disk": "snap2", "snap2": "snap0", "snap1": "snap0"}, target: "snap0", wantErr: `Cannot delete qcow2 snapshot "default_vol/snap0" as both "default_vol/snap1" and "default_vol/snap2" are based on it`},
 		{name: "disk_and_snapshot", backing: map[string]string{"disk": "snap0", "snap2": "snap1", "snap1": "snap0"}, target: "snap0", wantErr: `Cannot delete qcow2 snapshot "default_vol/snap0" as both "default_vol" and "default_vol/snap1" are based on it`},
-		{name: "no_child", backing: map[string]string{"disk": "snap2", "snap2": "snap0", "snap1": "snap0"}, target: "snap1", wantErr: `Cannot find child of qcow2 snapshot "default_vol/snap1"`},
+		{name: "no_child", backing: map[string]string{"disk": "snap2", "snap2": "snap0", "snap1": "snap0"}, target: "snap1", wantErr: `Cannot delete qcow2 snapshot "default_vol/snap1" as no layer of the disk is based on it (a refresh by an older version can leave it so): refresh the volume once with --volume-only (an instance with --instance-only), from its source or from a copy of itself, then delete the snapshot`},
 	}
 
 	for _, tt := range tests {

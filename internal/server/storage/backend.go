@@ -12253,7 +12253,7 @@ func (b *backend) qcow2DeleteSnapshot(vol drivers.Volume, snapVol drivers.Volume
 			}
 
 			if destinationVol == "" {
-				return fmt.Errorf("Cannot find child of qcow2 snapshot %q", snapVol.Name())
+				return fmt.Errorf("Cannot delete qcow2 snapshot %q as no layer of the disk is based on it (a refresh by an older version can leave it so): refresh the volume once with --volume-only (an instance with --instance-only), from its source or from a copy of itself, then delete the snapshot", snapVol.Name())
 			}
 
 			// The records can lack the snapshot or have another order than the layers, so only the merged child gets replaced.

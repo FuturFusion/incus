@@ -487,7 +487,7 @@ func TestQcow2DeleteSnapshotLocksBeforeCommit(t *testing.T) {
 		{
 			name:      "no_child",
 			snapshots: []string{"snap0"},
-			wantErr:   `Cannot find child of qcow2 snapshot "default_vol/snap0"`,
+			wantErr:   `Cannot delete qcow2 snapshot "default_vol/snap0" as no layer of the disk is based on it (a refresh by an older version can leave it so): refresh the volume once with --volume-only (an instance with --instance-only), from its source or from a copy of itself, then delete the snapshot`,
 			wantTrace: nil,
 		},
 	}
