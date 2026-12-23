@@ -185,7 +185,7 @@ func TestCheckLimits_AtLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = project.CheckLimits(tx, "p1")
+	err = project.CheckLimits(tx, "p1", 0)
 	assert.NoError(t, err)
 }
 
@@ -212,7 +212,7 @@ func TestCheckLimits_AboveInstances(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	err = project.CheckLimits(tx, "p1")
+	err = project.CheckLimits(tx, "p1", 0)
 	assert.EqualError(t, err, `Reached maximum number of instances in project "p1"`)
 }
 

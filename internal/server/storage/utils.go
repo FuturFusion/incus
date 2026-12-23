@@ -233,6 +233,11 @@ func VolumeDBGet(pool Pool, projectName string, volumeName string, volumeType dr
 // If volumeConfig is supplied, it is modified with any driver level default config options (if not set).
 // If removeUnknownKeys is true, any unknown config keys are removed from volumeConfig rather than failing.
 func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDescription string, volumeType drivers.VolumeType, snapshot bool, volumeConfig map[string]string, creationDate time.Time, expiryDate time.Time, contentType drivers.ContentType, removeUnknownKeys bool, hasSource bool) error {
+	return volumeDBCreate(pool, projectName, volumeName, volumeDescription, volumeType, snapshot, volumeConfig, creationDate, expiryDate, contentType, removeUnknownKeys, hasSource, 0)
+}
+
+// volumeDBCreate is VolumeDBCreate. For the copy that a volume move records, movedVolumeID is the record of the moved volume, otherwise 0.
+func volumeDBCreate(pool Pool, projectName string, volumeName string, volumeDescription string, volumeType drivers.VolumeType, snapshot bool, volumeConfig map[string]string, creationDate time.Time, expiryDate time.Time, contentType drivers.ContentType, removeUnknownKeys bool, hasSource bool, movedVolumeID int64) error {
 	p, ok := pool.(*backend)
 	if !ok {
 		return errors.New("Pool is not a backend")
@@ -322,7 +327,7 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 		// Re-check project limits now that the volume is recorded, so concurrent creations
 		// can't all pass the earlier check.
 		if volumeType == drivers.VolumeTypeCustom {
-			return project.CheckLimits(tx, projectName)
+			return project.CheckLimits(tx, projectName, movedVolumeID)
 		}
 
 		return nil

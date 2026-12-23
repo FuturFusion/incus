@@ -201,7 +201,9 @@ func allowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 // CheckLimits returns an error if the project's current instances and volumes exceed its limits.
 // It is meant to run inside the transaction recording a new instance or volume, closing the window
 // between the pre-creation check and the database insert.
-func CheckLimits(tx *db.ClusterTx, projectName string) error {
+// For the copy that a volume move records, movedVolumeID is the record of the moved volume, which the move deletes
+// afterwards and isn't counted. Otherwise it is 0.
+func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -210,6 +212,8 @@ func CheckLimits(tx *db.ClusterTx, projectName string) error {
 	if info == nil {
 		return nil
 	}
+
+	info.dropVolume(movedVolumeID)
 
 	count, limit, err := getTotalInstanceCountLimit(info)
 	if err != nil {
@@ -509,7 +513,8 @@ func checkRootDiskSizes(project api.Project, instances []api.Instance, oldInstan
 
 // AllowVolumeCreation returns an error if any project-specific limit or
 // restriction is violated when creating a new custom volume in a project.
-func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, req api.StorageVolumesPost) error {
+// For a refresh, volumeID is the record of the existing volume, which is counted once. It is 0 for a new volume.
+func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, volumeID int64, req api.StorageVolumesPost) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -538,7 +543,8 @@ func AllowVolumeCreation(tx *db.ClusterTx, projectName string, poolName string, 
 		}
 	}
 
-	// Add the volume being created.
+	// Add the volume being created, or count the one being refreshed with the size of the request.
+	info.dropVolume(volumeID)
 	info.Volumes = append(info.Volumes, db.StorageVolumeArgs{
 		Name:     req.Name,
 		Config:   req.Config,
@@ -593,9 +599,7 @@ func AllowVolumeMove(tx *db.ClusterTx, srcProjectName string, volumeID int64, pr
 
 	// Drop the source volume from the totals when moving within the same project. Its name may also exist on other pools and cluster members.
 	if srcProjectName == projectName {
-		info.Volumes = slices.DeleteFunc(info.Volumes, func(v db.StorageVolumeArgs) bool {
-			return v.ID == volumeID
-		})
+		info.dropVolume(volumeID)
 	}
 
 	// Add the volume being moved.
@@ -1887,6 +1891,13 @@ type projectInfo struct {
 
 	// The project before a change of its instances or profiles, not set for one that adds something.
 	Before *projectInfo
+}
+
+// dropVolume takes the volume with the record volumeID out of the totals.
+func (i *projectInfo) dropVolume(volumeID int64) {
+	i.Volumes = slices.DeleteFunc(i.Volumes, func(v db.StorageVolumeArgs) bool {
+		return v.ID == volumeID
+	})
 }
 
 // Fetch the given project from the database along with its profiles, instances

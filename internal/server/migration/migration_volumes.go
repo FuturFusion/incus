@@ -99,6 +99,7 @@ type VolumeTargetArgs struct {
 	DependentVolumes      []DependentVolumeArgs
 	Dependent             bool     // A dependent volume of an instance, whose size a refresh of the instance leaves to the drivers.
 	DeleteSnapshots       []string // The target's snapshots a refresh removes, once the volume's size is accepted.
+	MovedVolumeID         int64    // The record of the volume that a move within the server copies here and deletes afterwards.
 }
 
 // TypesToHeader converts one or more Types to a MigrationHeader. It uses the first type argument

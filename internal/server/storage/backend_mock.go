@@ -368,6 +368,11 @@ func (b *mockBackend) CreateCustomVolumeFromCopy(projectName string, srcProjectN
 	return nil
 }
 
+// CreateCustomVolumeFromMove copies a custom volume that is being moved.
+func (b *mockBackend) CreateCustomVolumeFromMove(projectName string, srcProjectName string, volName string, srcPoolName string, srcVolName string, srcVolID int64, op *operations.Operation) error {
+	return nil
+}
+
 // RenameCustomVolume renames a custom volume.
 func (b *mockBackend) RenameCustomVolume(projectName string, volName string, newName string, op *operations.Operation) error {
 	return nil

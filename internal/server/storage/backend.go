@@ -7569,6 +7569,17 @@ func (b *backend) CreateCustomVolume(projectName string, volName string, desc st
 // CreateCustomVolumeFromCopy creates a custom volume from an existing custom volume.
 // It copies the snapshots from the source volume by default, but can be disabled if requested.
 func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, op *operations.Operation) error {
+	return b.createCustomVolumeFromCopy(projectName, srcProjectName, volName, desc, config, srcPoolName, srcVolName, snapshots, 0, op)
+}
+
+// CreateCustomVolumeFromMove copies a custom volume with its snapshots, description and config for a move to another pool, which
+// deletes the volume with the record srcVolID afterwards. So a move within a project doesn't count the volume twice.
+func (b *backend) CreateCustomVolumeFromMove(projectName string, srcProjectName string, volName string, srcPoolName string, srcVolName string, srcVolID int64, op *operations.Operation) error {
+	return b.createCustomVolumeFromCopy(projectName, srcProjectName, volName, "", nil, srcPoolName, srcVolName, true, srcVolID, op)
+}
+
+// createCustomVolumeFromCopy is CreateCustomVolumeFromCopy. For a move, movedVolumeID is the record of the source, otherwise 0.
+func (b *backend) createCustomVolumeFromCopy(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName string, srcVolName string, snapshots bool, movedVolumeID int64, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "srcProjectName": srcProjectName, "volName": volName, "desc": desc, "config": config, "srcPoolName": srcPoolName, "srcVolName": srcVolName, "snapshots": snapshots})
 	l.Debug("CreateCustomVolumeFromCopy started")
 	defer l.Debug("CreateCustomVolumeFromCopy finished")
@@ -7828,6 +7839,7 @@ func (b *backend) CreateCustomVolumeFromCopy(projectName string, srcProjectName 
 			VolumeSize:         volSize, // Block size setting override.
 			VolumeOnly:         !snapshots,
 			StoragePool:        srcPool.Name(),
+			MovedVolumeID:      movedVolumeID,
 		}, op)
 		if err != nil {
 			cancel()
@@ -8180,7 +8192,7 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	if !args.Refresh {
 		// Validate config and create database entry for new storage volume.
 		// Strip unsupported config keys (in case the export was made from a different type of storage pool).
-		err = VolumeDBCreate(b, projectName, args.Name, args.Description, vol.Type(), false, vol.Config(), time.Now().UTC(), time.Time{}, vol.ContentType(), true, true)
+		err = volumeDBCreate(b, projectName, args.Name, args.Description, vol.Type(), false, vol.Config(), time.Now().UTC(), time.Time{}, vol.ContentType(), true, true, args.MovedVolumeID)
 		if err != nil {
 			return err
 		}
@@ -9835,7 +9847,7 @@ func (b *backend) recordCustomVolumeSize(projectName string, volName string, siz
 			return nil
 		}
 
-		return project.CheckLimits(tx, projectName)
+		return project.CheckLimits(tx, projectName, 0)
 	})
 }
 
@@ -11006,7 +11018,7 @@ func (b *backend) CreateCustomVolumeFromISO(projectName string, volName string, 
 	}
 
 	err := b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeCreation(tx, projectName, b.name, req)
+		return project.AllowVolumeCreation(tx, projectName, b.name, 0, req)
 	})
 	if err != nil {
 		return fmt.Errorf("Failed checking volume creation allowed: %w", err)
@@ -11097,7 +11109,7 @@ func (b *backend) CreateCustomVolumeFromBackup(srcBackup backup.Info, srcData io
 	}
 
 	err := b.state.DB.Cluster.Transaction(b.state.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowVolumeCreation(tx, srcBackup.Project, b.name, req)
+		return project.AllowVolumeCreation(tx, srcBackup.Project, b.name, 0, req)
 	})
 	if err != nil {
 		return fmt.Errorf("Failed checking volume creation allowed: %w", err)

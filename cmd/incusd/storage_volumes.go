@@ -933,7 +933,13 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		err = project.AllowVolumeCreation(tx, projectName, poolName, req)
+		// A refresh counts the volume it writes into once.
+		var refreshedID int64
+		if dbVolume != nil && req.Source.Refresh {
+			refreshedID = dbVolume.ID
+		}
+
+		err = project.AllowVolumeCreation(tx, projectName, poolName, refreshedID, req)
 		if err != nil {
 			return err
 		}
@@ -2227,9 +2233,7 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 			return err
 		}
 
-		// Provide empty description and nil config to instruct CreateCustomVolumeFromCopy to copy it
-		// from source volume.
-		err = newPool.CreateCustomVolumeFromCopy(projectName, requestProjectName, newVol.Name, "", nil, pool.Name(), vol.Name, true, op)
+		err = newPool.CreateCustomVolumeFromMove(projectName, requestProjectName, newVol.Name, pool.Name(), vol.Name, volumeID, op)
 		if err != nil {
 			return err
 		}
