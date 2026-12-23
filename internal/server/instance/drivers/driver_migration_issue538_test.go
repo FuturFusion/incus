@@ -329,6 +329,43 @@ func (f *issue538ReceiveFixture) offerSnapshot(name string, created time.Time) *
 	return snapshot
 }
 
+func TestIssue786RefusedRefreshKeepsSnapshot(t *testing.T) {
+	f := issue538ReceiveSetup(t, false, []string{"extra"})
+	f.inst.ExpandedDevices()["root"]["size"] = "8192"
+	f.checkSnapshot(t, "extra", true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, dstConn := memorypipe.NewPipePair(ctx)
+	err := f.inst.MigrateReceive(instance.MigrateReceiveArgs{
+		MigrateArgs: instance.MigrateArgs{
+			ControlReceive: func(message proto.Message, handshake bool) error {
+				offer, ok := message.(*migration.MigrationHeader)
+				if !ok || !handshake {
+					return errors.New("Unexpected migration control message")
+				}
+
+				offer.Fs = migration.MigrationFSType_BLOCK_AND_RSYNC.Enum()
+				offer.IndexHeaderVersion = new(localMigration.IndexHeaderVersion)
+				offer.VolumeSize = proto.Int64(8 << 20)
+				header := localMigration.TypesToHeader(localMigration.Type{FSType: migration.MigrationFSType_RSYNC})
+				offer.DependentVolumes = []*migration.DependentVolume{localMigration.DependentVolumeFromHeader(header, "vol1", "pool1", "filesystem", 0, "disk1")}
+				return nil
+			},
+			ControlSend: func(proto.Message) error {
+				return errors.New("Unexpected migration response")
+			},
+			FilesystemConn: func(context.Context) (io.ReadWriteCloser, error) { return dstConn, nil },
+			Disconnect:     cancel,
+			Snapshots:      true,
+		},
+		Refresh: true,
+	})
+
+	f.checkSnapshot(t, "extra", true)
+	require.EqualError(t, err, "The configured target instance root disk size is smaller than the migration source")
+}
+
 // TestIssue538InstanceRefreshSnapshots exercises both real instance receive implementations.
 func TestIssue538InstanceRefreshSnapshots(t *testing.T) {
 	if os.Geteuid() != 0 {

@@ -13919,6 +13919,14 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, args.RefreshExcludeOlder)
 
+		// Refuse what the receive would refuse before deleting anything.
+		if len(deleteTargetSnapshotIndexes) > 0 {
+			err = storagePools.CheckInstanceRefreshReceive(d.state, d, offerHeader.GetVolumeSize(), clusterMove && pool.Driver().Info().Remote, dependentVolumes, volumesWithTypes)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Delete the extra local snapshots first.
 		for _, deleteTargetSnapshotIndex := range deleteTargetSnapshotIndexes {
 			err := targetSnapshots[deleteTargetSnapshotIndex].Delete(true, true)

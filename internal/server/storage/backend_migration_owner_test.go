@@ -155,6 +155,53 @@ func ownerTestRequireRefusal(t *testing.T, cleanup func(), err error, volName st
 	require.Nil(t, cleanup)
 }
 
+func TestIssue786MigrationRootSize(t *testing.T) {
+	inst := &dependentRestoreTestInstance{devices: deviceConfig.Devices{
+		"root": {"type": "disk", "path": "/", "pool": "rootpool", "size": "8MiB"},
+	}}
+
+	const boundary = 12 << 20
+	require.NoError(t, CheckInstanceRefreshReceive(nil, inst, boundary, false, nil, nil))
+	err := CheckInstanceRefreshReceive(nil, inst, boundary+1, false, nil, nil)
+	require.EqualError(t, err, "The configured target instance root disk size is smaller than the migration source")
+	require.NoError(t, CheckInstanceRefreshReceive(nil, inst, boundary+1, true, nil, nil))
+}
+
+func TestIssue786MigrationGrowth(t *testing.T) {
+	inst := &migrationCleanupInstance{}
+	volumes := []localMigration.DependentVolumeArgs{
+		{Pool: "datapool", Name: "first", VolumeSize: 2 << 20},
+		{Pool: "datapool", Name: "second", VolumeSize: 2 << 20},
+	}
+
+	t.Run("project", func(t *testing.T) {
+		f := newImportTestFixture(t)
+		issue644Setup(t, f, "datapool", map[string]string{"first": "1MiB", "second": "1MiB"})
+		issue733PoolLimit(t, f, "datapool", "3MiB")
+
+		offer := &migration.MigrationHeader{}
+		overrides := api.DevicesMap{}
+		for _, v := range volumes {
+			header := localMigration.TypesToHeader(localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC})
+			disk := localMigration.DependentVolumeFromHeader(header, "src-"+v.Name, "otherpool", string(drivers.ContentTypeBlock), v.VolumeSize, v.Name)
+			offer.DependentVolumes = append(offer.DependentVolumes, disk)
+			overrides[v.Name] = map[string]string{"pool": v.Pool, "source": v.Name}
+		}
+
+		matches, err := DependentVolumesMatchMigrationType(f.s, offer, true, overrides, false, false)
+		require.NoError(t, err)
+		require.Len(t, matches, len(volumes))
+		targets := make([]localMigration.DependentVolumeArgs, len(matches))
+		for i, match := range matches {
+			targets[i] = localMigration.ProtobufToDependentVolume(match.Volume, match.VolumeTypes[0], overrides[match.Volume.GetDeviceName()])
+			require.NoError(t, CheckInstanceRefreshReceive(f.s, inst, 0, false, targets[i:i+1], matches[i:i+1]))
+		}
+
+		err = CheckInstanceRefreshReceive(f.s, inst, 0, false, targets, matches)
+		require.ErrorContains(t, err, `Reached maximum aggregate value "3MiB" for "limits.disk.pool.datapool"`)
+	})
+}
+
 func TestDependentMigrationRefreshSize(t *testing.T) {
 	for _, limit := range []string{"1MiB", "2MiB"} {
 		t.Run(limit, func(t *testing.T) {

@@ -3010,6 +3010,75 @@ func (b *backend) createMissingInstanceSnapshotVolumes(inst instance.Instance, v
 	return nil
 }
 
+// CheckInstanceRefreshReceive refuses a migration whose root volume is bigger than the instance's root disk (except a remote
+// cluster move, which uses the volume in place), and dependent volumes whose offered sizes exceed, all together, the project's
+// limits. A refresh runs it before it removes the target's snapshots. matches are the negotiated dependent volumes with their
+// target pools, in the order of dependents.
+func CheckInstanceRefreshReceive(s *state.State, inst instance.Instance, rootSize int64, isRemoteClusterMove bool, dependents []localMigration.DependentVolumeArgs, matches []DependentVolumeWithType) error {
+	_, rootDiskConf, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	if err != nil {
+		return err
+	}
+
+	if rootDiskConf["size"] != "" && !isRemoteClusterMove {
+		rootDiskConfBytes, err := units.ParseByteSizeString(rootDiskConf["size"])
+		if err != nil {
+			return err
+		}
+
+		// Add a 4MiB allowed extra to account for round to nearest extent (16k on ZFS, 4MiB on LVM).
+		if rootSize > (rootDiskConfBytes + (4 * 1024 * 1024)) {
+			return errors.New("The configured target instance root disk size is smaller than the migration source")
+		}
+	}
+
+	if len(dependents) == 0 {
+		return nil
+	}
+
+	storageProjectName, err := project.StorageVolumeProject(s.DB.Cluster, inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return err
+	}
+
+	grownSizes := map[int64]string{}
+	for i, dependent := range dependents {
+		// The receive's own checks come first: the project's pool restrictions and the volume's owner.
+		if !project.StoragePoolAllowed(inst.Project().Config, dependent.Pool) {
+			return fmt.Errorf("Storage pool %q not allowed for project %q", dependent.Pool, inst.Project().Name)
+		}
+
+		dbVol, err := VolumeDBGet(matches[i].Pool, storageProjectName, dependent.Name, drivers.VolumeTypeCustom)
+		if response.IsNotFoundError(err) {
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		err = checkDependentVolumeRefreshOwner(s, dependent.Pool, storageProjectName, &dbVol.StorageVolume, inst)
+		if err != nil {
+			return err
+		}
+
+		size := strconv.FormatInt(dependent.VolumeSize, 10)
+		if !sizeGivesMoreRoom(size, dbVol.Config["size"]) {
+			continue
+		}
+
+		grownSizes[dbVol.ID] = size
+	}
+
+	if len(grownSizes) == 0 {
+		return nil
+	}
+
+	return s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.CheckLimits(tx, storageProjectName, 0, grownSizes)
+	})
+}
+
 // CreateInstanceFromMigration receives an instance being migrated.
 // The args.Name and args.Config fields are ignored and, instance properties are used instead.
 func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.ReadWriteCloser, args localMigration.VolumeTargetArgs, op *operations.Operation) error {
@@ -3057,23 +3126,9 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 	isRemoteClusterMove := args.ClusterMoveSourceName != "" && b.driver.Info().Remote
 
 	// Now that we got the source details, validate against the instance limits.
-	_, rootDiskConf, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	err = CheckInstanceRefreshReceive(b.state, inst, args.VolumeSize, isRemoteClusterMove, nil, nil)
 	if err != nil {
 		return err
-	}
-
-	// Skip the size check on remote cluster moves as the volume is used in place.
-	if rootDiskConf["size"] != "" && !isRemoteClusterMove {
-		rootDiskConfBytes, err := units.ParseByteSizeString(rootDiskConf["size"])
-		if err != nil {
-			return err
-		}
-
-		// Compare volume size with configured root size.
-		// Add a 4MiB allowed extra to account for round to nearest extent (16k on ZFS, 4MiB on LVM).
-		if args.VolumeSize > (rootDiskConfBytes + (4 * 1024 * 1024)) {
-			return errors.New("The configured target instance root disk size is smaller than the migration source")
-		}
 	}
 
 	var volumeDescription string

@@ -1804,6 +1804,7 @@ func GenerateMigrationVolumesOffer(s *state.State, inst instance.Instance, confi
 type DependentVolumeWithType struct {
 	Volume      *migration.DependentVolume
 	VolumeTypes []localMigration.Type
+	Pool        Pool // The pool that receives the volume.
 }
 
 // ValidateDependentVolumesAgainstOffer rejects a migration response whose dependent volumes don't
@@ -1871,7 +1872,7 @@ func DependentVolumesMatchMigrationType(s *state.State, header *migration.Migrat
 			vol = respVol
 		}
 
-		dependentVolumes = append(dependentVolumes, DependentVolumeWithType{Volume: vol, VolumeTypes: migrationTypes})
+		dependentVolumes = append(dependentVolumes, DependentVolumeWithType{Volume: vol, VolumeTypes: migrationTypes, Pool: pool})
 	}
 
 	return dependentVolumes, nil
