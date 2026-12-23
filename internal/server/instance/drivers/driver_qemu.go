@@ -11232,7 +11232,21 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	// Skipped on remote cluster moves as the volume is used in place.
 	var blockSize int64
 	if !remoteClusterMove || storageMove {
+		// An NBD export of a stopped VM holds its disk until the session ends, so refuse rather than wait for it, and keep new ones out while the size is read.
+		var unlockNBD locking.UnlockFunc
+		if !args.Live && !d.IsSnapshot() && !d.IsRunning() {
+			unlockNBD, err = storagePools.NBDOperationLock(d.Project().Name, d.Name(), 0)
+			if err != nil {
+				op.Done(err)
+				return err
+			}
+		}
+
 		blockSize, err = storagePools.InstanceDiskBlockSize(pool, d, d.op)
+		if unlockNBD != nil {
+			unlockNBD()
+		}
+
 		if err != nil {
 			err := fmt.Errorf("Failed getting source disk size: %w", err)
 			op.Done(err)
