@@ -264,6 +264,22 @@ func TestIssue580RestoreQcow2VM(t *testing.T) {
 	}
 }
 
+// A migration can receive into an image smaller than its recorded size.
+func TestRefreshQcow2BeforeReceive(t *testing.T) {
+	b, d := newIssue580Fixture(t)
+	d.sizes["default_vol"] = issue580Large
+	d.setImage(t, "default_vol@s0", issue580Small, "")
+	d.setImage(t, "default_vol", issue580Small, "default_vol@s0")
+
+	dbVol, err := VolumeDBGet(b, api.ProjectDefaultName, "vol", drivers.VolumeTypeCustom)
+	require.NoError(t, err)
+	vol := b.GetVolume(drivers.VolumeTypeCustom, drivers.ContentTypeBlock, "default_vol", dbVol.Config)
+	finish, err := b.prepareCustomVolumeRefreshSize(api.ProjectDefaultName, "vol", vol, dbVol.Config["size"], "12GiB", true, nil)
+	require.NoError(t, err)
+	require.Equal(t, issue580Large, d.imageSize(t, "default_vol"))
+	require.NoError(t, finish(true))
+}
+
 // TestIssue580RestoreQcow2CustomVolume checks that a restore can leave the size of a custom volume to its caller.
 func TestIssue580RestoreQcow2CustomVolume(t *testing.T) {
 	b, d := newIssue580Fixture(t)

@@ -261,7 +261,8 @@ func TestIssue523Qcow2MigrationClear(t *testing.T) {
 		{name: "grown_head", sourceSize: large, targetSize: large, snapshot: true},
 		{name: "refresh", sourceSize: small, targetSize: large, refresh: true},
 		{name: "sparse_refresh", sourceSize: small, targetSize: large, refresh: true, sparse: true},
-		{name: "too_small", sourceSize: large, targetSize: small, refresh: true, wantError: true},
+		// A bigger source grows the target first (issue 733).
+		{name: "grows", sourceSize: large, targetSize: small, refresh: true},
 	}
 
 	for _, tc := range tests {
@@ -371,7 +372,7 @@ func TestIssue523Qcow2MigrationClear(t *testing.T) {
 			require.NoError(t, sendErr)
 			require.NoError(t, receiveErr)
 
-			want := make([]byte, tc.targetSize)
+			want := make([]byte, max(tc.targetSize, tc.sourceSize))
 			copy(want, head)
 			got := issue523GuestData(t, targetDriver.imagePath(targetName))
 			require.True(t, bytes.Equal(want, got), "Received head differs from the expected guest data")
@@ -409,8 +410,8 @@ func TestIssue523Qcow2MigrationClear(t *testing.T) {
 			require.GreaterOrEqual(t, firstRead, 0, "No block payload read was recorded")
 			require.Greater(t, lastEOF, lastRead, "No payload EOF was recorded")
 
-			if !tc.refresh {
-				require.Empty(t, discards, "A fresh image or grown head was cleared")
+			if !tc.refresh || tc.sourceSize > tc.targetSize {
+				require.Empty(t, discards, "A fresh image, a grown head or a grown target was cleared")
 				return
 			}
 

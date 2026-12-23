@@ -202,8 +202,9 @@ func allowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
 // It is meant to run inside the transaction recording a new instance or volume, closing the window
 // between the pre-creation check and the database insert.
 // For the copy that a volume move records, movedVolumeID is the record of the moved volume, which the move deletes
-// afterwards and isn't counted. Otherwise it is 0.
-func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64) error {
+// afterwards and isn't counted. Otherwise it is 0. The custom volumes of the record IDs in volumeSizes count with those
+// sizes, as for the check before an instance refresh grows its dependent volumes.
+func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64, volumeSizes map[int64]string) error {
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -214,6 +215,14 @@ func CheckLimits(tx *db.ClusterTx, projectName string, movedVolumeID int64) erro
 	}
 
 	info.dropVolume(movedVolumeID)
+
+	for i, volume := range info.Volumes {
+		size, ok := volumeSizes[volume.ID]
+		if ok {
+			info.Volumes[i].Config = util.CloneMap(volume.Config)
+			info.Volumes[i].Config["size"] = size
+		}
+	}
 
 	count, limit, err := getTotalInstanceCountLimit(info)
 	if err != nil {

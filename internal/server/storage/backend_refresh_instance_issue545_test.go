@@ -274,6 +274,64 @@ func (f *refresh545Fixture) requireSnapshot(t *testing.T, s string, exists bool)
 	}
 }
 
+func issue733PoolLimit(t *testing.T, f *importTestFixture, pool string, limit string) {
+	t.Helper()
+
+	err := f.s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := cluster.GetProjectID(ctx, tx.Tx(), api.ProjectDefaultName)
+		if err != nil {
+			return err
+		}
+
+		return cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"limits.disk.pool." + pool: limit})
+	})
+	require.NoError(t, err)
+}
+
+func TestCheckLimitsVolumeSizes(t *testing.T) {
+	f := newImportTestFixture(t)
+	pool := issue644Setup(t, f, "datapool", map[string]string{"moved": "1MiB", "dst": "1MiB"})
+	issue733PoolLimit(t, f, "datapool", "2MiB")
+
+	moved, err := VolumeDBGet(pool, api.ProjectDefaultName, "moved", drivers.VolumeTypeCustom)
+	require.NoError(t, err)
+	dst, err := VolumeDBGet(pool, api.ProjectDefaultName, "dst", drivers.VolumeTypeCustom)
+	require.NoError(t, err)
+
+	check := func(size string) error {
+		return f.s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.CheckLimits(tx, api.ProjectDefaultName, moved.ID, map[int64]string{dst.ID: size})
+		})
+	}
+
+	require.NoError(t, check("2MiB"))
+	require.ErrorContains(t, check("3MiB"), `Reached maximum aggregate value "2MiB" for "limits.disk.pool.datapool"`)
+	recorded, _ := issue644Sizes(t, pool, "dst")
+	require.Equal(t, "1MiB", recorded)
+}
+
+func TestCheckInstanceRefreshDependentsLimit(t *testing.T) {
+	f := newImportTestFixture(t)
+	pool := issue644Setup(t, f, "datapool", map[string]string{"srcvol": "2MiB", "srcfirst": "2MiB", "dstvol": "1MiB", "dstfirst": "1MiB"})
+	issue733PoolLimit(t, f, "datapool", "7MiB")
+
+	// The four volumes use 6MiB. Either disk can grow by 1MiB.
+	src := &refresh545Instance{name: "src", volume: "srcvol"}
+	dst := &refresh545Instance{name: "v2", volume: "dstvol"}
+	require.NoError(t, CheckInstanceRefreshDependents(f.s, dst, src, false))
+
+	src.first = "srcfirst"
+	dst.first = "dstfirst"
+	err := CheckInstanceRefreshDependents(f.s, dst, src, false)
+	require.ErrorContains(t, err, `Reached maximum aggregate value "7MiB" for "limits.disk.pool.datapool"`)
+
+	for _, name := range []string{dst.first, dst.volume} {
+		recorded, file := issue644Sizes(t, pool, name)
+		require.Equal(t, "1MiB", recorded)
+		require.EqualValues(t, 1, file)
+	}
+}
+
 // TestRefreshInstanceSnapshotsFollowDependents checks what a same-pool instance refresh keeps when it fails.
 func TestRefreshInstanceSnapshotsFollowDependents(t *testing.T) {
 	t.Run("dependent_failure_removes_new_snapshot", func(t *testing.T) {

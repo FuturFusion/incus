@@ -155,6 +155,38 @@ func ownerTestRequireRefusal(t *testing.T, cleanup func(), err error, volName st
 	require.Nil(t, cleanup)
 }
 
+func TestDependentMigrationRefreshSize(t *testing.T) {
+	for _, limit := range []string{"1MiB", "2MiB"} {
+		t.Run(limit, func(t *testing.T) {
+			f := newMigrationCleanupFixture(t, true)
+			issue644Setup(t, f.importTestFixture, "datapool", map[string]string{"src": "2MiB"})
+			issue644Setup(t, f.importTestFixture, "otherpool", map[string]string{"dst": "1MiB"})
+			issue733PoolLimit(t, f.importTestFixture, "otherpool", limit)
+
+			data := bytes.Repeat([]byte{'S'}, 2<<20)
+			old := bytes.Repeat([]byte{'D'}, 1<<20)
+			require.NoError(t, os.WriteFile(importTestDiskPath("datapool", "src"), data, 0o600))
+			require.NoError(t, os.WriteFile(importTestDiskPath("otherpool", "dst"), old, 0o600))
+
+			src := ownerTestVolume("src", "datapool")
+			dst := ownerTestVolume("dst", "otherpool")
+			src.VolumeSize = int64(len(data))
+			dst.VolumeSize = src.VolumeSize
+			_, err := ownerTestRefresh(t, f, f.inst, src, dst, "src")
+			if limit == "1MiB" {
+				require.ErrorContains(t, err, `Reached maximum aggregate value "1MiB" for "limits.disk.pool.otherpool"`)
+				f.requireVolumeData(t, "otherpool", "dst", old)
+			} else {
+				require.NoError(t, err)
+				f.requireVolumeData(t, "otherpool", "dst", data)
+			}
+
+			recorded, _ := issue644Sizes(t, f.target, "dst")
+			require.Equal(t, limit, recorded)
+		})
+	}
+}
+
 // TestDependentMigrationRefreshOwnership checks that a refresh only writes into dependent volumes of the receiving instance.
 func TestDependentMigrationRefreshOwnership(t *testing.T) {
 	t.Run("snapshot_into_source_parent", func(t *testing.T) {

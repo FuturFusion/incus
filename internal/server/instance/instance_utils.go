@@ -983,7 +983,7 @@ func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operati
 		// Re-check project limits now that the instance is recorded, so concurrent creations
 		// can't all pass the earlier check.
 		if !args.Snapshot {
-			err = project.CheckLimits(tx, args.Project, 0)
+			err = project.CheckLimits(tx, args.Project, 0, nil)
 			if err != nil {
 				return err
 			}

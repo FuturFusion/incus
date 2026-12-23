@@ -1780,11 +1780,12 @@ const (
 // Snapshots that are not present in the source but are in the destination are removed from the
 // destination if snapshots are included in the synchronization.
 func (b *backend) RefreshCustomVolume(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, excludeOlder bool, op *operations.Operation) error {
-	return b.refreshCustomVolume(projectName, srcProjectName, volName, desc, config, srcPoolName, srcVolName, snapshots, excludeOlder, op, customVolumeRefreshFull)
+	return b.refreshCustomVolume(projectName, srcProjectName, volName, desc, config, srcPoolName, srcVolName, snapshots, excludeOlder, op, customVolumeRefreshFull, nil)
 }
 
-// refreshCustomVolume runs the part of RefreshCustomVolume that the mode selects.
-func (b *backend) refreshCustomVolume(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, excludeOlder bool, op *operations.Operation, mode customVolumeRefreshMode) error {
+// refreshCustomVolume runs the part of RefreshCustomVolume that the mode selects. A check adds the size that the volume would
+// grow to, by its record ID, to grownSizes.
+func (b *backend) refreshCustomVolume(projectName string, srcProjectName string, volName string, desc string, config map[string]string, srcPoolName, srcVolName string, snapshots bool, excludeOlder bool, op *operations.Operation, mode customVolumeRefreshMode, grownSizes map[int64]string) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "srcProjectName": srcProjectName, "volName": volName, "desc": desc, "config": config, "srcPoolName": srcPoolName, "srcVolName": srcVolName, "snapshots": snapshots})
 	l.Debug("RefreshCustomVolume started")
 	defer l.Debug("RefreshCustomVolume finished")
@@ -1899,8 +1900,12 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 		}
 	}
 
-	// A check stops before anything changes.
+	// A check stops before anything changes, leaving the size that the volume would grow to for the caller to check.
 	if mode == customVolumeRefreshCheck {
+		if grownSizes != nil && dstVol != nil && dstVol.Config["size"] != "" && sizeGivesMoreRoom(config["size"], dstVol.Config["size"]) {
+			grownSizes[dstVol.ID] = config["size"]
+		}
+
 		return nil
 	}
 
@@ -1978,8 +1983,8 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 		l.Debug("RefreshCustomVolume same-pool mode detected")
 
 		// An existing volume keeps its size or grows to the one this refresh brings.
-		if dstVol != nil && mode != customVolumeRefreshPrechecked {
-			finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, volName, vol, dstVol.Config["size"], config["size"], op)
+		if dstVol != nil {
+			finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, volName, vol, dstVol.Config["size"], config["size"], false, op)
 			if err != nil {
 				return err
 			}
@@ -2122,7 +2127,6 @@ func (b *backend) refreshCustomVolume(projectName string, srcProjectName string,
 				Refresh:            true,
 				VolumeOnly:         !snapshots,
 				StoragePool:        srcPoolName,
-				Dependent:          mode == customVolumeRefreshPrechecked,
 				DeleteSnapshots:    deleteSnapshots,
 			}, op)
 			if err != nil {
@@ -2192,7 +2196,7 @@ type instanceRefreshDependent struct {
 }
 
 // refresh runs the part of the dependent volume's refresh that the mode selects.
-func (d instanceRefreshDependent) refresh(snapshots bool, op *operations.Operation, mode customVolumeRefreshMode) error {
+func (d instanceRefreshDependent) refresh(snapshots bool, op *operations.Operation, mode customVolumeRefreshMode, grownSizes map[int64]string) error {
 	diskBackend, ok := d.pool.(*backend)
 	if !ok {
 		// A pool that isn't a storage backend (the mock pool of tests) has nothing to check.
@@ -2203,7 +2207,7 @@ func (d instanceRefreshDependent) refresh(snapshots bool, op *operations.Operati
 		return d.pool.RefreshCustomVolume(d.projectName, d.srcProjectName, d.volName, "", nil, d.srcPoolName, d.srcVolName, snapshots, false, op)
 	}
 
-	return diskBackend.refreshCustomVolume(d.projectName, d.srcProjectName, d.volName, "", nil, d.srcPoolName, d.srcVolName, snapshots, false, op, mode)
+	return diskBackend.refreshCustomVolume(d.projectName, d.srcProjectName, d.volName, "", nil, d.srcPoolName, d.srcVolName, snapshots, false, op, mode, grownSizes)
 }
 
 // instanceRefreshDependents returns the dependent volumes that a refresh of inst from src within one root pool refreshes.
@@ -2267,21 +2271,30 @@ func CheckInstanceRefreshDependents(s *state.State, inst instance.Instance, src 
 		return err
 	}
 
-	// Within one root pool each dependent volume gets the checks of its own refresh.
+	// Within one root pool each dependent volume gets the checks of its own refresh. The root changes before them, so the
+	// sizes they grow to are checked here, all together.
 	if pool.Name() == srcPool.Name() {
 		dependents, err := b.instanceRefreshDependents(inst, src)
 		if err != nil {
 			return err
 		}
 
+		grownSizes := map[int64]string{}
 		for _, dependent := range dependents {
-			err = dependent.refresh(snapshots, nil, customVolumeRefreshCheck)
+			err = dependent.refresh(snapshots, nil, customVolumeRefreshCheck, grownSizes)
 			if err != nil {
 				return err
 			}
 		}
 
-		return nil
+		if len(grownSizes) == 0 {
+			return nil
+		}
+
+		// The dependent volumes of an instance are all in one storage project.
+		return s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.CheckLimits(tx, dependents[0].projectName, 0, grownSizes)
+		})
 	}
 
 	// Between root pools the migration receives each dependent volume where the target's device puts it.
@@ -2592,7 +2605,7 @@ func (b *backend) RefreshInstance(inst instance.Instance, src instance.Instance,
 		// Refresh the dependent custom volumes, whose users the caller checked before anything changed.
 		refreshed := []string{}
 		for _, dependent := range dependents {
-			err = dependent.refresh(snapshots, op, customVolumeRefreshPrechecked)
+			err = dependent.refresh(snapshots, op, customVolumeRefreshPrechecked, nil)
 			if err != nil {
 				done := "the root volume"
 				if len(refreshed) > 0 {
@@ -8134,15 +8147,15 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	if args.VolumeSize > 0 {
 		deviceSize := fmt.Sprintf("%d", args.VolumeSize)
 		vol.SetConfigSize(deviceSize)
-		_, sizeErr := units.ParseByteSizeString(newSize)
-		if newSize == "" || sizeErr != nil || sizeGivesMoreRoom(deviceSize, newSize) {
+		newBytes, sizeErr := units.ParseByteSizeString(newSize)
+		if newBytes <= 0 || sizeErr != nil || sizeGivesMoreRoom(deviceSize, newSize) {
 			newSize = deviceSize
 		}
 	}
 
 	finishSize := func(bool) error { return nil }
-	if args.Refresh && !args.Dependent {
-		finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, args.Name, vol, dbVol.Config["size"], newSize, op)
+	if args.Refresh {
+		finishSize, err = b.prepareCustomVolumeRefreshSize(projectName, args.Name, vol, dbVol.Config["size"], newSize, true, op)
 		if err != nil {
 			return err
 		}
@@ -9847,11 +9860,12 @@ func (b *backend) recordCustomVolumeSize(projectName string, volName string, siz
 			return nil
 		}
 
-		return project.CheckLimits(tx, projectName, 0)
+		return project.CheckLimits(tx, projectName, 0, nil)
 	})
 }
 
-// sizeGivesMoreRoom returns whether the size a gives a volume more room than the size b, where 0 is unlimited.
+// sizeGivesMoreRoom returns whether the size a gives a volume more room than the size b, where 0 is unlimited. A refresh never
+// takes 0 from its source, as the project's limits couldn't count it.
 func sizeGivesMoreRoom(a string, b string) bool {
 	aBytes, aErr := units.ParseByteSizeString(a)
 	bBytes, bErr := units.ParseByteSizeString(b)
@@ -9859,15 +9873,16 @@ func sizeGivesMoreRoom(a string, b string) bool {
 		return false
 	}
 
-	return aBytes == 0 || aBytes > bBytes
+	return aBytes > bBytes
 }
 
 // prepareCustomVolumeRefreshSize gives the volume that a refresh writes into the size it keeps: its recorded size, or the
 // size the refresh brings where that gives more room. A grown size is recorded first, checked against the project's
-// limits as for a creation. The returned function gives the volume that size after a successful transfer, or tries to
-// give it and the record their old size again after a failed one. Only its first call counts. A volume without a
-// recorded size is left to the driver, as before.
-func (b *backend) prepareCustomVolumeRefreshSize(projectName string, volName string, vol drivers.Volume, oldSize string, newSize string, op *operations.Operation) (func(success bool) error, error) {
+// limits as for a creation, and the volume gets it before the transfer. With image, as a migration writes into a qcow2
+// image, a qcow2 volume gets its size first in any case. The returned function gives the volume that size after a
+// successful transfer, or tries to give it and the record their old size again after a failed one. Only its first call
+// counts. A volume without a recorded size is left to the driver, as before.
+func (b *backend) prepareCustomVolumeRefreshSize(projectName string, volName string, vol drivers.Volume, oldSize string, newSize string, image bool, op *operations.Operation) (func(success bool) error, error) {
 	if oldSize == "" {
 		return func(bool) error { return nil }, nil
 	}
@@ -9898,6 +9913,19 @@ func (b *backend) prepareCustomVolumeRefreshSize(projectName string, volName str
 		if err != nil {
 			b.logger.Warn("Failed giving custom volume its size again after a failed refresh", logger.Ctx{"project": projectName, "volume": volName, "size": oldSize, "err": err})
 		}
+	}
+
+	// A copy of the device brings its own qcow2 header, so it only needs the room.
+	var err error
+	if image && drivers.IsQcow2Block(vol) {
+		err = b.applyCustomVolumeSize(vol, size, op)
+	} else if recorded {
+		err = b.driver.SetVolumeQuota(vol, size, false, op)
+	}
+
+	if err != nil {
+		restore()
+		return nil, err
 	}
 
 	done := false
@@ -14180,7 +14208,6 @@ func (b *backend) createDependentVolumesFromMigration(inst instance.Instance, co
 			Config:             info.Config.DependentVolumes[idx].Volume.Config,
 			Snapshots:          snapshots,
 			VolumeSize:         dependentVol.VolumeSize,
-			Dependent:          true,
 		}
 
 		// Only clean up dependent volumes that didn't exist before the receive.

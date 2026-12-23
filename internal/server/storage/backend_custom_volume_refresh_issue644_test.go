@@ -5,6 +5,7 @@ package storage
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -19,11 +20,27 @@ import (
 type issue644Driver struct {
 	drivers.Driver
 
-	failSize string
+	failSize  string
+	refreshed bool
 }
 
-// RefreshVolume does nothing.
+// RefreshVolume checks that the source fits before the copy starts.
 func (d *issue644Driver) RefreshVolume(vol drivers.Volume, srcVol drivers.Volume, srcSnapshots []drivers.Volume, allowInconsistent bool, op *operations.Operation) error {
+	d.refreshed = true
+	src, err := os.Stat(filepath.Join(srcVol.MountPath(), "root.img"))
+	if err != nil {
+		return err
+	}
+
+	dst, err := os.Stat(filepath.Join(vol.MountPath(), "root.img"))
+	if err != nil {
+		return err
+	}
+
+	if dst.Size() < src.Size() {
+		return errors.New("No space left on device")
+	}
+
 	return nil
 }
 
@@ -66,8 +83,7 @@ func issue644Sizes(t *testing.T, pool *backend, name string) (string, int64) {
 	return vol.Config["size"], info.Size() >> 20
 }
 
-// TestIssue644RefreshSize checks the size of a refreshed custom volume where the REST tests can't: a dependent volume's
-// refresh, a failed final grow and an invalid request size.
+// TestIssue644RefreshSize checks the recorded size and the size on disk.
 func TestIssue644RefreshSize(t *testing.T) {
 	p := api.ProjectDefaultName
 
@@ -75,11 +91,10 @@ func TestIssue644RefreshSize(t *testing.T) {
 		f := newImportTestFixture(t)
 		pool := issue644Setup(t, f, "datapool", map[string]string{"src": "1MiB", "dst": "2MiB"})
 
-		// The refresh of an instance leaves its dependent volume's size to the driver, as before.
-		require.NoError(t, pool.refreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil, customVolumeRefreshPrechecked))
+		require.NoError(t, pool.refreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil, customVolumeRefreshPrechecked, nil))
 		recorded, file := issue644Sizes(t, pool, "dst")
 		require.Equal(t, "2MiB", recorded)
-		require.EqualValues(t, 1, file)
+		require.EqualValues(t, 2, file)
 
 		require.NoError(t, pool.RefreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil))
 		recorded, file = issue644Sizes(t, pool, "dst")
@@ -87,13 +102,50 @@ func TestIssue644RefreshSize(t *testing.T) {
 		require.EqualValues(t, 2, file)
 	})
 
+	t.Run("dependent-grow", func(t *testing.T) {
+		f := newImportTestFixture(t)
+		pool := issue644Setup(t, f, "datapool", map[string]string{"src": "2MiB", "dst": "1MiB"})
+
+		require.NoError(t, pool.refreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil, customVolumeRefreshPrechecked, nil))
+		recorded, file := issue644Sizes(t, pool, "dst")
+		require.Equal(t, "2MiB", recorded)
+		require.EqualValues(t, 2, file)
+	})
+
+	t.Run("check", func(t *testing.T) {
+		f := newImportTestFixture(t)
+		pool := issue644Setup(t, f, "datapool", map[string]string{"src": "2MiB", "dst": "1MiB"})
+		dst, err := VolumeDBGet(pool, p, "dst", drivers.VolumeTypeCustom)
+		require.NoError(t, err)
+
+		sizes := make(map[int64]string)
+		require.NoError(t, pool.refreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil, customVolumeRefreshCheck, sizes))
+		require.NoError(t, pool.refreshCustomVolume(p, p, "src", "", nil, "datapool", "dst", false, false, nil, customVolumeRefreshCheck, sizes))
+		require.Equal(t, map[int64]string{dst.ID: "2MiB"}, sizes)
+		recorded, file := issue644Sizes(t, pool, "dst")
+		require.Equal(t, "1MiB", recorded)
+		require.EqualValues(t, 1, file)
+	})
+
+	t.Run("room-before-copy", func(t *testing.T) {
+		f := newImportTestFixture(t)
+		pool := issue644Setup(t, f, "datapool", map[string]string{"src": "2MiB", "dst": "1MiB"})
+		driver := &issue644Driver{Driver: pool.driver}
+		pool.driver = driver
+
+		require.NoError(t, pool.RefreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil))
+		require.True(t, driver.refreshed)
+	})
+
 	t.Run("failed-grow", func(t *testing.T) {
 		f := newImportTestFixture(t)
 		pool := issue644Setup(t, f, "datapool", map[string]string{"src": "2MiB", "dst": "1MiB"})
-		pool.driver = &issue644Driver{Driver: pool.driver, failSize: "2MiB"}
+		driver := &issue644Driver{Driver: pool.driver, failSize: "2MiB"}
+		pool.driver = driver
 
 		err := pool.RefreshCustomVolume(p, p, "dst", "", nil, "datapool", "src", false, false, nil)
 		require.ErrorContains(t, err, "Volume group is full")
+		require.False(t, driver.refreshed)
 
 		recorded, file := issue644Sizes(t, pool, "dst")
 		require.Equal(t, "1MiB", recorded)
@@ -110,4 +162,14 @@ func TestIssue644RefreshSize(t *testing.T) {
 		require.Equal(t, "2097152", recorded)
 		require.EqualValues(t, 2, file)
 	})
+}
+
+// TestSizeGivesMoreRoom checks that a refresh never takes an unlimited size, which the project's limits couldn't count.
+func TestSizeGivesMoreRoom(t *testing.T) {
+	for _, row := range []struct {
+		a, b string
+		want bool
+	}{{"2MiB", "1MiB", true}, {"1MiB", "1MiB", false}, {"0", "1MiB", false}, {"", "1MiB", false}, {"2MiB", "0", false}} {
+		require.Equalf(t, row.want, sizeGivesMoreRoom(row.a, row.b), "%q over %q", row.a, row.b)
+	}
 }
