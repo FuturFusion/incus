@@ -147,6 +147,11 @@ func (c *ClusterTx) ResolveWarningsByNodeAndProjectAndTypeAndEntity(ctx context.
 	}
 
 	for _, w := range warnings {
+		// A resolved warning is left as it is: no write, and its resolution time stays for pruning.
+		if w.Status == warningtype.StatusResolved {
+			continue
+		}
+
 		err = c.UpdateWarningStatus(w.UUID, warningtype.StatusResolved)
 		if err != nil {
 			return err

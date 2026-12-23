@@ -129,7 +129,28 @@ func (n *NodeTx) RemoveRaftNode(id int64) error {
 
 // ReplaceRaftNodes replaces the current list of raft nodes.
 func (n *NodeTx) ReplaceRaftNodes(nodes []RaftNode) error {
-	_, err := n.Exec("DELETE FROM raft_nodes")
+	current, err := n.GetRaftNodes(context.TODO())
+	if err != nil {
+		return err
+	}
+
+	// Every heartbeat sends the list again, so an unchanged list writes nothing.
+	if len(current) == len(nodes) {
+		remaining := make(map[RaftNode]struct{}, len(current))
+		for _, node := range current {
+			remaining[node] = struct{}{}
+		}
+
+		for _, node := range nodes {
+			delete(remaining, node)
+		}
+
+		if len(remaining) == 0 {
+			return nil
+		}
+	}
+
+	_, err = n.Exec("DELETE FROM raft_nodes")
 	if err != nil {
 		return err
 	}

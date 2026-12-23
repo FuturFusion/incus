@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus/v7/internal/server/db"
+	"github.com/lxc/incus/v7/internal/server/db/query"
 	"github.com/lxc/incus/v7/internal/server/response"
 )
 
@@ -114,6 +115,71 @@ func TestRemoveRaftNode_NonExisting(t *testing.T) {
 
 	err := tx.RemoveRaftNode(1)
 	assert.True(t, response.IsNotFoundError(err))
+}
+
+// TestReplaceRaftNodesWrites checks that only membership changes write to the node database.
+func TestReplaceRaftNodesWrites(t *testing.T) {
+	first := db.RaftNode{ID: 1, Address: "10.0.0.1:8443", Role: db.RaftVoter, Name: "one"}
+	second := db.RaftNode{ID: 2, Address: "10.0.0.2:8443", Role: db.RaftStandBy, Name: "two"}
+	third := db.RaftNode{ID: 3, Address: "10.0.0.3:8443", Role: db.RaftSpare, Name: "three"}
+	seed := []db.RaftNode{first, second}
+
+	promoted := second
+	promoted.Role = db.RaftVoter
+	renamed := second
+	renamed.Name = "other"
+	moved := second
+	moved.Address = "10.0.0.9:8443"
+	renumbered := second
+	renumbered.ID = 5
+
+	tests := []struct {
+		name  string
+		next  []db.RaftNode
+		write bool
+	}{
+		{"identical", seed, false},
+		{"reordered", []db.RaftNode{second, first}, false},
+		{"role", []db.RaftNode{first, promoted}, true},
+		{"name", []db.RaftNode{first, renamed}, true},
+		{"address", []db.RaftNode{first, moved}, true},
+		{"id", []db.RaftNode{first, renumbered}, true},
+		{"added", []db.RaftNode{first, second, third}, true},
+		{"removed", []db.RaftNode{first}, true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			tx, cleanup := db.NewTestNodeTx(t)
+			defer cleanup()
+
+			totalChanges := func() int {
+				t.Helper()
+				values, err := query.SelectIntegers(ctx, tx.Tx, "SELECT total_changes()")
+				require.NoError(t, err)
+				require.Len(t, values, 1)
+				return values[0]
+			}
+
+			require.NoError(t, tx.ReplaceRaftNodes(seed))
+			before := totalChanges()
+			require.NoError(t, tx.ReplaceRaftNodes(test.next))
+			delta := totalChanges() - before
+
+			want := seed
+			if test.write {
+				assert.Positive(t, delta)
+				want = test.next
+			} else {
+				assert.Zero(t, delta)
+			}
+
+			nodes, err := tx.GetRaftNodes(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, nodes)
+		})
+	}
 }
 
 // Replace all existing raft nodes.
