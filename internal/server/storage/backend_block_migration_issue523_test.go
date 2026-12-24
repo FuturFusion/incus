@@ -352,16 +352,17 @@ func TestIssue523Qcow2MigrationClear(t *testing.T) {
 			}, func(conn io.ReadWriteCloser) error {
 				recorded := &issue523ReadLog{ReadWriteCloser: conn, logPath: logPath}
 				return dst.CreateCustomVolumeFromMigration(api.ProjectDefaultName, recorded, localMigration.VolumeTargetArgs{
-					IndexHeaderVersion: localMigration.IndexHeaderVersion,
-					Name:               destName,
-					Config:             srcConfig.Volume.Config,
-					Snapshots:          targetSnapshots,
-					MigrationType:      migrationType,
-					ContentType:        string(drivers.ContentTypeBlock),
-					VolumeSize:         volumeSize,
-					VolumeOnly:         !tc.snapshot,
-					Refresh:            tc.refresh,
-					StoragePool:        src.Name(),
+					AllowDependentVolumes: true,
+					IndexHeaderVersion:    localMigration.IndexHeaderVersion,
+					Name:                  destName,
+					Config:                srcConfig.Volume.Config,
+					Snapshots:             targetSnapshots,
+					MigrationType:         migrationType,
+					ContentType:           string(drivers.ContentTypeBlock),
+					VolumeSize:            volumeSize,
+					VolumeOnly:            !tc.snapshot,
+					Refresh:               tc.refresh,
+					StoragePool:           src.Name(),
 				}, &operations.Operation{})
 			})
 			if tc.wantError {

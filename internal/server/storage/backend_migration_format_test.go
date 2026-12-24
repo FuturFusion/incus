@@ -165,6 +165,7 @@ func TestCreateCustomVolumeFromMigrationBlockType(t *testing.T) {
 			b, d := newMigrationDispatchTestBackend(t, tc, db.StoragePoolVolumeTypeCustom)
 
 			err := b.CreateCustomVolumeFromMigration(api.ProjectDefaultName, nil, localMigration.VolumeTargetArgs{
+				AllowDependentVolumes: true,
 				Name:                  "vol",
 				ContentType:           string(drivers.ContentTypeBlock),
 				Refresh:               true,
@@ -205,6 +206,7 @@ func TestCreateInstanceFromMigrationBlockType(t *testing.T) {
 			t.Cleanup(func() { instance.Load = previousLoad })
 
 			err := b.CreateInstanceFromMigration(&migrationTestInstance{}, nil, localMigration.VolumeTargetArgs{
+				AllowDependentVolumes: true,
 				Refresh:               true,
 				MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
 				ClusterMoveSourceName: tc.clusterMoveSrc,

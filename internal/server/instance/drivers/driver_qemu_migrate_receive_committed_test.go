@@ -167,6 +167,7 @@ func bug110MigrateReceiveRow(t *testing.T, row string) (bug110ReceiveObservation
 
 	observed := bug110ReceiveObservation{}
 	args := instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			ControlSend: func(m proto.Message) error {
 				switch msg := m.(type) {
@@ -229,7 +230,7 @@ func bug110MigrateReceiveRow(t *testing.T, row string) (bug110ReceiveObservation
 		stack := make([]byte, 1<<20)
 		for {
 			n := runtime.Stack(stack, true)
-			if bytes.Contains(stack[:n], []byte("operationlock.CreateWaitGet(")) {
+			if bytes.Contains(stack[:n], []byte("operationlock.createWaitGet(")) {
 				if row == "source-disconnect" {
 					releaseControl()
 

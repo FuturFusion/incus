@@ -90,6 +90,7 @@ func TestIssue754RefreshLostAtTheEnd(t *testing.T) {
 			closeLost := sync.OnceFunc(func() { close(lost) })
 			defer closeLost()
 			args := instance.MigrateReceiveArgs{
+				AllowDependentVolumes: true,
 				MigrateArgs: instance.MigrateArgs{
 					ControlSend: func(message proto.Message) error {
 						_, isControl := message.(*migration.MigrationControl)

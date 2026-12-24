@@ -419,7 +419,7 @@ func TestIssue705DevicesOfOtherVolumes(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, model := newBug107Fixture(t)
-			hook, err := d.addDriveConfig(nil, nil, deviceConfig.MountEntryItem{DevName: "root", DevPath: head, BackingPath: []string{layer1, layer0}, VolumePaths: tt.volumes, TargetPath: "/"})
+			hook, err := d.addDriveConfig(nil, nil, deviceConfig.MountEntryItem{DevName: "root", DevPath: head, BackingPath: []string{layer1, layer0}, VolumePaths: tt.volumes, Qcow2: true, TargetPath: "/"})
 			require.NoError(t, err)
 			monitor, err := d.qmpConnect()
 			require.NoError(t, err)
@@ -439,7 +439,7 @@ func TestIssue705DevicesOfOtherVolumes(t *testing.T) {
 
 	// The root disk comes with the names of its mount.
 	d, _ := issue323QemuFixture(t, false)
-	hook, err := d.addRootDriveConfig(nil, &storagePools.MountInfo{DiskPath: head, VolumePaths: []string{"/dev/vg/head"}}, nil, deviceConfig.MountEntryItem{DevName: "root", TargetPath: "/"})
+	hook, err := d.addRootDriveConfig(nil, &storagePools.MountInfo{DiskPath: head, VolumePaths: []string{"/dev/vg/head"}, Qcow2: true}, nil, deviceConfig.MountEntryItem{DevName: "root", TargetPath: "/"})
 	require.NoError(t, err)
 	err = hook(nil)
 	require.ErrorContains(t, err, `volume "vg/head" isn't a block device`)

@@ -273,6 +273,7 @@ func TestIssue237QemuReceiveRollback(t *testing.T) {
 			sendErr := errors.New("issue237 success response lost")
 			injected := false
 			args := instance.MigrateReceiveArgs{
+				AllowDependentVolumes: true,
 				MigrateArgs: instance.MigrateArgs{
 					ControlSend: func(message proto.Message) error {
 						switch message := message.(type) {

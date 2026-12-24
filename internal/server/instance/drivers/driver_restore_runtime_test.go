@@ -179,6 +179,9 @@ func issue363Source(t *testing.T, inst instance.Instance, c *common, config map[
 func issue363Restore(t *testing.T, inst instance.Instance, model *bug107Monitor, source instance.Instance, stateful bool, diskOnly bool) error {
 	t.Helper()
 
+	// The steps of a restore only share its lock through its API operation.
+	inst.SetOperation(issue36Operation(t))
+
 	if model == nil {
 		return inst.Restore(source, stateful, diskOnly)
 	}
@@ -434,6 +437,7 @@ func TestRestoreStatefulKeepsSnapshotReadiness(t *testing.T) {
 				delete(oldConfig, "volatile.last_state.ready")
 			}
 
+			oldConfig["migration.stateful"] = "true"
 			inst, c, model := issue363Instance(t, row.driver, "issue363-"+row.name, row.running, row.ephemeral, oldConfig)
 			sourceConfig := issue363RuntimeConfig("snap", "g-new")
 			sourceConfig["migration.stateful"] = "true"
@@ -488,6 +492,7 @@ func TestRestoreRefusesStatefulRestoreOfStatelessSnapshot(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			oldConfig := issue363RuntimeConfig("old", "g-old")
+			oldConfig["migration.stateful"] = "true"
 			if !row.running {
 				oldConfig["volatile.last_state.power"] = instance.PowerStateStopped
 				oldConfig["volatile.last_state.ready"] = "false"

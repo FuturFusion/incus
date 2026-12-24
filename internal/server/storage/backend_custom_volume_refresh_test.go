@@ -260,10 +260,11 @@ func TestCustomVolumeRefreshInUse(t *testing.T) {
 			var err error
 			if tc.migration {
 				err = b.CreateCustomVolumeFromMigration(api.ProjectDefaultName, nil, localMigration.VolumeTargetArgs{
-					Name:          "dst",
-					ContentType:   string(drivers.ContentTypeFS),
-					Refresh:       true,
-					MigrationType: localMigration.Type{FSType: migration.MigrationFSType_RSYNC},
+					AllowDependentVolumes: true,
+					Name:                  "dst",
+					ContentType:           string(drivers.ContentTypeFS),
+					Refresh:               true,
+					MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_RSYNC},
 				}, nil)
 			} else {
 				err = b.RefreshCustomVolume(api.ProjectDefaultName, "", "dst", "", nil, "refreshpool", "src", !tc.noDestination, false, nil)

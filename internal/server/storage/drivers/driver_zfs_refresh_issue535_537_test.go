@@ -489,6 +489,8 @@ func TestIssue537CommonBaseValidation(t *testing.T) {
 						"zfs rollback " + ds + "@snapshot-0",
 						"zfs receive -F -u " + ds + "@snapshot-1",
 						"zfs receive -F -u " + ds,
+						"zfs get -H -p -o value type " + ds,
+						"zfs get -H -p -o value type " + ds,
 						list,
 						"zfs destroy -r " + ds + "@migration-x",
 					}

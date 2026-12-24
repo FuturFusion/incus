@@ -206,7 +206,7 @@ func TestIssue580RestoreRootSize(t *testing.T) {
 				snapshot = &lxc{common: source}
 			}
 
-			require.NoError(t, inst.Restore(snapshot, false, row.diskOnly))
+			require.NoError(t, issue363Restore(t, inst, nil, snapshot, false, row.diskOnly))
 
 			stored := dbCluster.DevicesToAPI(issue363ReadStoredInstance(t, c).devices)
 			require.Equal(t, row.wantStored, stored["root"]["size"])

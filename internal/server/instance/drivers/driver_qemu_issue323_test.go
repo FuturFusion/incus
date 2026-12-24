@@ -156,7 +156,7 @@ func issue323QemuFixture(t *testing.T, cpuMismatch bool) (*qemu, *state.State) {
 	}}
 
 	// A valid NVRAM symlink skips the firmware lookup of a first start.
-	varsPath := filepath.Join(d.Path(), "issue323.vars")
+	varsPath := filepath.Join(d.Path(), "OVMF_VARS_4M.fd")
 	require.NoError(t, os.WriteFile(varsPath, make([]byte, 4096), 0o600))
 	_ = os.Remove(d.nvramPath())
 	require.NoError(t, os.Symlink(filepath.Base(varsPath), d.nvramPath()))

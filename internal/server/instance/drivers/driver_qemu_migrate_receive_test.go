@@ -186,6 +186,7 @@ func TestIssue170MigrateReceiveFailureRootCleanup(t *testing.T) {
 			release := make(chan struct{})
 			injected := false
 			args := instance.MigrateReceiveArgs{
+				AllowDependentVolumes: true,
 				MigrateArgs: instance.MigrateArgs{
 					ControlSend: func(m proto.Message) error {
 						switch msg := m.(type) {

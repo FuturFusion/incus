@@ -141,7 +141,7 @@ func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.CreateCustomVolumeFromCopy(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, &operations.Operation{})
-		require.ErrorContains(t, err, "is a directory")
+		require.ErrorContains(t, err, "isn't a regular file")
 		require.True(t, gate.reached.Load(), "The sender didn't reach the gate")
 		require.False(t, gate.timedOut.Load(), "The receiver didn't finish")
 		require.True(t, gate.committed.Load(), "The receiver didn't commit the target")
@@ -163,7 +163,7 @@ func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.RefreshCustomVolume(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, false, &operations.Operation{})
-		require.ErrorContains(t, err, "is a directory")
+		require.ErrorContains(t, err, "isn't a regular file")
 		require.True(t, gate.reached.Load(), "The sender didn't reach the gate")
 		require.False(t, gate.timedOut.Load(), "The receiver didn't finish")
 		require.True(t, gate.committed.Load(), "The receiver didn't commit the target")
@@ -177,7 +177,7 @@ func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.RefreshCustomVolume(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, false, &operations.Operation{})
-		require.ErrorContains(t, err, "is a directory")
+		require.ErrorContains(t, err, "isn't a regular file")
 		require.True(t, gate.reached.Load(), "The sender didn't reach the gate")
 		require.False(t, gate.timedOut.Load(), "The receiver didn't finish")
 		require.True(t, f.volumeExists(t, "otherpool", "copy"), "The existing target's record was removed")

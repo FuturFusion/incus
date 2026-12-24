@@ -1767,6 +1767,7 @@ func issue64AttachRBDDataFile(t *testing.T, d *qemu, model *bug107Monitor) {
 		DevName:      "root",
 		DevPath:      metadataPath,
 		DataFilePath: serverDevice.DiskGetRBDFormat("ceph", "admin", "pool", "virtual-machine_v"),
+		Qcow2:        true,
 		TargetPath:   "/",
 	})
 	if err != nil {

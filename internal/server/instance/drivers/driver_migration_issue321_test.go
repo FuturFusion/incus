@@ -471,7 +471,7 @@ func issue321RunRow(t *testing.T, row issue321Row) {
 				stack := make([]byte, 1<<20)
 				for {
 					n := runtime.Stack(stack, true)
-					if bytes.Contains(stack[:n], []byte("operationlock.CreateWaitGet(")) {
+					if bytes.Contains(stack[:n], []byte("operationlock.createWaitGet(")) {
 						if row.live == "committed" {
 							startLock.Done(nil)
 						} else {
@@ -505,6 +505,7 @@ func issue321RunRow(t *testing.T, row issue321Row) {
 
 		controlDone := make(chan struct{})
 		args := instance.MigrateReceiveArgs{
+			AllowDependentVolumes: true,
 			MigrateArgs: instance.MigrateArgs{
 				ControlSend: func(message proto.Message) error {
 					switch message := message.(type) {

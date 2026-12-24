@@ -296,6 +296,7 @@ func issue444Run(t *testing.T, row issue444Receive) (*state.State, error) {
 
 	controlDone := make(chan struct{})
 	args := instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			ControlSend: func(message proto.Message) error {
 				switch message := message.(type) {

@@ -78,6 +78,11 @@ func (i *migrationCleanupInstance) Name() string {
 	return "v2"
 }
 
+// ID returns a valid instance ID.
+func (i *migrationCleanupInstance) ID() int {
+	return 1
+}
+
 // Project returns the default project.
 func (i *migrationCleanupInstance) Project() api.Project {
 	return api.Project{Name: api.ProjectDefaultName}
@@ -261,12 +266,13 @@ func TestMigrationRefreshDependentVolumeCleanup(t *testing.T) {
 			migrationType := localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC}
 			sourceArgs := &localMigration.VolumeSourceArgs{Refresh: true, Snapshots: []string{"s1"}}
 			targetArgs := localMigration.VolumeTargetArgs{
-				IndexHeaderVersion: localMigration.IndexHeaderVersion,
-				Name:               f.inst.Name(),
-				MigrationType:      migrationType,
-				Refresh:            true,
-				Snapshots:          []*migration.Snapshot{snapshot},
-				VolumeSize:         int64(drivers.MinBlockBoundary),
+				AllowDependentVolumes: true,
+				IndexHeaderVersion:    localMigration.IndexHeaderVersion,
+				Name:                  f.inst.Name(),
+				MigrationType:         migrationType,
+				Refresh:               true,
+				Snapshots:             []*migration.Snapshot{snapshot},
+				VolumeSize:            int64(drivers.MinBlockBoundary),
 			}
 
 			info := &localMigration.Info{Config: &backupConfig.Config{}}
@@ -389,10 +395,11 @@ func TestCreateInstanceFromMigrationRefreshPreservesRoot(t *testing.T) {
 			require.NoError(t, err)
 
 			err = f.root.CreateInstanceFromMigration(f.inst, nil, localMigration.VolumeTargetArgs{
-				MigrationType: localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
-				Refresh:       tc.refresh,
-				VolumeOnly:    true,
-				VolumeSize:    int64(drivers.MinBlockBoundary),
+				AllowDependentVolumes: true,
+				MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
+				Refresh:               tc.refresh,
+				VolumeOnly:            true,
+				VolumeSize:            int64(drivers.MinBlockBoundary),
 			}, &operations.Operation{})
 			require.ErrorContains(t, err, "Failed to remove symlink")
 			require.Equal(t, 1, f.rootDriver.receiveCalls)

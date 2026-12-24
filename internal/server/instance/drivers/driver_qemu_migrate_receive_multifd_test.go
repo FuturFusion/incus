@@ -117,6 +117,7 @@ func TestMigrateReceiveParallelChannelsNeedSameUUID(t *testing.T) {
 
 			var response *migration.MigrationHeader
 			args := instance.MigrateReceiveArgs{
+				AllowDependentVolumes: true,
 				MigrateArgs: instance.MigrateArgs{
 					ControlSend: func(message proto.Message) error {
 						header, ok := message.(*migration.MigrationHeader)

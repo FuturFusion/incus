@@ -546,6 +546,7 @@ func issue581Receive(t *testing.T, d *qemu, refresh bool) {
 	t.Helper()
 
 	err := d.MigrateReceive(instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			Live:           true,
 			FilesystemConn: func(context.Context) (io.ReadWriteCloser, error) { return nil, io.ErrUnexpectedEOF },

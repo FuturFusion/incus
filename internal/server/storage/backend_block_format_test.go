@@ -494,8 +494,9 @@ func TestMigrationRefreshPreservesExistingKeylessRawReceiver(t *testing.T) {
 	t.Cleanup(func() { instance.Load = previousLoad })
 	b, d := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeVM, map[string]string{})
 	err := b.CreateInstanceFromMigration(&migrationTestInstance{}, nil, localMigration.VolumeTargetArgs{
-		Refresh:       true,
-		MigrationType: localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
+		AllowDependentVolumes: true,
+		Refresh:               true,
+		MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
 	}, nil)
 	require.ErrorIs(t, err, errFormatRecorded)
 	require.Len(t, d.recorded, 1)
@@ -630,11 +631,12 @@ func TestRefreshInheritsFormatCheckBeforeWriting(t *testing.T) {
 				require.NoError(t, marshalErr)
 				conn := &blockFormatIndexConnection{Reader: bytes.NewReader(header)}
 				args := localMigration.VolumeTargetArgs{
-					Name:               "vol",
-					ContentType:        "block",
-					Refresh:            true,
-					IndexHeaderVersion: 1,
-					MigrationType:      localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
+					AllowDependentVolumes: true,
+					Name:                  "vol",
+					ContentType:           "block",
+					Refresh:               true,
+					IndexHeaderVersion:    1,
+					MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
 				}
 
 				if vm {
@@ -658,7 +660,14 @@ func TestRefreshInheritsFormatCheckBeforeWriting(t *testing.T) {
 			require.Equal(t, "true", d.database[0][testFormatCheckKey])
 			vol, err := VolumeDBGet(b, api.ProjectDefaultName, targetName, driverType)
 			require.NoError(t, err)
-			require.Equal(t, "true", vol.Config[testFormatCheckKey])
+			if vm {
+				// The clean-up of a failed instance refresh mounts the volume, which already runs the check.
+				require.Equal(t, 1, d.repaired)
+				require.Empty(t, vol.Config[testFormatCheckKey])
+			} else {
+				require.Zero(t, d.repaired)
+				require.Equal(t, "true", vol.Config[testFormatCheckKey])
+			}
 		})
 	}
 }
@@ -784,11 +793,12 @@ func TestCustomMigrationTakesFormatCheckFromSource(t *testing.T) {
 			require.NoError(t, err)
 
 			err = b.CreateCustomVolumeFromMigration(api.ProjectDefaultName, &blockFormatIndexConnection{Reader: bytes.NewReader(header)}, localMigration.VolumeTargetArgs{
-				Name:               "new",
-				Config:             map[string]string{"block.type": "raw", testFormatCheckKey: "true"},
-				ContentType:        "block",
-				IndexHeaderVersion: 1,
-				MigrationType:      localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
+				AllowDependentVolumes: true,
+				Name:                  "new",
+				Config:                map[string]string{"block.type": "raw", testFormatCheckKey: "true"},
+				ContentType:           "block",
+				IndexHeaderVersion:    1,
+				MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
 			}, nil)
 			require.ErrorIs(t, err, errFormatRecorded)
 			require.Len(t, d.recorded, 1)

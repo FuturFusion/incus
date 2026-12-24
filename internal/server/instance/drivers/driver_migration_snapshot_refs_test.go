@@ -267,6 +267,7 @@ func snapshotRefsRunRow(t *testing.T, row snapshotRefsRow) {
 	var receivedErr error
 	controlDone := make(chan struct{})
 	args := instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			ControlSend: func(message proto.Message) error {
 				switch message := message.(type) {

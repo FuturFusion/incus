@@ -206,9 +206,10 @@ func TestIssue731FailedReceive(t *testing.T) {
 				names := []string{"n1", "n2"}
 
 				return b.qcow2CreateVolumeFromMigration(vol, api.ProjectDefaultName, conn, localMigration.VolumeTargetArgs{
-					Refresh:       !tt.fresh,
-					MigrationType: localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
-					Snapshots:     []*migration.Snapshot{{Name: &names[0]}, {Name: &names[1]}},
+					AllowDependentVolumes: true,
+					Refresh:               !tt.fresh,
+					MigrationType:         localMigration.Type{FSType: migration.MigrationFSType_BLOCK_AND_RSYNC},
+					Snapshots:             []*migration.Snapshot{{Name: &names[0]}, {Name: &names[1]}},
 				}, nil, nil)
 			}
 

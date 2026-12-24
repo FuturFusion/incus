@@ -9446,14 +9446,14 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 		return err
 	}
 
-	if d.IsRunning() {
-		return errors.New("Renaming of running instance not allowed")
-	}
-
 	// A VM process whose stop was refused still holds guest writes, a rename would hide it from the later checks.
 	err = d.refuseRetainedEphemeralSnapshots()
 	if err != nil {
 		return err
+	}
+
+	if d.IsRunning() {
+		return errors.New("Renaming of running instance not allowed")
 	}
 
 	// Clean things up (a snapshot's paths are nested in those of its instance).

@@ -53,6 +53,7 @@ func TestIssue638RefreshResendsSnapshotWithoutVolume(t *testing.T) {
 				controlDone := make(chan struct{})
 				var header *migration.MigrationHeader
 				args := instance.MigrateReceiveArgs{
+					AllowDependentVolumes: true,
 					MigrateArgs: instance.MigrateArgs{
 						ControlSend: func(message proto.Message) error {
 							switch message := message.(type) {

@@ -234,6 +234,7 @@ func issue38Run(t *testing.T, row issue38Receive) issue38Result {
 	result := issue38Result{state: s}
 	conn := &issue38Conn{}
 	args := instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			ControlSend: func(m proto.Message) error {
 				switch msg := m.(type) {

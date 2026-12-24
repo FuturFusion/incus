@@ -123,12 +123,13 @@ func ownerTestRefresh(t *testing.T, f *migrationCleanupFixture, receiver instanc
 	info := &localMigration.Info{Config: &backupConfig.Config{DependentVolumes: []*backupConfig.Config{volumeInfo}}}
 	sourceArgs := &localMigration.VolumeSourceArgs{Refresh: true, VolumeOnly: true, DependentVolumes: []localMigration.DependentVolumeArgs{source}}
 	targetArgs := localMigration.VolumeTargetArgs{
-		IndexHeaderVersion: localMigration.IndexHeaderVersion,
-		Name:               receiver.Name(),
-		MigrationType:      destination.MigrationType,
-		Refresh:            true,
-		VolumeOnly:         true,
-		DependentVolumes:   []localMigration.DependentVolumeArgs{destination},
+		AllowDependentVolumes: true,
+		IndexHeaderVersion:    localMigration.IndexHeaderVersion,
+		Name:                  receiver.Name(),
+		MigrationType:         destination.MigrationType,
+		Refresh:               true,
+		VolumeOnly:            true,
+		DependentVolumes:      []localMigration.DependentVolumeArgs{destination},
 	}
 
 	var cleanup func()

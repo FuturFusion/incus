@@ -338,6 +338,7 @@ func TestIssue786RefusedRefreshKeepsSnapshot(t *testing.T) {
 	defer cancel()
 	_, dstConn := memorypipe.NewPipePair(ctx)
 	err := f.inst.MigrateReceive(instance.MigrateReceiveArgs{
+		AllowDependentVolumes: true,
 		MigrateArgs: instance.MigrateArgs{
 			ControlReceive: func(message proto.Message, handshake bool) error {
 				offer, ok := message.(*migration.MigrationHeader)
@@ -441,6 +442,7 @@ func TestIssue538InstanceRefreshSnapshots(t *testing.T) {
 				var header *migration.MigrationHeader
 				acknowledged := false
 				args := instance.MigrateReceiveArgs{
+					AllowDependentVolumes: true,
 					MigrateArgs: instance.MigrateArgs{
 						ControlSend: func(message proto.Message) error {
 							switch message := message.(type) {

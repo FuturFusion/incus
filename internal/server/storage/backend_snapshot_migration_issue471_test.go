@@ -279,15 +279,16 @@ func TestIssue471CustomSnapshotMigrationGuestData(t *testing.T) {
 				}, &operations.Operation{})
 			}, func(conn io.ReadWriteCloser) error {
 				return dst.CreateCustomVolumeFromMigration(api.ProjectDefaultName, conn, localMigration.VolumeTargetArgs{
-					IndexHeaderVersion: localMigration.IndexHeaderVersion,
-					Name:               "copy",
-					Config:             srcConfig.Volume.Config,
-					MigrationType:      migrationType,
-					ContentType:        string(drivers.ContentTypeBlock),
-					VolumeSize:         volSize,
-					VolumeOnly:         true,
-					Refresh:            tc.refresh,
-					StoragePool:        src.Name(),
+					AllowDependentVolumes: true,
+					IndexHeaderVersion:    localMigration.IndexHeaderVersion,
+					Name:                  "copy",
+					Config:                srcConfig.Volume.Config,
+					MigrationType:         migrationType,
+					ContentType:           string(drivers.ContentTypeBlock),
+					VolumeSize:            volSize,
+					VolumeOnly:            true,
+					Refresh:               tc.refresh,
+					StoragePool:           src.Name(),
 				}, &operations.Operation{})
 			})
 			require.NoError(t, sendErr)

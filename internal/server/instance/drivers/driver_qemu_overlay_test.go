@@ -52,6 +52,7 @@ func newIssue63Fixture(t *testing.T, retained bool) (*qemu, *bug107Monitor) {
 
 	d, model := newBug107Fixture(t, fmt.Sprintf("o%d", issue63Sequence.Add(1)))
 	d.localConfig = map[string]string{}
+	d.expandedConfig["migration.stateful"] = "true"
 	d.volatileSetPersistDisable = true
 	d.storagePool = &issue63Pool{&bug107Pool{}}
 	d.expandedDevices["root"]["size.state"] = "2GiB"
@@ -621,12 +622,12 @@ func TestIssue63DestructiveOperations(t *testing.T) {
 						}
 
 					case entry == "rename":
-						if err == nil || !strings.HasPrefix(err.Error(), "Failed loading instance storage pool") {
-							t.Errorf("Expected storage pool boundary, got %v", err)
+						if err == nil || err.Error() != "Renaming of running instance not allowed" {
+							t.Errorf("Expected the running instance refusal, got %v", err)
 						}
 
-					case err == nil || err.Error() != "Instance has delete protection enabled":
-						t.Errorf("Expected delete protection boundary, got %v", err)
+					case err == nil || err.Error() != "Instance is running":
+						t.Errorf("Expected the running instance refusal, got %v", err)
 					}
 
 					queries := issue63Count(model, "query-block")
