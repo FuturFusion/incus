@@ -2599,10 +2599,15 @@ func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string)
 
 		entityType, projectName, location, pathArgs, err := cluster.URLToEntityType(entry)
 		if err != nil {
-			// Network peers and zones aren't entity types.
-			zoneName, zoneProject, isZone := networkZoneURL(entry)
-			if isZone {
-				err = authorizer.CheckPermission(r.Context(), r, auth.ObjectNetworkZone(zoneProject, zoneName), auth.EntitlementCanView)
+			// Network address sets, peers and zones aren't entity types.
+			collection, name, projectName, ok := networkCollectionURL(entry)
+			if ok {
+				object = auth.ObjectNetworkZone(projectName, name)
+				if collection == "network-address-sets" {
+					object = auth.ObjectNetworkAddressSet(projectName, name)
+				}
+
+				err = authorizer.CheckPermission(r.Context(), r, object, auth.EntitlementCanView)
 				if err == nil {
 					usedBy = append(usedBy, entry)
 				}
@@ -2677,16 +2682,16 @@ func networkPeerURL(entry string) (string, string, bool) {
 	return parts[2], projectName, true
 }
 
-// networkZoneURL returns the name and project of a network zone URL.
-func networkZoneURL(entry string) (string, string, bool) {
+// networkCollectionURL returns the collection, name and project of a network address set or network zone URL.
+func networkCollectionURL(entry string) (string, string, string, bool) {
 	u, err := url.Parse(entry)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) != 3 || parts[1] != "network-zones" {
-		return "", "", false
+	if len(parts) != 3 || !slices.Contains([]string{"network-address-sets", "network-zones"}, parts[1]) {
+		return "", "", "", false
 	}
 
 	projectName := u.Query().Get("project")
@@ -2694,7 +2699,7 @@ func networkZoneURL(entry string) (string, string, bool) {
 		projectName = api.ProjectDefaultName
 	}
 
-	return parts[2], projectName, true
+	return parts[1], parts[2], projectName, true
 }
 
 // Return true if particular restriction in project is violated.

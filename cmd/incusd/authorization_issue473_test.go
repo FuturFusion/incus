@@ -278,6 +278,23 @@ func (s *issue473AuthorizationSuite) TestUsedBy() {
 	}
 }
 
+// Network address sets and zones aren't entity types, but their entries must still show.
+func (s *issue473AuthorizationSuite) TestUsedByCollections() {
+	issue473Projects(s.T(), s.d)
+	own := []string{
+		"/1.0/network-address-sets/set473?project=own",
+		"/1.0/network-zones/zone473.example?project=own",
+	}
+
+	entries := append([]string{
+		"/1.0/network-address-sets/set473?project=lim",
+		"/1.0/network-zones/zone473.example?project=lim",
+	}, own...)
+
+	r := issue473TLSRequest(s.T(), s.d, http.MethodGet, "/1.0/projects/own", nil, []string{"own"}, true)
+	s.Equal(own, project.FilterUsedBy(s.d.authorizer, r, entries))
+}
+
 func (s *issue473AuthorizationSuite) TestNetworkVisibility() {
 	issue473Projects(s.T(), s.d)
 	for _, tc := range []struct {

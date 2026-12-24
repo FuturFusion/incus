@@ -217,8 +217,10 @@ func projectsGet(d *Daemon, r *http.Request) response.Response {
 
 	filtered := make([]api.Project, 0, len(loaded))
 	for _, apiProject := range loaded {
-		// Only show what the caller can view.
-		apiProject.UsedBy = projecthelpers.FilterUsedBy(s.Authorizer, r, apiProject.UsedBy)
+		// Only show what the caller can view, a list of URLs doesn't need the check of every entry.
+		if recursion || (clauses != nil && len(clauses.Clauses) > 0) {
+			apiProject.UsedBy = projecthelpers.FilterUsedBy(s.Authorizer, r, apiProject.UsedBy)
+		}
 
 		if clauses != nil && len(clauses.Clauses) > 0 {
 			match, err := filter.Match(apiProject, *clauses)
@@ -1623,7 +1625,6 @@ func projectStateGet(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponse(true, &projectState)
 }
 
-// Check if a project is empty.
 // projectIsEmpty returns whether nothing but its default profile is left in the project, optionally ignoring its network address sets.
 func projectIsEmpty(ctx context.Context, project *cluster.Project, tx *db.ClusterTx, ignoreAddressSets bool) (bool, error) {
 	usedBy, err := projectUsedBy(ctx, tx, project)
