@@ -76,7 +76,7 @@ func backupDecompress(decomArgs []string, tarFile *os.File, budget int64) error 
 		chCopy <- err
 	}()
 
-	err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, pipeWriter)
+	err = archive.ExtractWithFdsToPath(decomArgs[0], decomArgs[1:], nil, nil, pipeWriter, tarFile.Name())
 	_ = pipeWriter.Close()
 
 	copyErr := <-chCopy
@@ -188,13 +188,13 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
 		}
 
+		reverter.Add(func() { _ = os.Remove(target) })
+
 		// Hold the stored backup to the project's disk budget.
 		tarFileWriter, err = backupQuotaWriter(s, sourceInst.Project().Name, tarFileWriter)
 		if err != nil {
 			return err
 		}
-
-		reverter.Add(func() { _ = os.Remove(target) })
 	} else {
 		tarFileWriter = writer
 	}
@@ -577,13 +577,13 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 			return fmt.Errorf("Error opening backup file for writing %q: %w", target, err)
 		}
 
+		reverter.Add(func() { _ = os.Remove(target) })
+
 		// Hold the stored backup to the project's disk budget.
 		fileWriter, err = backupQuotaWriter(s, projectName, fileWriter)
 		if err != nil {
 			return err
 		}
-
-		reverter.Add(func() { _ = os.Remove(target) })
 	} else {
 		fileWriter = writer
 	}
@@ -865,13 +865,13 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
 		}
 
+		reverter.Add(func() { _ = os.Remove(target) })
+
 		// Hold the stored backup to the project's disk budget.
 		tarFileWriter, err = backupQuotaWriter(s, projectName, tarFileWriter)
 		if err != nil {
 			return err
 		}
-
-		reverter.Add(func() { _ = os.Remove(target) })
 	} else {
 		tarFileWriter = writer
 	}

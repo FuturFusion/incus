@@ -39,8 +39,11 @@ func (nwc *nullWriteCloser) Close() error {
 //
 // This uses RunWrapper if set.
 func ExtractWithFds(cmdName string, args []string, allowedCmds []string, stdin io.ReadCloser, output *os.File) error {
-	// Needed for RunWrapper.
-	outputPath := output.Name()
+	return ExtractWithFdsToPath(cmdName, args, allowedCmds, stdin, output, output.Name())
+}
+
+// ExtractWithFdsToPath is like ExtractWithFds for an output without a path of its own, such as a pipe to a writer of outputPath.
+func ExtractWithFdsToPath(cmdName string, args []string, allowedCmds []string, stdin io.ReadCloser, output *os.File, outputPath string) error {
 	allowedCmds = append(allowedCmds, cmdName)
 
 	// Setup the command.
