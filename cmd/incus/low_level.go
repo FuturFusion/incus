@@ -162,7 +162,7 @@ func (c *cmdLowLevelRepair) command() *cobra.Command {
 		`Run a low-level repair action on an instance.
 
 Supported actions:
-  discard-bitmaps          Discard the dirty bitmaps of a stopped virtual machine, making its next incremental backup a full one
+  discard-bitmaps          Discard the dirty bitmaps kept outside of the raw disks of a stopped virtual machine (not those inside QCOW2 disks), making its next incremental backup a full one
   rebuild-config-volume    Rebuild the config volume of a stopped QCOW2 backed virtual machine
   rebuild-nvram            Rebuild the virtual machine's UEFI NVRAM`,
 	))

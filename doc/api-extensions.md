@@ -3669,5 +3669,6 @@ See {ref}`authorization-sensitive-config`.
 ## `instances_debug_repair_discard_bitmaps`
 
 Adds `discard-bitmaps` as an instance repair action (`POST /1.0/instances/{name}/debug/repair`).
-It discards the dirty bitmaps saved for the disks of a stopped virtual machine, for use when they keep it from starting.
+It discards the dirty bitmaps saved for the raw disks of a stopped virtual machine, for use when they keep it from starting.
+Bitmaps stored inside QCOW2 disks are left unchanged.
 The incremental backup state is lost, so the next backup of the instance has to be a full one.
