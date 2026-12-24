@@ -62,6 +62,11 @@ func issue678Driver(t *testing.T) *btrfs {
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "chattr"), []byte("#!/bin/sh\nexit 0\n"), 0o700))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	// The fake keeps its subvolumes as plain directories.
+	subvolumeInode := btrfsSubvolumeInode
+	btrfsSubvolumeInode = func(uint64) bool { return true }
+	t.Cleanup(func() { btrfsSubvolumeInode = subvolumeInode })
+
 	d := &btrfs{}
 	d.name = "pool"
 	d.config = map[string]string{}

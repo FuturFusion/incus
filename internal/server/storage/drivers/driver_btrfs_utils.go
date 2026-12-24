@@ -113,6 +113,11 @@ func (d *btrfs) hasSubvolumes(path string) (bool, error) {
 	return stdout.Len() > 0, nil
 }
 
+// btrfsSubvolumeInode checks if an inode number is that of a subvolume (BTRFS_FIRST_FREE_OBJECTID), a variable for the tests.
+var btrfsSubvolumeInode = func(ino uint64) bool {
+	return ino == 256
+}
+
 // isSubvolumeBeneath checks that subPath is a subvolume reached from rootPath without following any symlink.
 func (d *btrfs) isSubvolumeBeneath(rootPath string, subPath string) bool {
 	rootFd, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -138,8 +143,7 @@ func (d *btrfs) isSubvolumeBeneath(rootPath string, subPath string) bool {
 		return false
 	}
 
-	// Check if BTRFS_FIRST_FREE_OBJECTID is the inode number.
-	return stat.Ino == 256
+	return btrfsSubvolumeInode(stat.Ino)
 }
 
 func (d *btrfs) getSubvolumes(path string) ([]string, error) {
