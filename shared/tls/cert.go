@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/lxc/incus/v7/shared/api"
@@ -84,29 +85,16 @@ func KeyPairAndCA(dir, prefix string, kind CertKind, addHosts bool) (*CertInfo, 
 		}
 	}
 
-	crlFilename := filepath.Join(dir, "ca.crl")
-	var crl *x509.RevocationList
-	if util.PathExists(crlFilename) {
-		data, err := os.ReadFile(crlFilename)
-		if err != nil {
-			return nil, err
-		}
-
-		pemData, _ := pem.Decode(data)
-		if pemData == nil {
-			return nil, errors.New("Invalid revocation list")
-		}
-
-		crl, err = x509.ParseRevocationList(pemData.Bytes)
-		if err != nil {
-			return nil, err
-		}
+	crlFile := &crlFile{path: filepath.Join(dir, "ca.crl")}
+	err = crlFile.load()
+	if err != nil {
+		return nil, err
 	}
 
 	info := &CertInfo{
 		keypair: keypair,
 		ca:      ca,
-		crl:     crl,
+		crlFile: crlFile,
 	}
 
 	return info, nil
@@ -124,6 +112,64 @@ func KeyPairFromRaw(certificate []byte, key []byte) (*CertInfo, error) {
 	}, nil
 }
 
+// crlFile holds a revocation list which follows the changes of its file.
+type crlFile struct {
+	path string
+
+	mu      sync.Mutex
+	list    *x509.RevocationList
+	modTime time.Time
+	size    int64
+}
+
+// load reads the revocation list if its file changed. The current list stays on errors or if the file is gone.
+func (c *crlFile) load() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	info, err := os.Stat(c.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if c.list != nil && info.ModTime().Equal(c.modTime) && info.Size() == c.size {
+		return nil
+	}
+
+	data, err := os.ReadFile(c.path)
+	if err != nil {
+		return err
+	}
+
+	pemData, _ := pem.Decode(data)
+	if pemData == nil {
+		return errors.New("Invalid revocation list")
+	}
+
+	list, err := x509.ParseRevocationList(pemData.Bytes)
+	if err != nil {
+		return err
+	}
+
+	c.list = list
+	c.modTime = info.ModTime()
+	c.size = info.Size()
+
+	return nil
+}
+
+// current returns the last valid revocation list.
+func (c *crlFile) current() *x509.RevocationList {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.list
+}
+
 // CertInfo captures TLS certificate information about a certain public/private
 // keypair and an optional CA certificate and CRL.
 //
@@ -134,6 +180,7 @@ type CertInfo struct {
 	keypair tls.Certificate
 	ca      *x509.Certificate
 	crl     *x509.RevocationList
+	crlFile *crlFile
 }
 
 // KeyPair returns the public/private key pair.
@@ -200,9 +247,16 @@ func (c *CertInfo) Fingerprint() string {
 	return fingerprint
 }
 
-// CRL returns the certificate revocation list.
+// CRL returns the certificate revocation list, reading it again if its file was replaced.
 func (c *CertInfo) CRL() *x509.RevocationList {
-	return c.crl
+	if c.crlFile == nil {
+		return c.crl
+	}
+
+	// An unreadable new file must not stop the use of the current list.
+	_ = c.crlFile.load()
+
+	return c.crlFile.current()
 }
 
 // CertKind defines the kind of certificate to generate from scratch in

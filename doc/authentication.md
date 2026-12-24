@@ -150,6 +150,7 @@ Alternatively, you can set {config:option}`server-core:core.trust_ca_certificate
 Such certificates don't need to be added to the trust store and get full access to the server, unless they are added to the trust store as restricted certificates.
 Certificates listed in a `ca.crl` file placed in the server's configuration directory are rejected.
 If that revocation list is outside of its validity period, all certificates relying on the CA are rejected until it is replaced.
+A replaced file is used at once, without restarting the server. In a cluster, replace it on every member.
 
 ```{caution}
 Only enable `core.trust_ca_certificates` with a CA dedicated to Incus, as anyone holding a certificate issued by that CA can then administer the server.
