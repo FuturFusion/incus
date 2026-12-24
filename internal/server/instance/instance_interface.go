@@ -232,6 +232,7 @@ type VM interface {
 	ConsoleLog() (string, error)
 	ConsoleScreenshot(screenshotFile *os.File) error
 	DumpGuestMemory(w *os.File, format string) error
+	GuestNetworkState() (map[string]api.InstanceStateNetwork, error)
 	GetNVRAM() (*uefi.Store, error)
 	SetNVRAM(store *uefi.Store) error
 	ResetNVRAM() error

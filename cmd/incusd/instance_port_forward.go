@@ -125,13 +125,26 @@ func instancePortForwardHandler(d *Daemon, r *http.Request) response.Response {
 
 	// The entitlement covers the instance, not whatever it can route to.
 	if !address.IsLoopback() {
-		state, err := inst.RenderState()
-		if err != nil {
-			return response.SmartError(err)
+		var networks map[string]api.InstanceStateNetwork
+
+		vm, isVM := inst.(instance.VM)
+		if isVM {
+			// The state only has the guest's own addresses if the agent is used for metrics, a forward needs it anyway.
+			networks, err = vm.GuestNetworkState()
+			if err != nil {
+				return response.SmartError(fmt.Errorf("Failed getting the addresses of the instance: %w", err))
+			}
+		} else {
+			state, err := inst.RenderState()
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			networks = state.Network
 		}
 
 		found := false
-		for _, network := range state.Network {
+		for _, network := range networks {
 			for _, entry := range network.Addresses {
 				if net.ParseIP(entry.Address).Equal(address) {
 					found = true

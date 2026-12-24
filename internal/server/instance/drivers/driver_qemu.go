@@ -14644,6 +14644,16 @@ func (d *qemu) FileSFTP() (*sftp.Client, error) {
 	return client, nil
 }
 
+// GuestNetworkState returns the network state as reported by the agent, even if it isn't used for metrics.
+func (d *qemu) GuestNetworkState() (map[string]api.InstanceStateNetwork, error) {
+	status, err := d.agentGetState()
+	if err != nil {
+		return nil, err
+	}
+
+	return status.Network, nil
+}
+
 // PortForwardConn connects to the given address and TCP port inside of the instance through the agent.
 func (d *qemu) PortForwardConn(address string, port int) (net.Conn, error) {
 	// VMs, unlike containers, cannot forward connections if not running and using the agent.
