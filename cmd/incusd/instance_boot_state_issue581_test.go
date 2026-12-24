@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/lxc/incus/v7/internal/server/db"
-	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
@@ -224,29 +223,31 @@ func (s *issue581BootStateSuite) TestFailedDeviceChange() {
 	s.JSONEq(issue581BootState(6), stored.LocalConfig()[issue581Key])
 }
 
-// TestEject checks that a disk ejected by the guest records the addresses of the others.
+// TestEject checks that a disk ejected by the guest records the addresses of the others, and is recorded as detached.
 func (s *issue581BootStateSuite) TestEject() {
 	inst := s.createVM("v1", issue581BootState(4), false)
+	devices := inst.LocalDevices().Clone()
+	devices["cd"] = deviceConfig.Device{"type": "disk", "source": "agent:config"}
+	s.Req.NoError(s.update(inst, maps.Clone(inst.LocalConfig()), devices, true))
+
+	s.run(s.load("v1"), true, 5)
+	s.Req.Eventually(func() bool { return s.load("v1").LocalConfig()[issue581Key] != issue581BootState(4) }, 10*time.Second, 10*time.Millisecond)
+	config := s.load("v1").LocalConfig()
+	s.JSONEq(issue581BootState(5), config[issue581Key])
+	s.Equal("true", config["volatile.vm.needs_reset"])
+
+	// Live migration refuses a disk of the host, so that one has no addresses to record.
 	imagePath := filepath.Join(s.T().TempDir(), "cd.iso")
 	s.Req.NoError(os.WriteFile(imagePath, make([]byte, 2048), 0o600))
+	inst = s.createVM("v2", issue581BootState(4), false)
+	config = maps.Clone(inst.LocalConfig())
+	delete(config, "migration.stateful")
+	devices = inst.LocalDevices().Clone()
+	devices["cd"] = deviceConfig.Device{"type": "disk", "source": imagePath}
+	s.Req.NoError(s.update(inst, config, devices, true))
 
-	// An update refuses such a disk with live migration, and the pool of the tests isn't shared.
-	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-		devices, err := dbCluster.GetInstanceDevices(ctx, tx.Tx(), inst.ID())
-		if err != nil {
-			return err
-		}
-
-		devices["cd"] = dbCluster.Device{Name: "cd", Type: dbCluster.TypeDisk, Config: map[string]string{"source": imagePath}}
-
-		return dbCluster.UpdateInstanceDevices(ctx, tx.Tx(), int64(inst.ID()), devices)
-	})
-	s.Req.NoError(err)
-	inst = s.load("v1")
-
-	s.run(inst, true, 5)
-	s.Req.Eventually(func() bool { return s.load("v1").LocalDevices()["cd"]["attached"] == "false" }, 10*time.Second, 10*time.Millisecond)
-	s.JSONEq(issue581BootState(5), s.load("v1").LocalConfig()[issue581Key])
+	s.run(s.load("v2"), true, 5)
+	s.Req.Eventually(func() bool { return s.load("v2").LocalDevices()["cd"]["attached"] == "false" }, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestUpdateBootState checks which updates can change the boot state.

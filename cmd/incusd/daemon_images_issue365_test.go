@@ -69,6 +69,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 	}{
 		{name: "no-server"},
 		{name: "server-secret-private", secret: "issue365-secret"},
+		{name: "server-secret-refused", secret: "issue365-wrong"},
 		{name: "no-server-prefix", prefix: true},
 		{name: "holder-missing-file", missingFile: true},
 		{name: "prefer-cached", preferCached: true},
@@ -135,6 +136,19 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 		}
 
 		fingerprint, isExport := strings.CutSuffix(rest, "/export")
+		if r.URL.Query().Get("secret") == "issue365-secret" {
+			if !isExport {
+				_ = response.SyncResponse(true, api.Image{Architecture: architecture, Fingerprint: fingerprint, Filename: "image.tar", Type: "container"}).Render(w)
+				return
+			}
+
+			exports <- fingerprint + "?secret"
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", `attachment; filename="image.tar"`)
+			_, _ = w.Write(files[fingerprint])
+			return
+		}
+
 		if !isExport {
 			_ = response.NotFound(fmt.Errorf("unknown image path %q", rest)).Render(w)
 			return
@@ -295,7 +309,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			require.NotPanics(func() {
 				info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 			})
-			if tt.secret != "" {
+			if tt.name == "server-secret-refused" {
 				// The secret proves nothing until the source describes the image, so the other project's copy isn't handed out.
 				require.Empty(exports)
 				require.ErrorContains(downloadErr, "unknown image path")
@@ -303,7 +317,12 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			}
 
 			require.Len(exports, 1, "%v", downloadErr)
-			require.Equal(expectedFingerprint+"?project="+targetProject, <-exports)
+			if tt.secret != "" {
+				require.Equal(expectedFingerprint+"?secret", <-exports)
+			} else {
+				require.Equal(expectedFingerprint+"?project="+targetProject, <-exports)
+			}
+
 			if tt.missingFile {
 				require.Error(downloadErr)
 				require.Contains(downloadErr.Error(), "Failed transferring image")
@@ -314,7 +333,10 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			require.NotNil(info)
 			require.True(created)
 			require.Equal(expectedFingerprint, info.Fingerprint)
-			require.Equal(targetProject, info.Project)
+			if tt.secret == "" {
+				require.Equal(targetProject, info.Project)
+			}
+
 			body, err := os.ReadFile(filepath.Join(imageDir, expectedFingerprint))
 			require.NoError(err)
 			require.Equal(expectedBody, body)
