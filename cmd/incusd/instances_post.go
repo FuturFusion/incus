@@ -944,7 +944,7 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	return operations.OperationResponse(op)
 }
 
-// checkCopiedVolumesAccess checks that the caller may create the dependent volumes that a copy brings along.
+// checkCopiedVolumesAccess checks that the caller may create the dependent volumes that a copy or move brings along.
 // It returns the other devices, whose volumes already exist and need the access of any attached volume.
 func checkCopiedVolumesAccess(s *state.State, r *http.Request, projectName string, devices map[string]map[string]string) (map[string]map[string]string, error) {
 	existing := make(map[string]map[string]string, len(devices))

@@ -265,6 +265,14 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		curDevices = nil
 	}
 
+	// A move to another pool or project creates the dependent volumes itself.
+	if req.Pool != "" || req.Project != "" {
+		attachedDevices, err = checkCopiedVolumesAccess(s, r, instProject, attachedDevices)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	err = checkAttachedAccess(s, r, instProject, attachedProfiles, curProfiles, attachedDevices, curDevices)
 	if err != nil {
 		return response.SmartError(err)
