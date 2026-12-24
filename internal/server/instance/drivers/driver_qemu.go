@@ -10034,7 +10034,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 		// Updates made by the daemon itself, such as a restore or the return from an evacuation, have to go on.
 		if userRequested {
 			req := api.InstancePut{Config: d.localConfig, Devices: d.localDevices.CloneNative(), Profiles: profileNames}
-			err = project.AllowInstanceUpdateInPlace(tx, d.project.Name, d.name, req, d.localConfig)
+			err = project.CheckInstanceUpdateLimits(tx, d.project.Name, d.name, req)
 			if err != nil {
 				return err
 			}
