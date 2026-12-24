@@ -794,6 +794,12 @@ func (d *qemu) migrationTakeOverConfig() error {
 		return fmt.Errorf("Failed making config volume writable: %w", err)
 	}
 
+	// The metadata images are used from their local copies by now.
+	err = os.RemoveAll(d.imageMetadataDir())
+	if err != nil {
+		d.logger.Warn("Failed removing saved metadata images", logger.Ctx{"err": err})
+	}
+
 	// Write what was held back during the migration.
 	err = mirror.Resume(d.RunPath())
 	if err != nil {
@@ -2896,7 +2902,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		}
 
 		// Generate new NVRAM if missing, or if requested by the user or if the NVRAM file is of an invalid format (needs to be a valid symlink).
-		if util.IsTrue(d.localConfig["volatile.apply_nvram"]) || fi == nil || fi.Mode()&os.ModeSymlink != os.ModeSymlink || dangling {
+		if d.needsNvramSetup(fi, dangling) {
 			err = d.setupNvram()
 			if err != nil {
 				op.Done(err)
@@ -3989,6 +3995,16 @@ func (d *qemu) selectedFirmware() (*edk2.FirmwarePair, error) {
 	}
 
 	return nil, fmt.Errorf("Unable to locate matching firmware: %+v", firmwares)
+}
+
+// needsNvramSetup returns whether a start generates new UEFI variables, given what is at the NVRAM path.
+func (d *qemu) needsNvramSetup(fi os.FileInfo, dangling bool) bool {
+	// The guest brings its NVRAM along on the source's volume, requested new variables wait for the next full start.
+	if d.migrationSharedConfig {
+		return false
+	}
+
+	return util.IsTrue(d.localConfig["volatile.apply_nvram"]) || fi == nil || fi.Mode()&os.ModeSymlink != os.ModeSymlink || dangling
 }
 
 func (d *qemu) setupNvram() error {
@@ -6998,8 +7014,9 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 			return "", "", fmt.Errorf("Failed loading metadata image %q: %w", savedPath, err)
 		}
 
+		// The source's volume stays read-only until the hand-over, which removes the saved images.
 		err = os.Remove(savedPath)
-		if err != nil {
+		if err != nil && (!d.migrationSharedConfig || !errors.Is(err, unix.EROFS)) {
 			return "", "", fmt.Errorf("Failed removing saved metadata image %q: %w", savedPath, err)
 		}
 	} else {
