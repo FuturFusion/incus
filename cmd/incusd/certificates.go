@@ -298,8 +298,12 @@ func updateCertificateCache(d *Daemon) {
 }
 
 // certificateCacheProjectRemoved reloads the trust cache everywhere after a project name was deleted or renamed.
-func certificateCacheProjectRemoved(ctx context.Context, s *state.State, projectName string) error {
-	var stale *api.Certificate
+func certificateCacheProjectRemoved(ctx context.Context, s *state.State) error {
+	// The cached project lists are what matter, the database link is already gone.
+	s.UpdateCertificateCache()
+
+	// The database no longer tells which certificates had the project, and any of them makes the others reload everything.
+	var restricted *api.Certificate
 
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		dbCerts, err := dbCluster.GetCertificates(ctx, tx.Tx())
@@ -308,14 +312,10 @@ func certificateCacheProjectRemoved(ctx context.Context, s *state.State, project
 		}
 
 		for _, dbCert := range dbCerts {
-			cert, err := dbCert.ToAPI(ctx, tx.Tx())
-			if err != nil {
-				return err
-			}
+			if dbCert.Restricted {
+				restricted, err = dbCert.ToAPI(ctx, tx.Tx())
 
-			if slices.Contains(cert.Projects, projectName) {
-				stale = cert
-				return nil
+				return err
 			}
 		}
 
@@ -325,10 +325,7 @@ func certificateCacheProjectRemoved(ctx context.Context, s *state.State, project
 		return err
 	}
 
-	// The cached project lists are what matter, the database link is already gone.
-	s.UpdateCertificateCache()
-
-	if stale == nil {
+	if restricted == nil {
 		return nil
 	}
 
@@ -339,7 +336,7 @@ func certificateCacheProjectRemoved(ctx context.Context, s *state.State, project
 	}
 
 	return notifier(func(client incus.InstanceServer) error {
-		return client.UpdateCertificate(stale.Fingerprint, stale.Writable(), "")
+		return client.UpdateCertificate(restricted.Fingerprint, restricted.Writable(), "")
 	})
 }
 

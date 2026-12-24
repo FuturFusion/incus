@@ -1032,9 +1032,9 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 		projectUpdateShares(s.ShutdownCtx, s, req.Name, nil, projectConfig)
 
 		// Restricted certificates are cached by project name.
-		err = certificateCacheProjectRemoved(s.ShutdownCtx, s, name)
+		err = certificateCacheProjectRemoved(s.ShutdownCtx, s)
 		if err != nil {
-			return err
+			logger.Error("Failed to reload the trust cache after renaming project", logger.Ctx{"name": name, "new_name": req.Name, "err": err})
 		}
 
 		requestor := request.CreateRequestor(r)
@@ -1439,9 +1439,9 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 	projectUpdateShares(r.Context(), s, name, projectConfig, nil)
 
 	// Restricted certificates are cached by project name.
-	err = certificateCacheProjectRemoved(r.Context(), s, name)
+	err = certificateCacheProjectRemoved(r.Context(), s)
 	if err != nil {
-		return response.SmartError(err)
+		logger.Error("Failed to reload the trust cache after deleting project", logger.Ctx{"name": name, "err": err})
 	}
 
 	requestor := request.CreateRequestor(r)
