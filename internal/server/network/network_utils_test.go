@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus/v7/internal/iprange"
 )
@@ -179,4 +182,17 @@ func Example_complementRanges() {
 	// Range1: 10.1.1.11-10.1.1.254
 	// Range2: 10.1.1.1-10.1.1.9, 10.1.1.101-10.1.1.199, 10.1.1.231-10.1.1.254
 	// Range3: 10.1.1.1-10.1.1.9, 10.1.1.26-10.1.1.254
+}
+
+// TestIPInPointerRanges checks that every range counts, not only the first one.
+func TestIPInPointerRanges(t *testing.T) {
+	ranges, err := parseIPRanges("10.0.0.10-10.0.0.20,10.0.0.50-10.0.0.60")
+	require.NoError(t, err)
+
+	for ip, want := range map[string]bool{"10.0.0.9": false, "10.0.0.10": true, "10.0.0.30": false, "10.0.0.55": true, "10.0.0.61": false} {
+		require.Equal(t, want, ipInPointerRanges(net.ParseIP(ip), ranges), ip)
+	}
+
+	require.False(t, ipInPointerRanges(net.ParseIP("10.0.0.55"), nil))
+	require.True(t, ipInPointerRanges(net.ParseIP("10.0.0.55"), append([]*iprange.Range{nil}, ranges...)))
 }

@@ -1767,7 +1767,9 @@ func ipInPointerRanges(ipAddr net.IP, ipRanges []*iprange.Range) bool {
 			continue
 		}
 
-		return r.ContainsIP(ipAddr)
+		if r.ContainsIP(ipAddr) {
+			return true
+		}
 	}
 
 	return false

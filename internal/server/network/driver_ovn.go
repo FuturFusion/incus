@@ -342,6 +342,13 @@ func (n *ovn) projectRestrictedSubnets(p *api.Project, uplinkNetworkName string)
 	return projectRestrictedSubnets, nil
 }
 
+// isLocallyCreated returns whether this member has finished creating the network (also true before it gets started).
+func (n *ovn) isLocallyCreated() bool {
+	node, found := n.nodes[n.state.DB.Cluster.GetNodeID()]
+
+	return found && db.NetworkStateToAPIStatus(node.State) == api.NetworkStatusCreated
+}
+
 // validateExternalSubnet checks the supplied ipNet is allowed within the uplink routes and project
 // restricted subnets. If projectRestrictedSubnets is nil, then it is not checked as this indicates project has
 // no restrictions. Whereas if uplinkRoutes is nil/empty then this will always return an error.
@@ -1085,7 +1092,7 @@ func (n *ovn) Validate(config map[string]string, clientType request.ClientType) 
 		}
 
 		// Skip if unchanged on a network this member has already created.
-		if config[key] == n.config[key] && n.LocalStatus() == api.NetworkStatusCreated {
+		if config[key] == n.config[key] && n.isLocallyCreated() {
 			continue
 		}
 
