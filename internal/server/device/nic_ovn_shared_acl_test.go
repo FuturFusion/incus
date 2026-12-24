@@ -44,6 +44,9 @@ type ovnSharedACLInstance struct {
 	project api.Project
 	uuid    string
 	devices deviceConfig.Devices
+
+	// hostName replaces the interface that all NICs of the instance have on the host.
+	hostName string
 }
 
 func (i *ovnSharedACLInstance) ID() int { return i.id }
@@ -55,7 +58,17 @@ func (i *ovnSharedACLInstance) Project() api.Project { return i.project }
 func (i *ovnSharedACLInstance) Type() instancetype.Type { return instancetype.Container }
 
 func (i *ovnSharedACLInstance) LocalConfig() map[string]string {
-	return map[string]string{"volatile.uuid": i.uuid}
+	hostName := i.hostName
+	if hostName == "" {
+		hostName = "lo"
+	}
+
+	config := map[string]string{"volatile.uuid": i.uuid}
+	for name := range i.devices {
+		config[fmt.Sprintf("volatile.%s.host_name", name)] = hostName
+	}
+
+	return config
 }
 
 func (i *ovnSharedACLInstance) ExpandedConfig() map[string]string { return map[string]string{} }

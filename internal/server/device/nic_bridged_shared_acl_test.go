@@ -231,6 +231,23 @@ func TestBridgedSharedNetworkACLUsage(t *testing.T) {
 		require.Empty(t, record.rules)
 	})
 
+	// An instance can remove its own interface, that must not block the update for the others.
+	t.Run("missing-host-interface", func(t *testing.T) {
+		f, record := bridgedSharedACLSetup(t)
+		f.instances["tenant/t1"].hostName = "gone0"
+		entry, err := acl.LoadByName(f.s, "tenant", "acl-t")
+		require.NoError(t, err)
+		rule := bridgedSharedACLRule("2324")
+		put := entry.Info().NetworkACLPut
+		put.Ingress = append(slices.Clone(put.Ingress), rule)
+		require.NoError(t, entry.Update(&put, request.ClientTypeNormal))
+
+		stored, err := acl.LoadByName(f.s, "tenant", "acl-t")
+		require.NoError(t, err)
+		require.Contains(t, stored.Info().Ingress, rule)
+		require.Empty(t, record.reloads)
+	})
+
 	for _, usage := range []string{"instance", "profile"} {
 		t.Run("unsupported-action-refused/"+usage, func(t *testing.T) {
 			f, _ := bridgedSharedACLSetup(t)
