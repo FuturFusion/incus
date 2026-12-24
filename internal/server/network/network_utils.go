@@ -1269,7 +1269,13 @@ func VLANInterfaceCreate(parent string, vlanDevice string, vlanID string, gvrp b
 			return false, fmt.Errorf("Failed to get link info for %q: %w", vlanDevice, err)
 		}
 
-		if linkInfo.Kind != "vlan" || linkInfo.Parent != parent || strconv.Itoa(linkInfo.VlanID) != vlanID {
+		// The configured ID may have leading zeros.
+		id, err := strconv.Atoi(vlanID)
+		if err != nil {
+			return false, fmt.Errorf("Invalid VLAN ID %q: %w", vlanID, err)
+		}
+
+		if linkInfo.Kind != "vlan" || linkInfo.Parent != parent || linkInfo.VlanID != id {
 			return false, fmt.Errorf("Interface %q isn't VLAN %q on %q", vlanDevice, vlanID, parent)
 		}
 
