@@ -36,7 +36,7 @@ func (s *issue509Suite) fake() *issue465Authorizer {
 	s.Require().NoError(err)
 
 	fake := &issue465Authorizer{Authorizer: allow}
-	s.Require().NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue509"}, map[string]auth.Authorizer{"issue509": fake}))
+	s.Require().NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue509"}, map[string]auth.Authorizer{"issue509": fake}, false))
 	return fake
 }
 
@@ -126,7 +126,7 @@ func (s *issue509Suite) TestFilesTarget() {
 
 	fake := s.fake()
 	defer func() {
-		s.Require().NoError(s.d.authorizer.Configure(nil, nil))
+		s.Require().NoError(s.d.authorizer.Configure(nil, nil, false))
 	}()
 
 	poolID, member := s.fixture()
@@ -206,7 +206,7 @@ func (s *issue509Suite) TestBucketLocation() {
 
 	fake := s.fake()
 	defer func() {
-		s.Require().NoError(s.d.authorizer.Configure(nil, nil))
+		s.Require().NoError(s.d.authorizer.Configure(nil, nil, false))
 	}()
 
 	dirID, member := s.fixture()

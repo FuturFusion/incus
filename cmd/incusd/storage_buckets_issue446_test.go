@@ -77,8 +77,8 @@ func (s *issue446BucketSuite) setup() *issue446HandlerRecorder {
 	s.Require().NoError(err)
 
 	rec := &issue446HandlerRecorder{Authorizer: allow}
-	s.Require().NoError(s.d.authorizer.Configure(map[string]string{"unix": "issue446"}, map[string]auth.Authorizer{"issue446": rec}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Require().NoError(s.d.authorizer.Configure(map[string]string{"unix": "issue446"}, map[string]auth.Authorizer{"issue446": rec}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	ctx := context.Background()
 	st := s.d.State()

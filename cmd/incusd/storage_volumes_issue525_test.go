@@ -128,8 +128,8 @@ func (s *issue525Suite) setupGate() *issue525Gate {
 	s.Req.NoError(err)
 
 	gate := &issue525Gate{Authorizer: allow}
-	s.Req.NoError(s.d.authorizer.Configure(nil, map[string]auth.Authorizer{"issue525": gate}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Req.NoError(s.d.authorizer.Configure(nil, map[string]auth.Authorizer{"issue525": gate}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	return gate
 }

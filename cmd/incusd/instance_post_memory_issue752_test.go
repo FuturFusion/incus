@@ -172,7 +172,7 @@ func (s *instanceMoveTestSuite) TestIssue752MoveMemory() {
 	defer func() {
 		s.d.endpoints, s.d.serverCertInt, instance.Load = oldEndpoints, oldCert, oldLoad
 		s.d.serverClustered = false
-		_ = s.d.authorizer.Configure(nil, nil)
+		_ = s.d.authorizer.Configure(nil, nil, false)
 	}()
 
 	s.d.endpoints = &endpoints.Endpoints{}
@@ -262,7 +262,7 @@ func (s *instanceMoveTestSuite) TestIssue752MoveMemory() {
 				routes["unix"] = "issue752"
 			}
 
-			require.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue752": &issue752Authorizer{allow}}))
+			require.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue752": &issue752Authorizer{allow}}, false))
 
 			limit := tc.limit
 			if limit == "" && !strings.HasPrefix(tc.name, "no-limits") {

@@ -106,8 +106,8 @@ func (s *issue376Suite) setup(clustered bool) *issue376Recorder {
 	s.Req.NoError(err)
 
 	rec := &issue376Recorder{Authorizer: allow}
-	s.Req.NoError(s.d.authorizer.Configure(map[string]string{"unix": "issue376"}, map[string]auth.Authorizer{"issue376": rec}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Req.NoError(s.d.authorizer.Configure(map[string]string{"unix": "issue376"}, map[string]auth.Authorizer{"issue376": rec}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	s.d.serverClustered = clustered
 	s.T().Cleanup(func() { s.d.serverClustered = false })

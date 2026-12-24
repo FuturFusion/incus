@@ -37,8 +37,8 @@ func (s *issue474Suite) fake() *issue465Authorizer {
 	s.Req.NoError(err)
 
 	fake := &issue465Authorizer{Authorizer: allow}
-	s.Req.NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue474"}, map[string]auth.Authorizer{"issue474": fake}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Req.NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue474"}, map[string]auth.Authorizer{"issue474": fake}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	return fake
 }

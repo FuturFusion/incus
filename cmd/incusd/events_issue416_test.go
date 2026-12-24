@@ -117,7 +117,7 @@ func issue416Router(t *testing.T, fake *issue416FGA, restricted ...[]string) (*a
 
 	router, err := auth.NewRouter(context.Background(), logger.Log, cache)
 	require.NoError(t, err)
-	require.NoError(t, router.Configure(map[string]string{"oidc": "issue416fga"}, map[string]auth.Authorizer{"issue416fga": fake}))
+	require.NoError(t, router.Configure(map[string]string{"oidc": "issue416fga"}, map[string]auth.Authorizer{"issue416fga": fake}, false))
 
 	return router, identities
 }

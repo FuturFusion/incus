@@ -314,7 +314,7 @@ func TestClusterForwardedRequestorIssue415(t *testing.T) {
 	}
 
 	for _, route := range routes {
-		require.NoError(t, m.d.authorizer.Configure(route.routes, nil))
+		require.NoError(t, m.d.authorizer.Configure(route.routes, nil, false))
 
 		for _, tt := range tests {
 			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
@@ -341,7 +341,7 @@ func TestClusterForwardedRequestorIssue415(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, m.d.authorizer.Configure(map[string]string{}, nil))
+	require.NoError(t, m.d.authorizer.Configure(map[string]string{}, nil, false))
 }
 
 // TestClusterForwardedHeadersIssue415 checks exactly which requestor headers a member sends for each kind of request.

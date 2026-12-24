@@ -161,8 +161,8 @@ func (s *issue465Suite) fake(classes ...string) *issue465Authorizer {
 		routes[class] = "issue465"
 	}
 
-	s.Req.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue465": fake}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Req.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue465": fake}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	return fake
 }
@@ -402,11 +402,11 @@ func (s *issue465Suite) TestSourceAccess() {
 	s.Run("cluster-volume-pull-scriptlet-failure", func() {
 		scriptlet, err := auth.LoadAuthorizer(context.Background(), auth.DriverScriptlet, logger.Log, nil)
 		s.Req.NoError(err)
-		s.Req.NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue465-scriptlet"}, map[string]auth.Authorizer{"issue465-scriptlet": scriptlet}))
+		s.Req.NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue465-scriptlet"}, map[string]auth.Authorizer{"issue465-scriptlet": scriptlet}, false))
 		s.Req.NoError(scriptletLoad.AuthorizationSet("def authorize(details, object, entitlement):\n    if entitlement == \"can_edit\":\n        fail(\"issue465 scriptlet failure\")\n\n    return entitlement == \"can_view\"\n"))
 		defer func() {
 			_ = scriptletLoad.AuthorizationSet("")
-			_ = s.d.authorizer.Configure(map[string]string{"oidc": "issue465"}, map[string]auth.Authorizer{"issue465": fake})
+			_ = s.d.authorizer.Configure(map[string]string{"oidc": "issue465"}, map[string]auth.Authorizer{"issue465": fake}, false)
 		}()
 
 		r := s.accessRequest(volumeURL+"?project=default", io.NopCloser(bytes.NewReader(pull)), true, "alice", volumeVars)
@@ -695,7 +695,7 @@ func (s *issue465Suite) TestSourceAccessTLS() {
 
 	// The default TLS authorization.
 	fake = nil
-	s.Req.NoError(s.d.authorizer.Configure(nil, nil))
+	s.Req.NoError(s.d.authorizer.Configure(nil, nil, false))
 	run([]tlsCase{
 		{name: "member-unrestricted-rename", client: member, path: volumePath, project: api.ProjectDefaultName, body: rename, user: clientCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},
 		{name: "member-restricted-pull", client: member, path: volumePath, project: api.ProjectDefaultName, body: pull, user: defaultCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},

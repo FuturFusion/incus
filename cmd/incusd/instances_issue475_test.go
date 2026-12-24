@@ -160,8 +160,8 @@ func (s *issue475Suite) fake(classes ...string) *issue475Authorizer {
 		routes[class] = "issue475"
 	}
 
-	s.Req.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue475": fake}))
-	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil) })
+	s.Req.NoError(s.d.authorizer.Configure(routes, map[string]auth.Authorizer{"issue475": fake}, false))
+	s.T().Cleanup(func() { _ = s.d.authorizer.Configure(nil, nil, false) })
 
 	return fake
 }
@@ -637,7 +637,7 @@ func (s *issue475Suite) TestSourceAccessTLS() {
 
 	// The default TLS authorization decides instance views and edits alike.
 	fake = nil
-	s.Req.NoError(s.d.authorizer.Configure(nil, nil))
+	s.Req.NoError(s.d.authorizer.Configure(nil, nil, false))
 	run([]tlsCase{
 		{name: "member-unrestricted-rename", client: member, path: instancePath, body: rename, user: clientCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},
 		{name: "member-restricted-pull", client: member, path: instancePath, body: pull, user: defaultCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},

@@ -9,7 +9,6 @@ import (
 
 	"github.com/lxc/incus/v7/internal/server/certificate"
 	"github.com/lxc/incus/v7/shared/api"
-	"github.com/lxc/incus/v7/shared/util"
 )
 
 // TLS represents a TLS authorizer.
