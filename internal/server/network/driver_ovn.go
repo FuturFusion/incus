@@ -1575,10 +1575,34 @@ func (n *ovn) UplinkName() string {
 func (n *ovn) bgpSetup(oldConfig map[string]string) error {
 	// An isolated network has no uplink to validate its external subnets against, so export nothing.
 	if n.UplinkName() == "none" {
-		return n.bgpClear(n.config)
+		return n.bgpIsolate()
 	}
 
 	return n.common.bgpSetup(oldConfig)
+}
+
+// bgpIsolate withdraws everything exported for the network, its child networks and the local NICs using them.
+func (n *ovn) bgpIsolate() error {
+	children, err := n.childNetworks()
+	if err != nil {
+		return err
+	}
+
+	for _, member := range append(children, n) {
+		err := member.bgpClear(member.config)
+		if err != nil {
+			return err
+		}
+
+		err = UsedByInstanceDevices(n.state, member.project, member.name, member.Type(), func(inst db.InstanceArgs, nicName string, _ map[string]string) error {
+			return n.state.BGP.RemovePrefixByOwner(fmt.Sprintf("instance_%d_%s", inst.ID, nicName))
+		}, dbCluster.InstanceFilter{Node: &n.state.ServerName})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // forwardBGPSetupPrefixes exports external forward addresses as prefixes.
