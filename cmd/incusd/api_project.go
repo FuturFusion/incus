@@ -1027,7 +1027,7 @@ func projectPost(d *Daemon, r *http.Request) response.Response {
 				return fmt.Errorf("Failed loading project %q: %w", name, err)
 			}
 
-			empty, err := projectIsEmpty(ctx, project, tx)
+			empty, err := projectIsEmpty(ctx, project, tx, false)
 			if err != nil {
 				return err
 			}
@@ -1138,7 +1138,7 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 		}
 
 		if !force {
-			empty, err := projectIsEmpty(ctx, project, tx)
+			empty, err := projectIsEmpty(ctx, project, tx, false)
 			if err != nil {
 				return err
 			}
@@ -1478,7 +1478,10 @@ func projectDelete(d *Daemon, r *http.Request) response.Response {
 			return fmt.Errorf("Fetch project %q: %w", name, err)
 		}
 
-		empty, err := projectIsEmpty(ctx, project, tx)
+		// A forced delete leaves the legacy address sets of a project without features.networks to the project cascade.
+		ignoreAddressSets := force && util.IsFalseOrEmpty(projectConfig["features.networks"])
+
+		empty, err := projectIsEmpty(ctx, project, tx, ignoreAddressSets)
 		if err != nil {
 			return err
 		}
@@ -1592,16 +1595,22 @@ func projectStateGet(d *Daemon, r *http.Request) response.Response {
 }
 
 // Check if a project is empty.
-func projectIsEmpty(ctx context.Context, project *cluster.Project, tx *db.ClusterTx) (bool, error) {
+// projectIsEmpty returns whether nothing but its default profile is left in the project, optionally ignoring its network address sets.
+func projectIsEmpty(ctx context.Context, project *cluster.Project, tx *db.ClusterTx, ignoreAddressSets bool) (bool, error) {
 	usedBy, err := projectUsedBy(ctx, tx, project)
 	if err != nil {
 		return false, err
 	}
 
 	defaultProfile := api.NewURL().Path(version.APIVersion, "profiles", api.ProjectDefaultName).Project(project.Name).String()
+	addressSets := api.NewURL().Path(version.APIVersion, "network-address-sets").String() + "/"
 	for _, entry := range usedBy {
 		// Ignore the default profile.
 		if entry == defaultProfile {
+			continue
+		}
+
+		if ignoreAddressSets && strings.HasPrefix(entry, addressSets) {
 			continue
 		}
 
