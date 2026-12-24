@@ -1014,8 +1014,9 @@ func (n *ovn) Validate(config map[string]string, clientType request.ClientType) 
 
 	// Host interfaces and tunnels attach host traffic to the network, which a restricted project can't be trusted with.
 	if util.IsTrue(p.Config["restricted"]) {
-		for k := range config {
-			if k == "bridge.external_interfaces" || strings.HasPrefix(k, "tunnel.") {
+		for k, v := range config {
+			// An empty value removes the option.
+			if v != "" && (k == "bridge.external_interfaces" || strings.HasPrefix(k, "tunnel.")) {
 				return fmt.Errorf("Option %q isn't allowed in a restricted project", k)
 			}
 		}
