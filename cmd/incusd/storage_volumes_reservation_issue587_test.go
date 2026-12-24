@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -307,6 +308,20 @@ func (s *issue525Suite) TestIssue587BackupExcludesChanges() {
 	}
 }
 
+// issue587HoldCopy makes the next copies of a volume's data wait for a line from the FIFO it returns, until the FIFO is removed.
+func (s *issue525Suite) issue587HoldCopy() string {
+	dd, err := exec.LookPath("dd")
+	s.Require().NoError(err)
+	bin := s.T().TempDir()
+	hold := filepath.Join(bin, "hold")
+	script := "#!/bin/sh\nif [ -p '" + hold + "' ]; then\n\t: > '" + hold + ".reached'\n\tread -r line < '" + hold + "'\nfi\nexec '" + dd + "' \"$@\"\n"
+	s.Require().NoError(os.WriteFile(filepath.Join(bin, "dd"), []byte(script), 0o755))
+	s.Require().NoError(unix.Mkfifo(hold, 0o600))
+	s.T().Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	return hold
+}
+
 // TestIssue587RestoreExcludesBackups checks that a restore of a custom volume refuses each kind of backup until it ends.
 func (s *issue525Suite) TestIssue587RestoreExcludesBackups() {
 	s.setupDirPool()
@@ -316,22 +331,23 @@ func (s *issue525Suite) TestIssue587RestoreExcludesBackups() {
 		client := s.issue587Client()
 		_, refusal := issue587Refusals(issue525Pool, "v")
 
-		// The restore empties the volume and then waits for the snapshot's data.
-		snapshotFile := issue538SnapshotFile("v", "snap0")
-		req.NoError(os.Remove(snapshotFile))
-		req.NoError(unix.Mkfifo(snapshotFile, 0o600))
+		// The restore empties the volume and then waits before it copies the snapshot's data.
+		hold := s.issue587HoldCopy()
 		restored := make(chan error, 1)
 		go func() {
 			restored <- client.UpdateStoragePoolVolume(issue525Pool, "custom", "v", api.StorageVolumePut{Restore: "snap0"}, "")
 		}()
 
-		finish := sync.OnceValue(func() error { return issue587FinishRestore(snapshotFile, old, restored) })
+		finish := sync.OnceValue(func() error {
+			return errors.Join(issue587FinishRestore(hold, []byte("go\n"), restored), os.Remove(hold))
+		})
 		defer func() { _ = finish() }()
 
 		req.Eventually(func() bool {
-			info, err := os.Stat(issue525VolumeFile("v"))
-			return err == nil && info.Size() == 0
+			_, err := os.Stat(hold + ".reached")
+			return err == nil
 		}, 30*time.Second, 10*time.Millisecond)
+		req.False(s.issue587VolumeHolds(old))
 
 		backup := api.StorageVolumeBackupsPost{VolumeOnly: true, CompressionAlgorithm: "none"}
 		direct := func() (int, string, error) {

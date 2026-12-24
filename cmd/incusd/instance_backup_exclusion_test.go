@@ -1209,7 +1209,7 @@ func (s *instanceMoveTestSuite) TestSnapshotRestoreReservationScope() {
 	defer client.Disconnect()
 
 	restore := func(snap string) error {
-		return instanceSnapRestore(s.d.State(), api.ProjectDefaultName, "c1", snap, false, false, nil)
+		return instanceSnapRestore(s.d.State(), api.ProjectDefaultName, "c1", snap, false, false, &operations.Operation{})
 	}
 
 	holdBackup := func(projectName string, name string) func() {

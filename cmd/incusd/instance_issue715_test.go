@@ -47,7 +47,7 @@ func (s *daemonTestSuite) issue715Projects() {
 			return err
 		}
 
-		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true"})
+		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "restricted.snapshots": "allow"})
 	})
 	s.Require().NoError(err)
 }

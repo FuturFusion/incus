@@ -23,6 +23,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/locking"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/state"
 	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/task"
@@ -497,6 +498,7 @@ func (s *containerTestSuite) TestIssue700Arrival() {
 			req.Source = api.InstanceSource{Type: "migration", Mode: "pull", Source: source, Refresh: refresh}
 			r := httptest.NewRequest(http.MethodPost, "/1.0/instances", nil)
 			r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+			r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
 			resp := createFromMigration(context.Background(), st, r, api.ProjectDefaultName, nil, &req)
 			s.Require().GreaterOrEqual(resp.Code(), http.StatusBadRequest)
 		}

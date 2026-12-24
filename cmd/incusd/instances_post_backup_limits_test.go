@@ -167,7 +167,7 @@ func (s *containerTestSuite) TestBackupImportCountsImportedOnce() {
 		{name: "snapshot-memory-once", config: map[string]string{"limits.memory": "4GiB", "limits.instances": "2"}, backupMemory: "2GiB", snapshot: true, snapshotMemory: "3GiB"},
 		{name: "room", config: map[string]string{"limits.instances": "2"}},
 		{name: "snapshot-over-memory", config: map[string]string{"limits.memory": "4GiB", "limits.instances": "2"}, backupMemory: "2GiB", snapshot: true, snapshotMemory: "8GiB", wantErr: memoryErr},
-		{name: "restricted-override", config: map[string]string{"restricted": "true"}, configOverride: "security.nesting=true", wantErr: `Failed checking if instance creation allowed: Invalid value "true" for config "security.nesting" on container "c1" of project %q: Container nesting is forbidden`},
+		{name: "restricted-override", config: map[string]string{"restricted": "true"}, configOverride: "security.nesting=true", wantErr: `Failed importing backup: Failed creating instance record: Invalid value "true" for config "security.nesting" on container "c1" of project %q: Container nesting is forbidden`},
 		{name: "early-count-rejection", config: map[string]string{"limits.instances": "1"}, backupName: "c0", existing: true, nameOverride: "c1", wantCode: http.StatusInternalServerError, wantErr: `Reached maximum number of instances in project %q`},
 	}
 

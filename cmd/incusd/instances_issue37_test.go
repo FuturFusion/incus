@@ -123,7 +123,15 @@ func (s *issue37Suite) TestLiveSweepKeepsLiveAndPublishesLost() {
 	inst := s.issue37Create("issue37-live")
 	instanceUUID := inst.LocalConfig()["volatile.uuid"]
 	s.Require().NotEmpty(instanceUUID)
-	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-issue37", "-uuid", instanceUUID)
+
+	// Only a process whose binary is a QEMU counts.
+	shell, err := exec.LookPath("sh")
+	s.Require().NoError(err)
+	binary, err := os.ReadFile(shell)
+	s.Require().NoError(err)
+	qemuPath := filepath.Join(s.T().TempDir(), "qemu-system-issue37")
+	s.Require().NoError(os.WriteFile(qemuPath, binary, 0o755))
+	cmd := exec.Command(qemuPath, "-c", "read unused", "sh", "-uuid", instanceUUID)
 	input, err := cmd.StdinPipe()
 	s.Require().NoError(err)
 	err = cmd.Start()

@@ -14,6 +14,7 @@ import (
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/shared/api"
 )
 
@@ -207,6 +208,7 @@ func (s *containerTestSuite) TestIssue314MigrationRefreshStateful() {
 				req.Source.Refresh = false
 				req.Source.Source = req.Name
 				r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+				r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
 			}
 
 			resp := createFromMigration(context.Background(), st, r, api.ProjectDefaultName, nil, &req)

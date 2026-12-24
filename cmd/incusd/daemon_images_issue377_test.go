@@ -387,7 +387,8 @@ END`, tt.fingerprint, targetProject)
 			require.NotPanics(func() {
 				info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 			})
-			require.Equal(downloadErr == nil, created)
+			// A cached image of the project is used as it is.
+			require.Equal(downloadErr == nil && !tt.preferCached, created)
 			require.Equal(tt.protocol, args.Protocol)
 			if tt.local {
 				require.Empty(exports)

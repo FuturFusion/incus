@@ -79,9 +79,9 @@ func (s *issue474Suite) pools() (int64, int64) {
 	return dirID, sharedID
 }
 
-// view returns the recorded key of alice's view check on vol1 of the given pool and location.
-func (s *issue474Suite) view(pool string, location string) string {
-	return "alice|" + auth.ObjectStorageVolume(api.ProjectDefaultName, pool, "custom", "vol1", location).String() + "|" + string(auth.EntitlementCanView)
+// edit returns the recorded key of alice's edit check on vol1 of the given pool and location.
+func (s *issue474Suite) edit(pool string, location string) string {
+	return "alice|" + auth.ObjectStorageVolume(api.ProjectDefaultName, pool, "custom", "vol1", location).String() + "|" + string(auth.EntitlementCanEdit)
 }
 
 // create returns the recorded key of alice's volume creation check in the default project.
@@ -156,16 +156,16 @@ func (s *issue474Suite) TestStandalone() {
 		checks      []string
 	}{
 		// The CLI sends the server's host name.
-		{name: "cli-host-name", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "host1"}, grants: []string{s.view("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", "")}},
-		{name: "shared-other-name", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: "member2"}, grants: []string{s.view("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.view("shared", "")}},
-		{name: "no-location", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.view("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", "")}},
-		{name: "snapshot", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1/snap0", Location: "host1"}, grants: []string{s.view("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", "")}},
+		{name: "cli-host-name", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "host1"}, grants: []string{s.edit("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("dirpool", "")}},
+		{name: "shared-other-name", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: "member2"}, grants: []string{s.edit("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("shared", "")}},
+		{name: "no-location", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.edit("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("dirpool", "")}},
+		{name: "snapshot", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1/snap0", Location: "host1"}, grants: []string{s.edit("dirpool", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("dirpool", "")}},
 
 		// A grant on the object the client named doesn't authorize the registered volume.
-		{name: "client-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "host1"}, grants: []string{s.view("dirpool", "host1")}, status: http.StatusForbidden, checks: []string{create, s.view("dirpool", "")}},
+		{name: "client-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "host1"}, grants: []string{s.edit("dirpool", "host1")}, status: http.StatusForbidden, checks: []string{create, s.edit("dirpool", "")}},
 
 		// A standalone server doesn't look the source pool up for its location.
-		{name: "missing-pool", destination: "dirpool", source: api.StorageVolumeSource{Pool: "missing", Name: "vol1", Location: "host1"}, status: http.StatusForbidden, checks: []string{create, s.view("missing", "")}},
+		{name: "missing-pool", destination: "dirpool", source: api.StorageVolumeSource{Pool: "missing", Name: "vol1", Location: "host1"}, status: http.StatusForbidden, checks: []string{create, s.edit("missing", "")}},
 	}
 
 	stopped := false
@@ -256,6 +256,9 @@ func (s *issue474Suite) TestClustered() {
 	}()
 
 	create := s.create()
+
+	// The refresh also needs edit access to the volume it overwrites.
+	refreshed := "alice|" + auth.ObjectStorageVolume(api.ProjectDefaultName, "shared", "custom", "dst5", "").String() + "|" + string(auth.EntitlementCanEdit)
 	cases := []struct {
 		name        string
 		destination string
@@ -266,28 +269,28 @@ func (s *issue474Suite) TestClustered() {
 		checks      []string
 	}{
 		// The CLI sends the member it is connected to for a shared volume, which has no member.
-		{name: "shared-this-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: local}, grants: []string{s.view("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.view("shared", "")}},
-		{name: "shared-other-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: "member2"}, grants: []string{s.view("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.view("shared", "")}},
-		{name: "shared-no-location", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1"}, grants: []string{s.view("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.view("shared", "")}},
-		{name: "shared-snapshot", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1/snap0", Location: local}, grants: []string{s.view("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.view("shared", "")}},
+		{name: "shared-this-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: local}, grants: []string{s.edit("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("shared", "")}},
+		{name: "shared-other-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: "member2"}, grants: []string{s.edit("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("shared", "")}},
+		{name: "shared-no-location", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1"}, grants: []string{s.edit("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("shared", "")}},
+		{name: "shared-snapshot", destination: "shared", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1/snap0", Location: local}, grants: []string{s.edit("shared", "")}, status: http.StatusAccepted, checks: []string{create, s.edit("shared", "")}},
 
 		// A member-local copy naming no member reads this member's volume.
-		{name: "local-no-location", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.view("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", local)}},
-		{name: "local-refresh-into-shared", destination: "shared", copyName: "dst5", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Refresh: true}, grants: []string{s.view("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", local)}},
-		{name: "local-this-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: local}, grants: []string{s.view("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, s.view("dirpool", local)}},
+		{name: "local-no-location", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.edit("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, s.edit("dirpool", local)}},
+		{name: "local-refresh-into-shared", destination: "shared", copyName: "dst5", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Refresh: true}, grants: []string{refreshed, s.edit("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, refreshed, s.edit("dirpool", local)}},
+		{name: "local-this-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: local}, grants: []string{s.edit("dirpool", local)}, status: http.StatusAccepted, checks: []string{create, s.edit("dirpool", local)}},
 
 		// The volume of the member the copy names is authorized, not this member's.
-		{name: "local-other-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "member2"}, grants: []string{s.view("dirpool", local)}, status: http.StatusForbidden, checks: []string{create, s.view("dirpool", "member2")}},
+		{name: "local-other-member", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1", Location: "member2"}, grants: []string{s.edit("dirpool", local)}, status: http.StatusForbidden, checks: []string{create, s.edit("dirpool", "member2")}},
 
 		// A grant on an object other than the registered one doesn't authorize the copy.
-		{name: "shared-member-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: local}, grants: []string{s.view("shared", local)}, status: http.StatusForbidden, checks: []string{create, s.view("shared", "")}},
-		{name: "local-unlocated-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.view("dirpool", "")}, status: http.StatusForbidden, checks: []string{create, s.view("dirpool", local)}},
+		{name: "shared-member-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "shared", Name: "vol1", Location: local}, grants: []string{s.edit("shared", local)}, status: http.StatusForbidden, checks: []string{create, s.edit("shared", "")}},
+		{name: "local-unlocated-object-only", destination: "dirpool", source: api.StorageVolumeSource{Pool: "dirpool", Name: "vol1"}, grants: []string{s.edit("dirpool", "")}, status: http.StatusForbidden, checks: []string{create, s.edit("dirpool", local)}},
 
 		// A source pool that can't be classified is refused before any source check.
 		{name: "missing-pool", destination: "dirpool", source: api.StorageVolumeSource{Pool: "missing", Name: "vol1", Location: local}, status: http.StatusNotFound, checks: []string{create}},
 
 		// An omitted source pool is the destination pool.
-		{name: "default-pool", destination: "shared", source: api.StorageVolumeSource{Name: "vol1", Location: local}, status: http.StatusForbidden, checks: []string{create, s.view("shared", "")}},
+		{name: "default-pool", destination: "shared", source: api.StorageVolumeSource{Name: "vol1", Location: local}, status: http.StatusForbidden, checks: []string{create, s.edit("shared", "")}},
 	}
 
 	stopped := false

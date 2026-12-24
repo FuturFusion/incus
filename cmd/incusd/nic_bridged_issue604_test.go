@@ -239,7 +239,7 @@ func (s *issue604Suite) TestRunning() {
 
 	const (
 		onlyOldAddress = "ip saddr != " + issue604V4 + " drop"
-		blocked        = "ether type ip drop"
+		blocked        = "meta protocol ip drop"
 	)
 
 	rows := []struct {

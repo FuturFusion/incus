@@ -14,6 +14,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/osarch"
@@ -178,6 +179,7 @@ func (s *containerTestSuite) bug110CreateFromMigrationRow(row bug110MigrationCas
 		// Use a distinct source name to retain the instance.Create wrapper.
 		req.Source.Source = name + "-source"
 		r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+		r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
 	}
 
 	resp := createFromMigration(context.Background(), st, r, api.ProjectDefaultName, nil, &req)

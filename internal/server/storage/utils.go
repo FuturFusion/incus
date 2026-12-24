@@ -2434,8 +2434,8 @@ func UnmountStaleSnapshots(pool Pool) error {
 }
 
 // BlockFormatCheckMinAPIExtensions is the API extension count of the first release with the
-// fincus_storage_block_format_check extension. Releases only add extensions and upstream ones are inserted before the
-// fincus_ entries, which moves the index of this extension but keeps it in every release at or above this count.
+// fincus_storage_block_format_check extension. Releases only add extensions, so every release at or above this
+// count has it. Upstream extensions taken later go after it, never in front of it.
 const BlockFormatCheckMinAPIExtensions = 584
 
 // BlockFormatCheckReady returns whether every cluster member supports the block format check, so that marking a

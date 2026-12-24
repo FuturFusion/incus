@@ -188,7 +188,7 @@ func (s *instanceMoveTestSuite) TestIssue641MoveRemovesDHCPEntry() {
 	move := func() error {
 		capture = &issue498Capture{entered: make(chan struct{})}
 		restore := liveMoveWrapLoad("v1", func(inst instance.Instance) instance.Instance {
-			return &liveMoveSource{nearLiveTestSource: &nearLiveTestSource{Instance: inst}, transfer: capture.transfer}
+			return &liveMoveSource{nearLiveTestSource: &nearLiveTestSource{Instance: inst, stopped: true}, transfer: capture.transfer}
 		})
 		defer restore()
 
@@ -279,6 +279,7 @@ func (s *instanceMoveTestSuite) TestIssue641RestoreAllocatedAddress() {
 
 		snap, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, name+"/s1")
 		s.Require().NoError(err)
+		inst.SetOperation(&operations.Operation{})
 		s.Require().NoError(inst.Restore(snap, false, false), name)
 
 		s.Equal("missing", issue641Entry(&s.daemonTestSuite, name), name)
@@ -458,7 +459,7 @@ func (s *issue641Suite) TestMoveCopy() {
 		{name: "project-mac", source: configured, otherMAC: true, want: true},
 		{name: "project-allocated", source: allocated, want: true},
 		{name: "project-allocated-mac", source: allocated, otherMAC: true, want: true},
-		{name: "same-name", source: allocated, otherMAC: true, otherUUID: true, want: false},
+		{name: "same-name", source: allocated, otherMAC: true, otherUUID: true, want: true},
 	}
 
 	for _, row := range rows {

@@ -170,15 +170,16 @@ func (s *issue525Suite) TestIssue618ChangesExcludeBackups() {
 				var finish func() error
 				switch change {
 				case "copy":
-					// The refresh clears the volume and then waits for the source's data.
-					sourceFile := issue525VolumeFile("src")
-					req.NoError(os.Remove(sourceFile))
-					req.NoError(unix.Mkfifo(sourceFile, 0o600))
+					// The refresh waits before it copies the source's data.
+					hold := s.issue587HoldCopy()
 					done := make(chan error, 1)
 					go func() { done <- run(true) }()
-					finish = sync.OnceValue(func() error { return issue587FinishRestore(sourceFile, refreshed, done) })
+					finish = sync.OnceValue(func() error { return errors.Join(issue587FinishRestore(hold, []byte("go\n"), done), os.Remove(hold)) })
 					defer func() { _ = finish() }()
-					req.Eventually(func() bool { return !s.issue587VolumeHolds(current) }, 30*time.Second, 10*time.Millisecond)
+					req.Eventually(func() bool {
+						_, err := os.Stat(hold + ".reached")
+						return err == nil
+					}, 30*time.Second, 10*time.Millisecond)
 
 				case "migration", "failed-migration":
 					// Two refreshes don't refuse each other, and the end of one doesn't release the volume.

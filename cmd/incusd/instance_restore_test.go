@@ -11,6 +11,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 )
 
@@ -84,7 +85,7 @@ func (s *containerTestSuite) TestRestoreDiskOnlyKeepsSnapshotIdmap() {
 			currentConfig := maps.Clone(c.LocalConfig())
 			snapshotGeneration := snap.LocalConfig()["volatile.uuid.generation"]
 
-			err = instanceSnapRestore(st, "default", name, "snap0", false, true, nil)
+			err = instanceSnapRestore(st, "default", name, "snap0", false, true, &operations.Operation{})
 			req.NoError(err)
 
 			after, err := instance.LoadByProjectAndName(st, "default", name)

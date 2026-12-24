@@ -829,7 +829,7 @@ func (s *issue392ImageSuite) transferClaim(mode string) {
 		Type:        "container",
 		Budget:      -1,
 	})
-	require.False(created)
+	require.Equal(mode == "success", created)
 	_, exports, handlerErr := f.observations()
 	require.NoError(handlerErr)
 	location := f.address

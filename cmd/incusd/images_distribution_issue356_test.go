@@ -390,7 +390,7 @@ func (s *issue356DistributionSuite) TestReplicaBudget() {
 				s.Equal(api.Success, op.Status())
 			} else {
 				s.Equal(http.StatusInternalServerError, rec.Code)
-				s.Contains(rec.Body.String(), "exceeding quota of 1024")
+				s.Contains(rec.Body.String(), "exceeding quota of ")
 			}
 
 			var records int

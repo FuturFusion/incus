@@ -242,38 +242,39 @@ func (s *issue465Suite) TestSourceAccess() {
 		checks   []string
 		message  string // A substring of the refusal.
 	}{
-		// A member's pull of a copy source only needs the copy's own source entitlement.
-		{name: "cluster-volume-pull", body: pull, grants: []string{view}, allowed: true, checks: []string{edit, view}},
-		{name: "cluster-snapshot-pull", snapshot: true, body: snapshotPull, grants: []string{view}, allowed: true, checks: []string{manage, view}},
-		{name: "cluster-volume-pull-sender-fields", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Pool: "pool1", Migration: true, VolumeOnly: true, Project: "other", Source: api.StorageVolumeSource{Location: "member2"}}), grants: []string{view}, allowed: true, checks: []string{edit, view}},
-		{name: "cluster-volume-pull-empty-target", target: "&target=", body: pull, grants: []string{view}, allowed: true, checks: []string{edit, view}},
+		// A member's pull of a copy source needs the copy's own source entitlement, edit access.
+		{name: "cluster-volume-pull", body: pull, grants: []string{edit}, allowed: true, checks: []string{edit}},
+		{name: "cluster-snapshot-pull", snapshot: true, body: snapshotPull, grants: []string{edit}, allowed: true, checks: []string{manage, edit}},
+		{name: "cluster-volume-pull-sender-fields", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Pool: "pool1", Migration: true, VolumeOnly: true, Project: "other", Source: api.StorageVolumeSource{Location: "member2"}}), grants: []string{edit}, allowed: true, checks: []string{edit}},
+		{name: "cluster-volume-pull-empty-target", target: "&target=", body: pull, grants: []string{edit}, allowed: true, checks: []string{edit}},
 
 		// Everything else keeps the route's entitlement.
 		{name: "direct-volume-pull", body: pull, direct: true, grants: []string{view}, checks: []string{edit}},
-		{name: "direct-snapshot-pull", snapshot: true, body: snapshotPull, direct: true, grants: []string{view}, checks: []string{manage}},
+		{name: "direct-snapshot-pull", snapshot: true, body: snapshotPull, direct: true, grants: []string{edit}, checks: []string{manage}},
 		{name: "cluster-volume-rename", body: s.jsonBody(api.StorageVolumePost{Name: "vol2"}), grants: []string{view}, checks: []string{edit}},
 		{name: "cluster-volume-pool-move", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Pool: "pool2"}), grants: []string{view}, checks: []string{edit}},
 		{name: "cluster-volume-project-move", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Project: "other"}), grants: []string{view}, checks: []string{edit}},
 		{name: "cluster-volume-member-move", target: "&target=member3", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Migration: true, Source: api.StorageVolumeSource{Location: "member2"}}), grants: []string{view}, checks: []string{edit}},
 		{name: "cluster-volume-push", body: s.jsonBody(api.StorageVolumePost{Name: "vol1", Migration: true, Target: pushTarget}), grants: []string{view}, checks: []string{edit}},
-		{name: "cluster-snapshot-rename", snapshot: true, body: s.jsonBody(api.StorageVolumeSnapshotPost{Name: "snap1"}), grants: []string{view}, checks: []string{manage}},
-		{name: "cluster-snapshot-push", snapshot: true, body: s.jsonBody(api.StorageVolumeSnapshotPost{Name: "snap0", Migration: true, Target: pushTarget}), grants: []string{view}, checks: []string{manage}},
+		{name: "cluster-snapshot-rename", snapshot: true, body: s.jsonBody(api.StorageVolumeSnapshotPost{Name: "snap1"}), grants: []string{edit}, checks: []string{manage}},
+		{name: "cluster-snapshot-push", snapshot: true, body: s.jsonBody(api.StorageVolumeSnapshotPost{Name: "snap0", Migration: true, Target: pushTarget}), grants: []string{edit}, checks: []string{manage}},
 		{name: "cluster-volume-malformed", body: []byte(`{"migration": true`), grants: []string{view}, checks: []string{edit}},
-		{name: "cluster-snapshot-wrong-type", snapshot: true, body: []byte(`{"name": "snap0", "migration": "yes"}`), grants: []string{view}, checks: []string{manage}},
+		{name: "cluster-snapshot-wrong-type", snapshot: true, body: []byte(`{"name": "snap0", "migration": "yes"}`), grants: []string{edit}, checks: []string{manage}},
 		{name: "cluster-volume-decode-error-after-migration", body: []byte(`{"name": "vol1", "migration": true, "target": null, "volume_only": "yes"}`), grants: []string{view}, checks: []string{edit}},
-		{name: "cluster-snapshot-decode-error-after-migration", snapshot: true, body: []byte(`{"name": "snap0", "migration": true, "target": "x"}`), grants: []string{view}, checks: []string{manage}},
+		{name: "cluster-snapshot-decode-error-after-migration", snapshot: true, body: []byte(`{"name": "snap0", "migration": true, "target": "x"}`), grants: []string{edit}, checks: []string{manage}},
 		{name: "cluster-volume-not-custom", body: pull, vars: map[string]string{"poolName": "pool1", "type": "container", "volumeName": "vol1"}, grants: []string{"alice|" + auth.ObjectStorageVolume(api.ProjectDefaultName, "pool1", "container", "vol1", "").String() + "|" + string(auth.EntitlementCanView)}, checks: []string{"alice|" + auth.ObjectStorageVolume(api.ProjectDefaultName, "pool1", "container", "vol1", "").String() + "|" + string(auth.EntitlementCanEdit)}},
 
 		// The fallback never replaces an authorization decision it doesn't have.
-		{name: "cluster-volume-pull-no-view", body: pull, checks: []string{edit, view}, message: string(auth.EntitlementCanEdit)},
+		{name: "cluster-volume-pull-view-only", body: pull, grants: []string{view}, checks: []string{edit, edit}, message: string(auth.EntitlementCanEdit)},
+		{name: "cluster-snapshot-pull-view-only", snapshot: true, body: snapshotPull, grants: []string{view}, checks: []string{manage, edit}, message: string(auth.EntitlementCanManageSnapshots)},
 		{name: "cluster-volume-pull-editor", body: pull, grants: []string{edit}, allowed: true, checks: []string{edit}},
 		{name: "cluster-snapshot-pull-manager", snapshot: true, body: snapshotPull, grants: []string{manage}, allowed: true, checks: []string{manage}},
 		{name: "cluster-volume-pull-primary-failure", body: pull, grants: []string{view}, failures: map[string]error{edit: backend}, checks: []string{edit}, message: "issue465 backend failure"},
-		{name: "cluster-volume-pull-fallback-failure", body: pull, failures: map[string]error{view: backend}, checks: []string{edit, view}, message: "issue465 backend failure"},
+		{name: "cluster-snapshot-pull-fallback-failure", snapshot: true, body: snapshotPull, failures: map[string]error{edit: backend}, checks: []string{manage, edit}, message: "issue465 backend failure"},
 
 		// An object inherited from the default project still needs access to the requested project.
-		{name: "cluster-volume-pull-inherited-no-project", target: "?project=inherit", body: pull, grants: []string{view}, checks: []string{edit, view, projectView}},
-		{name: "cluster-volume-pull-inherited", target: "?project=inherit", body: pull, grants: []string{view, projectView}, allowed: true, checks: []string{edit, view, projectView}},
+		{name: "cluster-snapshot-pull-inherited-no-project", target: "?project=inherit", snapshot: true, body: snapshotPull, grants: []string{edit}, checks: []string{manage, edit, projectView}},
+		{name: "cluster-snapshot-pull-inherited", target: "?project=inherit", snapshot: true, body: snapshotPull, grants: []string{edit, projectView}, allowed: true, checks: []string{manage, edit, projectView}},
 	}
 
 	for _, tc := range cases {
@@ -346,12 +347,12 @@ func (s *issue465Suite) TestSourceAccess() {
 
 	// The handler gets every byte back, also past the size the check reads, and the original body is closed.
 	s.Run("body-replay-past-limit", func() {
-		fake.reset([]string{view}, nil, nil)
-		sent := append(append([]byte{}, pull...), bytes.Repeat([]byte(" "), 1024*1024)...)
+		fake.reset([]string{edit}, nil, nil)
+		sent := append(append([]byte{}, snapshotPull...), bytes.Repeat([]byte(" "), 1024*1024)...)
 		sent = append(sent, []byte("trailer")...)
 		body := &issue465Body{reader: bytes.NewReader(sent)}
-		r := s.accessRequest(volumeURL+"?project=default", body, true, "alice", volumeVars)
-		s.Equal(response.EmptySyncResponse, storagePoolVolumeTypeCmd.Post.AccessHandler(s.d, r))
+		r := s.accessRequest(snapshotURL+"?project=default", body, true, "alice", snapshotVars)
+		s.Equal(response.EmptySyncResponse, storagePoolVolumeSnapshotTypeCmd.Post.AccessHandler(s.d, r))
 
 		rest, err := io.ReadAll(r.Body)
 		s.Req.NoError(err)
@@ -362,11 +363,11 @@ func (s *issue465Suite) TestSourceAccess() {
 
 	// A first JSON value larger than the size the check reads is not an export.
 	s.Run("body-over-limit", func() {
-		fake.reset([]string{view}, nil, nil)
+		fake.reset([]string{edit}, nil, nil)
 		sent := []byte(`{"name": "` + strings.Repeat("a", 1024*1024) + `", "migration": true}`)
 		body := &issue465Body{reader: bytes.NewReader(sent)}
-		r := s.accessRequest(volumeURL+"?project=default", body, true, "alice", volumeVars)
-		resp := storagePoolVolumeTypeCmd.Post.AccessHandler(s.d, r)
+		r := s.accessRequest(snapshotURL+"?project=default", body, true, "alice", snapshotVars)
+		resp := storagePoolVolumeSnapshotTypeCmd.Post.AccessHandler(s.d, r)
 		s.Req.NotEqual(response.EmptySyncResponse, resp)
 		recorder := httptest.NewRecorder()
 		s.Req.NoError(resp.Render(recorder))
@@ -380,13 +381,13 @@ func (s *issue465Suite) TestSourceAccess() {
 
 	// A body that fails to read is not an export, and the handler sees the same bytes and the same failure.
 	s.Run("body-read-error", func() {
-		fake.reset([]string{view}, nil, nil)
+		fake.reset([]string{edit}, nil, nil)
 		// A complete pull export precedes the failure, so only the read failure refuses the fallback.
 		readErr := errors.New("issue465 read failure")
 		sent := pull
 		body := &issue465Body{reader: io.MultiReader(bytes.NewReader(sent), iotest.ErrReader(readErr))}
-		r := s.accessRequest(volumeURL+"?project=default", body, true, "alice", volumeVars)
-		resp := storagePoolVolumeTypeCmd.Post.AccessHandler(s.d, r)
+		r := s.accessRequest(snapshotURL+"?project=default", body, true, "alice", snapshotVars)
+		resp := storagePoolVolumeSnapshotTypeCmd.Post.AccessHandler(s.d, r)
 		s.Req.NotEqual(response.EmptySyncResponse, resp)
 		recorder := httptest.NewRecorder()
 		s.Req.NoError(resp.Render(recorder))
@@ -409,8 +410,8 @@ func (s *issue465Suite) TestSourceAccess() {
 			_ = s.d.authorizer.Configure(map[string]string{"oidc": "issue465"}, map[string]auth.Authorizer{"issue465": fake}, false)
 		}()
 
-		r := s.accessRequest(volumeURL+"?project=default", io.NopCloser(bytes.NewReader(pull)), true, "alice", volumeVars)
-		resp := storagePoolVolumeTypeCmd.Post.AccessHandler(s.d, r)
+		r := s.accessRequest(snapshotURL+"?project=default", io.NopCloser(bytes.NewReader(pull)), true, "alice", snapshotVars)
+		resp := storagePoolVolumeSnapshotTypeCmd.Post.AccessHandler(s.d, r)
 		s.Req.NotEqual(response.EmptySyncResponse, resp)
 
 		recorder := httptest.NewRecorder()
@@ -492,7 +493,7 @@ func (s *issue465Suite) member() *issue465Member {
 	}
 
 	mux := http.NewServeMux()
-	volumeCmd := storagePoolVolumeTypeCmd
+	volumeCmd := storagePoolVolumeSnapshotTypeCmd
 	volumeCmd.Post.Handler = observe(false)
 	s.d.createCmd(mux, "1.0", volumeCmd)
 
@@ -679,13 +680,20 @@ func (s *issue465Suite) TestSourceAccessTLS() {
 		}
 	}
 
-	// A view-only user of a fine-grained authorizer.
+	// A user of a fine-grained authorizer who may edit the source but not manage its snapshots.
 	fake = s.fake("oidc", "tls")
 	volume := auth.ObjectStorageVolume(api.ProjectDefaultName, "pool1", "custom", "vol1", "").String()
-	fake.reset([]string{"alice|" + volume + "|" + string(auth.EntitlementCanView)}, nil, nil)
+	fake.reset([]string{"alice|" + volume + "|" + string(auth.EntitlementCanEdit)}, nil, nil)
 	run([]tlsCase{
 		{name: "member-volume-pull", client: member, path: volumePath, project: api.ProjectDefaultName, body: pull, user: "alice", protocol: api.AuthenticationMethodOIDC, allowed: true, checked: "alice"},
 		{name: "member-snapshot-pull", client: member, path: snapshotPath, project: api.ProjectDefaultName, body: snapshotPull, user: "alice", protocol: api.AuthenticationMethodOIDC, allowed: true, checked: "alice"},
+	})
+
+	// A view-only user.
+	fake.reset([]string{"alice|" + volume + "|" + string(auth.EntitlementCanView)}, nil, nil)
+	run([]tlsCase{
+		{name: "member-volume-pull-view-only", client: member, path: volumePath, project: api.ProjectDefaultName, body: pull, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
+		{name: "member-snapshot-pull-view-only", client: member, path: snapshotPath, project: api.ProjectDefaultName, body: snapshotPull, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
 		{name: "member-volume-rename", client: member, path: volumePath, project: api.ProjectDefaultName, body: rename, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
 
 		// A client's own requestor headers are ignored: the client is authorized as itself.
@@ -703,9 +711,9 @@ func (s *issue465Suite) TestSourceAccessTLS() {
 		{name: "member-restricted-other-pull", client: member, path: volumePath, project: api.ProjectDefaultName, body: pull, user: otherCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
 		{name: "member-restricted-other-rename", client: member, path: volumePath, project: api.ProjectDefaultName, body: rename, user: otherCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
 
-		// A certificate that may view the default project's volumes through an inheriting project gets the pull a local copy gets.
-		{name: "member-restricted-inherited-pull", client: member, path: volumePath, project: "inherit", body: pull, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},
-		{name: "member-restricted-inherited-snapshot-pull", client: member, path: snapshotPath, project: "inherit", body: snapshotPull, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS, allowed: true},
+		// A certificate that may only view the default project's volumes through an inheriting project can't copy their data.
+		{name: "member-restricted-inherited-pull", client: member, path: volumePath, project: "inherit", body: pull, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
+		{name: "member-restricted-inherited-snapshot-pull", client: member, path: snapshotPath, project: "inherit", body: snapshotPull, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
 		{name: "member-restricted-inherited-rename", client: member, path: volumePath, project: "inherit", body: rename, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
 		{name: "member-restricted-inherited-push", client: member, path: volumePath, project: "inherit", body: push, user: inheritCert.Fingerprint(), protocol: api.AuthenticationMethodTLS},
 		{name: "client-restricted-inherited-pull", client: inheritDirect, path: volumePath, project: "inherit", body: pull},
@@ -793,43 +801,43 @@ func (s *issue465Suite) TestExplicitLocationCopy() {
 		checks   []string
 	}{
 		{
-			name:     "volume-view-only",
+			name:     "volume-editor",
 			source:   api.StorageVolumeSource{Type: "copy", Name: "vol1", Pool: "dirpool", Location: "member2"},
-			grants:   []string{"alice|" + create, "alice|" + named + "|can_view", "alice|" + source + "|can_view"},
+			grants:   []string{"alice|" + create, "alice|" + named + "|can_edit", "alice|" + source + "|can_edit"},
 			status:   http.StatusConflict,
 			message:  issue465Sentinel,
 			posts:    1,
 			observed: []string{volumeObserved},
-			checks:   []string{"alice|" + create, "alice|" + named + "|can_view", "alice|" + source + "|can_edit", "alice|" + source + "|can_view"},
+			checks:   []string{"alice|" + create, "alice|" + named + "|can_edit", "alice|" + source + "|can_edit"},
 		},
 		{
-			name:     "snapshot-view-only",
+			name:     "snapshot-editor",
 			typed:    true,
 			source:   api.StorageVolumeSource{Type: "copy", Name: "vol1/snap0", Pool: "dirpool", Location: "member2"},
-			grants:   []string{"alice|" + create, "alice|" + named + "|can_view", "alice|" + source + "|can_view"},
+			grants:   []string{"alice|" + create, "alice|" + named + "|can_edit", "alice|" + source + "|can_edit"},
 			status:   http.StatusConflict,
 			message:  issue465Sentinel,
 			posts:    1,
 			observed: []string{snapshotObserved},
-			checks:   []string{"alice|" + create, "alice|" + named + "|can_view", "alice|" + source + "|can_manage_snapshots", "alice|" + source + "|can_view"},
+			checks:   []string{"alice|" + create, "alice|" + named + "|can_edit", "alice|" + source + "|can_manage_snapshots", "alice|" + source + "|can_edit"},
 		},
 		{
 			// Without the copy's own source access the copy is refused before anything is pulled.
-			name:    "volume-no-view",
+			name:    "volume-no-edit",
 			source:  api.StorageVolumeSource{Type: "copy", Name: "vol1", Pool: "dirpool", Location: "member2"},
 			grants:  []string{"alice|" + create, "alice|" + source + "|can_edit"},
 			status:  http.StatusForbidden,
 			message: named,
-			checks:  []string{"alice|" + create, "alice|" + named + "|can_view"},
+			checks:  []string{"alice|" + create, "alice|" + named + "|can_edit"},
 		},
 		{
 			// An omitted source type with a source name is a copy too.
-			name:    "volume-no-view-untyped",
+			name:    "volume-no-edit-untyped",
 			source:  api.StorageVolumeSource{Name: "vol1", Pool: "dirpool", Location: "member2"},
 			grants:  []string{"alice|" + create, "alice|" + source + "|can_edit"},
 			status:  http.StatusForbidden,
 			message: named,
-			checks:  []string{"alice|" + create, "alice|" + named + "|can_view"},
+			checks:  []string{"alice|" + create, "alice|" + named + "|can_edit"},
 		},
 		{
 			// A migration source naming another member keeps today's authorization on that member.
@@ -844,13 +852,13 @@ func (s *issue465Suite) TestExplicitLocationCopy() {
 		},
 		{
 			// The copy's own check uses the copy request, not the request of the pull.
-			name:    "volume-view-on-export-only",
+			name:    "volume-edit-on-export-only",
 			source:  api.StorageVolumeSource{Type: "copy", Name: "vol1", Pool: "dirpool", Location: "member2"},
-			grants:  []string{"alice|" + create, "alice|" + named + "|can_view", "alice|" + source + "|can_view"},
-			paths:   map[string]string{"alice|" + named + "|can_view": "/1.0/storage-pools/dirpool/volumes/custom/vol1"},
+			grants:  []string{"alice|" + create, "alice|" + named + "|can_edit", "alice|" + source + "|can_edit"},
+			paths:   map[string]string{"alice|" + named + "|can_edit": "/1.0/storage-pools/dirpool/volumes/custom/vol1"},
 			status:  http.StatusForbidden,
 			message: named,
-			checks:  []string{"alice|" + create, "alice|" + named + "|can_view"},
+			checks:  []string{"alice|" + create, "alice|" + named + "|can_edit"},
 		},
 	}
 
@@ -886,7 +894,7 @@ func (s *issue465Suite) TestExplicitLocationCopy() {
 	}
 
 	// The copy's own source check runs before a copy is routed to the member whose instance uses the volume.
-	s.Run("attachment-no-view", func() {
+	s.Run("attachment-no-edit", func() {
 		// Loading the ceph driver only looks up these tools and asks rbd for its version.
 		binDir := s.T().TempDir()
 		for _, name := range []string{"ceph", "rbd"} {
@@ -939,7 +947,7 @@ func (s *issue465Suite) TestExplicitLocationCopy() {
 
 		posts, _ := m.counts()
 		s.Equal(0, posts)
-		s.Equal([]string{"alice|" + create, "alice|" + attached + "|can_view"}, fake.recorded())
+		s.Equal([]string{"alice|" + create, "alice|" + attached + "|can_edit"}, fake.recorded())
 	})
 }
 
@@ -953,7 +961,7 @@ func (s *issue465Suite) TestLocalSnapshotCopySourceCheck() {
 
 	parent := auth.ObjectStorageVolume(api.ProjectDefaultName, "dirpool", "custom", "vol1", "").String()
 	create := auth.ObjectProject(api.ProjectDefaultName).String() + "|" + string(auth.EntitlementCanCreateStorageVolumes)
-	fake.reset([]string{"alice|" + create, "alice|" + parent + "|can_view"}, nil, nil)
+	fake.reset([]string{"alice|" + create, "alice|" + parent + "|can_edit"}, nil, nil)
 
 	body := s.jsonBody(api.StorageVolumesPost{Name: "copy1", Type: "custom", Source: api.StorageVolumeSource{Type: "copy", Name: "vol1/snap0"}})
 	r := httptest.NewRequest(http.MethodPost, "/1.0/storage-pools/dirpool/volumes?project=default", bytes.NewReader(body))
@@ -967,7 +975,7 @@ func (s *issue465Suite) TestLocalSnapshotCopySourceCheck() {
 
 	checks := fake.recorded()
 	s.Req.GreaterOrEqual(len(checks), 2)
-	s.Equal([]string{"alice|" + create, "alice|" + parent + "|can_view"}, checks[:2])
+	s.Equal([]string{"alice|" + create, "alice|" + parent + "|can_edit"}, checks[:2])
 
 	// Let the accepted copy operation end before the daemon stops.
 	result := api.ResponseRaw{}

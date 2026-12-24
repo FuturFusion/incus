@@ -12,6 +12,7 @@ import (
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/shared/api"
 )
 
@@ -144,6 +145,14 @@ func (s *instanceSnapshotVolumeRefsTestSuite) isvrLoad(name string) instance.Ins
 	return inst
 }
 
+// isvrRestore restores the snapshot "s1" of "c1". The steps of a restore only share its lock through its API operation.
+func (s *instanceSnapshotVolumeRefsTestSuite) isvrRestore(diskOnly bool) error {
+	inst := s.isvrLoad("c1")
+	inst.SetOperation(&operations.Operation{})
+
+	return inst.Restore(s.isvrLoad("c1/s1"), false, diskOnly)
+}
+
 func (s *instanceSnapshotVolumeRefsTestSuite) isvrUpdate(inst instance.Instance, devices deviceConfig.Devices) {
 	err := inst.Update(db.InstanceArgs{
 		Name:         inst.Name(),
@@ -191,7 +200,7 @@ func (s *instanceSnapshotVolumeRefsTestSuite) isvrRestoreFixture() {
 }
 
 func (s *instanceSnapshotVolumeRefsTestSuite) isvrRestorePlain() {
-	err := s.isvrLoad("c1").Restore(s.isvrLoad("c1/s1"), false, false)
+	err := s.isvrRestore(false)
 	s.Req.NoError(err)
 	dev := s.isvrLoad("c1").LocalDevices()["data"]
 	s.Equal("data", dev["source"])
@@ -255,7 +264,7 @@ func (s *instanceSnapshotVolumeRefsTestSuite) TestRestoreMissingVolume() {
 // TestRestoreHeldDisk is a control for a dependency the instance still holds.
 func (s *instanceSnapshotVolumeRefsTestSuite) TestRestoreHeldDisk() {
 	s.isvrRestoreFixture()
-	err := s.isvrLoad("c1").Restore(s.isvrLoad("c1/s1"), false, false)
+	err := s.isvrRestore(false)
 	s.Req.NoError(err)
 
 	s.Equal("true", s.isvrLoad("c1").LocalDevices()["data"]["dependent"])
@@ -271,7 +280,7 @@ func (s *instanceSnapshotVolumeRefsTestSuite) TestDiskOnlyRestore() {
 	delete(devices, "data")
 	s.isvrUpdate(inst, devices)
 
-	err := s.isvrLoad("c1").Restore(s.isvrLoad("c1/s1"), false, true)
+	err := s.isvrRestore(true)
 	s.Req.NoError(err)
 	s.Equal(devices, s.isvrLoad("c1").LocalDevices())
 	flag, _ := s.isvrVolumeState("data")
@@ -399,7 +408,7 @@ func (s *instanceSnapshotVolumeRefsTestSuite) TestRestoreSameNameOtherPool() {
 	other := deviceConfig.Device{"type": "disk", "path": "/other", "pool": "isvrPool2", "source": "data", "dependent": "true"}
 	s.isvrInstance("c1", deviceConfig.Devices{"data": isvrDisk("data", "/mnt", true)}, deviceConfig.Devices{"data": isvrDisk("data", "/mnt", true), "other": other})
 
-	s.Req.NoError(s.isvrLoad("c1").Restore(s.isvrLoad("c1/s1"), false, false))
+	s.Req.NoError(s.isvrRestore(false))
 	devices := s.isvrLoad("c1").LocalDevices()
 	s.Equal("true", devices["data"]["dependent"])
 	s.NotContains(devices["other"], "dependent")

@@ -294,6 +294,7 @@ func (s *containerTestSuite) TestIssue185RefreshSinkNewDependentDisk() {
 				req.Source.Refresh = tt.moveRefresh
 				req.Source.Source = req.Name
 				r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+				r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
 			}
 
 			var resp response.Response

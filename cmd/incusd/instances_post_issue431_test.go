@@ -13,6 +13,8 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/shared/api"
 )
 
@@ -56,6 +58,7 @@ func (s *containerTestSuite) issue431Receive(target instance.Instance, req api.I
 		req.Source.Refresh = false
 		req.Source.Source = req.Name
 		r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
+		r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
 	}
 
 	if nilRequest {
@@ -318,6 +321,7 @@ func (s *containerTestSuite) TestIssue431MoveSnapshotDevices() {
 			if tt.restore {
 				snap, err := instance.LoadByProjectAndName(st, api.ProjectDefaultName, name+"/s2")
 				require.NoError(err)
+				stored.SetOperation(&operations.Operation{})
 				require.NoError(stored.Restore(snap, false, false))
 				stored, err = instance.LoadByProjectAndName(st, api.ProjectDefaultName, name)
 				require.NoError(err)

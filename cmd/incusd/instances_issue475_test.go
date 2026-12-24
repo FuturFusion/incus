@@ -219,7 +219,6 @@ func (s *issue475Suite) TestSourceAccess() {
 	view := issue475Key(api.ProjectDefaultName, "c1", auth.EntitlementCanView)
 	namedEdit := issue475Key("p475", "c1", auth.EntitlementCanEdit)
 	namedManage := issue475Key("p475", "c1", auth.EntitlementCanManageSnapshots)
-	namedView := issue475Key("p475", "c1", auth.EntitlementCanView)
 
 	// The pull bodies that clusterCopyContainerInternal sends.
 	senderPull := s.jsonBody(api.InstancePost{Migration: true, InstanceOnly: true, Devices: api.DevicesMap{"root": {"type": "disk", "path": "/", "pool": "pool1"}}, AllowInconsistent: true})
@@ -241,19 +240,19 @@ func (s *issue475Suite) TestSourceAccess() {
 		checks   []string
 		message  string // A substring of the refusal.
 	}{
-		// A member's stateless pull of a copy source only needs the copy's own source entitlement.
-		{name: "instance-sender-pull", body: senderPull, grants: []string{view}, allowed: true, checks: []string{edit, view}},
-		{name: "instance-pull-named-project", project: "p475", body: pull, grants: []string{namedView}, allowed: true, checks: []string{namedEdit, namedView}},
-		{name: "instance-pull-inert-fields", body: s.jsonBody(api.InstancePost{Migration: true, Name: "c2", Refresh: true, Config: api.ConfigMap{"user.issue475": "yes"}, Profiles: []string{"default"}}), grants: []string{view}, allowed: true, checks: []string{edit, view}},
-		{name: "snapshot-pull", snapshot: true, project: "p475", body: snapshotPull, grants: []string{namedView}, allowed: true, checks: []string{namedManage, namedView}},
-		{name: "snapshot-pull-inert-fields", snapshot: true, body: []byte(`{"migration": true, "pool": "pool2", "project": "p2"}`), grants: []string{view}, allowed: true, checks: []string{manage, view}},
-		{name: "instance-pull-empty-target", query: "&target=", body: pull, grants: []string{view}, allowed: true, checks: []string{edit, view}},
-		{name: "snapshot-pull-raw-migration", snapshot: true, body: []byte(`{"migration": true, "Migration": false}`), grants: []string{view}, allowed: true, checks: []string{manage, view}},
-		{name: "instance-pull-unknown-field-trailing", body: []byte(`{"migration": true, "issue475_unknown": 1} not json`), grants: []string{view}, allowed: true, checks: []string{edit, view}},
+		// A member's stateless pull of a copy source needs the copy's own source entitlement, edit access.
+		{name: "instance-sender-pull", body: senderPull, grants: []string{edit}, allowed: true, checks: []string{edit}},
+		{name: "instance-pull-named-project", project: "p475", body: pull, grants: []string{namedEdit}, allowed: true, checks: []string{namedEdit}},
+		{name: "instance-pull-inert-fields", body: s.jsonBody(api.InstancePost{Migration: true, Name: "c2", Refresh: true, Config: api.ConfigMap{"user.issue475": "yes"}, Profiles: []string{"default"}}), grants: []string{edit}, allowed: true, checks: []string{edit}},
+		{name: "snapshot-pull", snapshot: true, project: "p475", body: snapshotPull, grants: []string{namedEdit}, allowed: true, checks: []string{namedManage, namedEdit}},
+		{name: "snapshot-pull-inert-fields", snapshot: true, body: []byte(`{"migration": true, "pool": "pool2", "project": "p2"}`), grants: []string{edit}, allowed: true, checks: []string{manage, edit}},
+		{name: "instance-pull-empty-target", query: "&target=", body: pull, grants: []string{edit}, allowed: true, checks: []string{edit}},
+		{name: "snapshot-pull-raw-migration", snapshot: true, body: []byte(`{"migration": true, "Migration": false}`), grants: []string{edit}, allowed: true, checks: []string{manage, edit}},
+		{name: "instance-pull-unknown-field-trailing", body: []byte(`{"migration": true, "issue475_unknown": 1} not json`), grants: []string{edit}, allowed: true, checks: []string{edit}},
 
 		// Everything else keeps the route's entitlement.
 		{name: "direct-instance-pull", body: senderPull, direct: true, grants: []string{view}, checks: []string{edit}},
-		{name: "direct-snapshot-pull", snapshot: true, body: snapshotPull, direct: true, grants: []string{view}, checks: []string{manage}},
+		{name: "direct-snapshot-pull", snapshot: true, body: snapshotPull, direct: true, grants: []string{edit}, checks: []string{manage}},
 		{name: "instance-rename", body: s.jsonBody(api.InstancePost{Name: "c2"}), grants: []string{view}, checks: []string{edit}},
 		{name: "instance-pool-move-without-migration", body: s.jsonBody(api.InstancePost{Pool: "pool2"}), grants: []string{view}, checks: []string{edit}},
 		{name: "instance-pool-move", body: s.jsonBody(api.InstancePost{Migration: true, Pool: "pool2"}), grants: []string{view}, checks: []string{edit}},
@@ -265,21 +264,22 @@ func (s *issue475Suite) TestSourceAccess() {
 		{name: "instance-push", body: []byte(`{"migration": true, "target": {}}`), grants: []string{view}, checks: []string{edit}},
 		{name: "instance-wrong-type", body: []byte(`{"migration": "true"}`), grants: []string{view}, checks: []string{edit}},
 		{name: "instance-malformed", body: []byte(`{"migration": true`), grants: []string{view}, checks: []string{edit}},
-		{name: "snapshot-rename", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "snap1"}), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-typed-migration-only", snapshot: true, body: []byte(`{"Migration": true}`), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-migration-null", snapshot: true, body: []byte(`{"migration": true, "migration": null}`), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-live", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Migration: true, Live: true}), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-move", snapshot: true, body: []byte(`{"migration": true, "move": true}`), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-push", snapshot: true, body: []byte(`{"migration": true, "target": {}}`), grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-member-target", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{view}, checks: []string{manage}},
-		{name: "snapshot-decode-error", snapshot: true, body: []byte(`{"migration": true, "pool": 1}`), grants: []string{view}, checks: []string{manage}},
+		{name: "snapshot-rename", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "snap1"}), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-typed-migration-only", snapshot: true, body: []byte(`{"Migration": true}`), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-migration-null", snapshot: true, body: []byte(`{"migration": true, "migration": null}`), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-live", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Migration: true, Live: true}), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-move", snapshot: true, body: []byte(`{"migration": true, "move": true}`), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-push", snapshot: true, body: []byte(`{"migration": true, "target": {}}`), grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-member-target", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{edit}, checks: []string{manage}},
+		{name: "snapshot-decode-error", snapshot: true, body: []byte(`{"migration": true, "pool": 1}`), grants: []string{edit}, checks: []string{manage}},
 
 		// The fallback never replaces an authorization decision it doesn't have.
-		{name: "instance-pull-no-view", body: pull, checks: []string{edit, view}, message: edit},
+		{name: "instance-pull-view-only", body: pull, grants: []string{view}, checks: []string{edit, edit}, message: edit},
+		{name: "snapshot-pull-view-only", snapshot: true, body: snapshotPull, grants: []string{view}, checks: []string{manage, edit}, message: manage},
 		{name: "instance-pull-editor", body: pull, grants: []string{edit}, allowed: true, checks: []string{edit}},
 		{name: "snapshot-pull-manager", snapshot: true, body: snapshotPull, grants: []string{manage}, allowed: true, checks: []string{manage}},
 		{name: "instance-pull-primary-failure", body: pull, grants: []string{view}, failures: map[string]error{edit: backend}, checks: []string{edit}, message: "issue475 backend failure"},
-		{name: "instance-pull-fallback-failure", body: pull, failures: map[string]error{view: backend}, checks: []string{edit, view}, message: "issue475 backend failure"},
+		{name: "snapshot-pull-fallback-failure", snapshot: true, body: snapshotPull, failures: map[string]error{edit: backend}, checks: []string{manage, edit}, message: "issue475 backend failure"},
 	}
 
 	for _, tc := range cases {
@@ -343,12 +343,12 @@ func (s *issue475Suite) TestSourceAccess() {
 
 	// The check reads at most 1 MiB, and the handler gets every byte back from the original body.
 	s.Run("body-replay-past-limit", func() {
-		fake.reset([]string{view}, nil, nil)
-		sent := append(append([]byte{}, pull...), bytes.Repeat([]byte(" "), 1024*1024)...)
+		fake.reset([]string{edit}, nil, nil)
+		sent := append(append([]byte{}, snapshotPull...), bytes.Repeat([]byte(" "), 1024*1024)...)
 		sent = append(sent, []byte("trailer")...)
 		body := &issue475Body{reader: bytes.NewReader(sent)}
-		r := s.accessRequest("/1.0/instances/c1?project=default", body, true, "alice", map[string]string{"name": "c1"})
-		s.Equal(response.EmptySyncResponse, instanceCmd.Post.AccessHandler(s.d, r))
+		r := s.accessRequest("/1.0/instances/c1/snapshots/snap0?project=default", body, true, "alice", map[string]string{"name": "c1", "snapshotName": "snap0"})
+		s.Equal(response.EmptySyncResponse, instanceSnapshotCmd.Post.AccessHandler(s.d, r))
 		s.LessOrEqual(body.read, 1024*1024)
 
 		rest, err := io.ReadAll(r.Body)
@@ -360,13 +360,13 @@ func (s *issue475Suite) TestSourceAccess() {
 
 	// A body that fails to read is not an export, and the handler sees the same bytes and the same failure.
 	s.Run("body-read-error", func() {
-		fake.reset([]string{view}, nil, nil)
+		fake.reset([]string{edit}, nil, nil)
 
 		// A complete pull export precedes the failure, so only the read failure refuses the fallback.
 		readErr := errors.New("issue475 read failure")
 		body := &issue475Body{reader: io.MultiReader(bytes.NewReader(pull), iotest.ErrReader(readErr))}
-		r := s.accessRequest("/1.0/instances/c1?project=default", body, true, "alice", map[string]string{"name": "c1"})
-		resp := instanceCmd.Post.AccessHandler(s.d, r)
+		r := s.accessRequest("/1.0/instances/c1/snapshots/snap0?project=default", body, true, "alice", map[string]string{"name": "c1", "snapshotName": "snap0"})
+		resp := instanceSnapshotCmd.Post.AccessHandler(s.d, r)
 		s.Require().NotEqual(response.EmptySyncResponse, resp)
 		recorder := httptest.NewRecorder()
 		s.Require().NoError(resp.Render(recorder))
@@ -619,12 +619,19 @@ func (s *issue475Suite) TestSourceAccessTLS() {
 		}
 	}
 
-	// A view-only user of a fine-grained authorizer.
+	// A user of a fine-grained authorizer who may edit the source but not manage its snapshots.
 	fake = s.fake("oidc", "tls")
-	fake.reset([]string{issue475Key(api.ProjectDefaultName, "c1", auth.EntitlementCanView)}, nil, nil)
+	fake.reset([]string{issue475Key(api.ProjectDefaultName, "c1", auth.EntitlementCanEdit)}, nil, nil)
 	run([]tlsCase{
 		{name: "member-instance-pull", client: member, path: instancePath, body: pull, user: "alice", protocol: api.AuthenticationMethodOIDC, allowed: true, checked: "alice"},
 		{name: "member-snapshot-pull", client: member, path: snapshotPath, body: snapshotPull, user: "alice", protocol: api.AuthenticationMethodOIDC, allowed: true, checked: "alice"},
+	})
+
+	// A view-only user.
+	fake.reset([]string{issue475Key(api.ProjectDefaultName, "c1", auth.EntitlementCanView)}, nil, nil)
+	run([]tlsCase{
+		{name: "member-instance-pull-view-only", client: member, path: instancePath, body: pull, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
+		{name: "member-snapshot-pull-view-only", client: member, path: snapshotPath, body: snapshotPull, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
 		{name: "member-instance-rename", client: member, path: instancePath, body: rename, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
 		{name: "member-instance-live", client: member, path: instancePath, body: live, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
 		{name: "member-instance-push", client: member, path: instancePath, body: push, user: "alice", protocol: api.AuthenticationMethodOIDC, checked: "alice"},
@@ -738,53 +745,53 @@ func (s *issue475Suite) TestRoutedCopy() {
 		checks    []string
 	}{
 		{
-			name:     "instance-view-only",
+			name:     "instance-editor",
 			source:   "c1",
-			grants:   []string{create, view},
+			grants:   []string{create, edit},
 			status:   http.StatusConflict,
 			message:  issue475Sentinel,
 			posts:    1,
 			instance: instancePull,
-			checks:   []string{create, view, edit, view},
+			checks:   []string{create, edit, edit},
 		},
 		{
-			name:     "snapshot-view-only",
+			name:     "snapshot-editor",
 			source:   "c1/snap0",
-			grants:   []string{create, view},
+			grants:   []string{create, edit},
 			status:   http.StatusConflict,
 			message:  issue475Sentinel,
 			posts:    1,
 			snapshot: snapshotPull,
-			checks:   []string{create, view, manage, view},
+			checks:   []string{create, edit, manage, edit},
 		},
 		{
 			// A copy request that a member forwarded keeps its requestor up to the source.
-			name:      "instance-view-only-forwarded",
+			name:      "instance-editor-forwarded",
 			source:    "c1",
 			forwarded: true,
-			grants:    []string{create, view},
+			grants:    []string{create, edit},
 			status:    http.StatusConflict,
 			message:   issue475Sentinel,
 			posts:     1,
 			instance:  instancePull,
-			checks:    []string{create, view, edit, view},
+			checks:    []string{create, edit, edit},
 		},
 		{
 			// A routed copy never transfers the source's running state, so asking for it still pulls a stateless export.
-			name:     "instance-live-view-only",
+			name:     "instance-live-editor",
 			source:   "c1",
 			live:     true,
-			grants:   []string{create, view},
+			grants:   []string{create, edit},
 			status:   http.StatusConflict,
 			message:  issue475Sentinel,
 			posts:    1,
 			instance: instancePull,
-			checks:   []string{create, view, edit, view},
+			checks:   []string{create, edit, edit},
 		},
 		{
 			name:    "no-create",
 			source:  "c1",
-			grants:  []string{view},
+			grants:  []string{edit},
 			denied:  true,
 			status:  http.StatusForbidden,
 			message: create,
@@ -792,42 +799,42 @@ func (s *issue475Suite) TestRoutedCopy() {
 		},
 		{
 			// Without the copy's own source access the copy is refused before anything is pulled.
-			name:    "instance-no-view",
+			name:    "instance-view-only",
 			source:  "c1",
-			grants:  []string{create, edit},
+			grants:  []string{create, view},
 			status:  http.StatusForbidden,
-			message: view,
-			checks:  []string{create, view},
+			message: edit,
+			checks:  []string{create, edit},
 		},
 		{
 			// The source check also precedes a copy routed to another member.
-			name:    "instance-no-view-targeted",
+			name:    "instance-view-only-targeted",
 			source:  "c1",
 			target:  "member2",
-			grants:  []string{create, edit},
+			grants:  []string{create, view},
 			status:  http.StatusForbidden,
-			message: view,
-			checks:  []string{create, view},
+			message: edit,
+			checks:  []string{create, edit},
 		},
 		{
-			name:      "instance-no-view-targeted-forwarded",
+			name:      "instance-view-only-targeted-forwarded",
 			source:    "c1",
 			target:    "member2",
 			forwarded: true,
-			grants:    []string{create, edit},
+			grants:    []string{create, view},
 			status:    http.StatusForbidden,
 			message:   view,
-			checks:    []string{create, view},
+			checks:    []string{create, edit},
 		},
 		{
 			// The copy's own check uses the copy request, not the request of the pull.
-			name:    "instance-view-on-export-only",
+			name:    "instance-edit-on-export-only",
 			source:  "c1",
-			grants:  []string{create, view},
-			paths:   map[string]string{view: "/1.0/instances/c1"},
+			grants:  []string{create, edit},
+			paths:   map[string]string{edit: "/1.0/instances/c1"},
 			status:  http.StatusForbidden,
-			message: view,
-			checks:  []string{create, view},
+			message: edit,
+			checks:  []string{create, edit},
 		},
 	}
 
@@ -904,7 +911,7 @@ func (s *issue475Suite) TestRoutedCopy() {
 	}
 }
 
-// TestRunRecheck checks that the periodic access recheck keeps a member's stateless copy export running on can_view.
+// TestRunRecheck checks that the periodic access recheck keeps a member's stateless copy export running on can_edit.
 func (s *issue475Suite) TestRunRecheck() {
 	fake := s.fake("oidc")
 	st := s.d.State()
@@ -984,24 +991,23 @@ func (s *issue475Suite) TestRunRecheck() {
 		cancelled bool
 	}{
 		// A member's stateless copy export needs the copy's own source entitlement while it runs.
-		{name: "instance-view-only", body: pull, grants: []string{view}, recheck: []string{view}},
-		{name: "snapshot-view-only", snapshot: true, body: snapshotPull, grants: []string{view}, recheck: []string{view}},
-		{name: "instance-view-revoked", body: pull, grants: []string{view}, cancelled: true},
-		{name: "snapshot-view-revoked", snapshot: true, body: snapshotPull, grants: []string{view}, cancelled: true},
+		{name: "instance-editor", body: pull, grants: []string{edit}, recheck: []string{edit}},
+		{name: "snapshot-editor", snapshot: true, body: snapshotPull, grants: []string{edit}, recheck: []string{edit}},
+		{name: "instance-edit-revoked", body: pull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
+		{name: "snapshot-edit-revoked", snapshot: true, body: snapshotPull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
 
 		// The fallback never replaces the operation's own entitlement.
-		{name: "instance-edit-without-view", body: pull, grants: []string{edit}, recheck: []string{edit}},
-		{name: "snapshot-manage-without-view", snapshot: true, body: snapshotPull, grants: []string{manage}, recheck: []string{manage}},
+		{name: "snapshot-manage-without-edit", snapshot: true, body: snapshotPull, grants: []string{manage, edit}, recheck: []string{manage}},
 
-		// An export admitted on today's entitlement is marked by its shape too, and a failed fallback check cancels nothing.
-		{name: "instance-editor-demoted-to-view", body: pull, grants: []string{edit, view}, recheck: []string{view}},
-		{name: "instance-fallback-failure", body: pull, grants: []string{view}, failures: map[string]error{view: api.StatusErrorf(http.StatusInternalServerError, "issue475 backend failure")}},
+		// An export admitted on the operation's entitlement is marked by its shape too, and a failed fallback check cancels nothing.
+		{name: "snapshot-manager-demoted-to-edit", snapshot: true, body: snapshotPull, grants: []string{manage, edit}, recheck: []string{edit}},
+		{name: "snapshot-fallback-failure", snapshot: true, body: snapshotPull, grants: []string{edit}, failures: map[string]error{edit: api.StatusErrorf(http.StatusInternalServerError, "issue475 backend failure")}},
 
 		// Every other export keeps the operation's own entitlement.
 		{name: "instance-direct-editor-demoted", direct: true, body: pull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
-		{name: "snapshot-targeted-manager-demoted", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{manage, view}, recheck: []string{view}, cancelled: true},
+		{name: "snapshot-targeted-manager-demoted", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{manage, edit}, recheck: []string{edit}, cancelled: true},
 		{name: "instance-stopped-live-editor-demoted", body: s.jsonBody(api.InstancePost{Migration: true, Live: true}), grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
-		{name: "snapshot-live-manager-demoted", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "c1", Migration: true, Live: true}), grants: []string{manage, view}, recheck: []string{view}, cancelled: true},
+		{name: "snapshot-live-manager-demoted", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "c1", Migration: true, Live: true}), grants: []string{manage, edit}, recheck: []string{edit}, cancelled: true},
 		{name: "instance-move-editor-demoted", body: s.jsonBody(api.InstancePost{Migration: true, Move: true}), grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
 	}
 
@@ -1033,7 +1039,7 @@ func (s *issue475Suite) TestRunRecheck() {
 		}
 
 		s.Run(name, func() {
-			fake.reset([]string{view}, nil, nil)
+			fake.reset([]string{edit}, nil, nil)
 			op := start(snapshot, true, "", body)
 			defer finish(op)
 

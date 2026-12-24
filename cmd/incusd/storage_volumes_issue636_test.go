@@ -89,11 +89,12 @@ func (s *issue636Suite) TestRenameOrMoveRefused() {
 		volume     string
 		body       string
 		targetPool int64
+		wantCode   int
 		want       string
 	}{
-		{name: "rename, running instance", volume: "attached", body: `{"name": "new"}`, targetPool: poolID, want: "Volume is still in use by running instances"},
-		{name: "move, running instance", volume: "attached", body: `{"name": "new", "pool": "other"}`, targetPool: otherPoolID, want: "Volume is still in use by running instances"},
-		{name: "rename, used by the daemon", volume: "backups", body: `{"name": "new"}`, targetPool: poolID, want: "Volume is used by Incus itself and cannot be renamed"},
+		{name: "rename, running instance", volume: "attached", body: `{"name": "new"}`, targetPool: poolID, wantCode: http.StatusConflict, want: "Volume is still in use by running instances"},
+		{name: "move, running instance", volume: "attached", body: `{"name": "new", "pool": "other"}`, targetPool: otherPoolID, wantCode: http.StatusConflict, want: "Volume is still in use by running instances"},
+		{name: "rename, used by the daemon", volume: "backups", body: `{"name": "new"}`, targetPool: poolID, wantCode: http.StatusForbidden, want: "Volume is used by Incus itself"},
 	} {
 		s.Run(tt.name, func() {
 			require := s.Require()
@@ -106,7 +107,7 @@ func (s *issue636Suite) TestRenameOrMoveRefused() {
 			w := httptest.NewRecorder()
 			err := storagePoolVolumePost(s.d, r.WithContext(context.WithValue(r.Context(), request.CtxProtocol, "unix"))).Render(w)
 			require.NoError(err)
-			require.Equal(http.StatusConflict, w.Code, w.Body.String())
+			require.Equal(tt.wantCode, w.Code, w.Body.String())
 
 			var result api.Response
 			err = json.NewDecoder(w.Body).Decode(&result)

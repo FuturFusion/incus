@@ -338,7 +338,8 @@ func (s *issue496Suite) TestClustered() {
 		// Other POST shapes retain their existing entitlements and member selection.
 		{"migration-without-source", post, "POST", "dirpool", "custom", "vol1", "", "member2", `{"name":"vol9","migration":true}`, false, []string{editTarget}, http.StatusOK, []string{editTarget}},
 		{"source-without-migration", post, "POST", "dirpool", "custom", "vol1", "", "none", `{"name":"vol9","source":{"location":"member2"}}`, false, []string{editLocal}, http.StatusOK, []string{editLocal}},
-		{"copy-source-fallback", post, "POST", "dirpool", "custom", "vol1", "", "", `{"name":"vol9","migration":true}`, true, []string{viewLocal}, http.StatusOK, []string{editLocal, viewLocal}},
+		{"copy-source-view-only", post, "POST", "dirpool", "custom", "vol1", "", "", `{"name":"vol9","migration":true}`, true, []string{viewLocal}, http.StatusForbidden, []string{editLocal, editLocal}},
+		{"copy-source-fallback", snapshot, "POST", "dirpool", "custom", "vol1", "/snapshots/snap0", "", `{"name":"snap0","migration":true}`, true, []string{editLocal}, http.StatusOK, []string{manageLocal, editLocal}},
 		{"snapshot-move-shaped-body", snapshot, "POST", "dirpool", "custom", "vol1", "/snapshots/snap0", "none", `{"name":"snap1","migration":true,"source":{"location":"member2"}}`, false, []string{manageLocal}, http.StatusOK, []string{manageLocal}},
 
 		// Shared volumes never gain a member element from the target query.

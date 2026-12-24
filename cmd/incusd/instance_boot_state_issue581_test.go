@@ -224,8 +224,10 @@ func (s *issue581BootStateSuite) TestFailedDeviceChange() {
 // TestEject checks that a disk ejected by the guest records the addresses of the others.
 func (s *issue581BootStateSuite) TestEject() {
 	inst := s.createVM("v1", issue581BootState(4), false)
+	imagePath := filepath.Join(s.T().TempDir(), "cd.iso")
+	s.Req.NoError(os.WriteFile(imagePath, make([]byte, 2048), 0o600))
 	devices := inst.LocalDevices().Clone()
-	devices["cd"] = deviceConfig.Device{"type": "none"}
+	devices["cd"] = deviceConfig.Device{"type": "disk", "source": imagePath}
 	s.Req.NoError(s.update(inst, maps.Clone(inst.LocalConfig()), devices, true))
 
 	s.run(inst, true, 5)
