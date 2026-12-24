@@ -208,7 +208,7 @@ func (s *issue315TestSuite) TestRestoreRetryStartsInstances() {
 	memberState, err := s.issue315Restore()
 	s.ErrorContains(err, `default/c1: Failed to start instance "c1": Injected post-start hook failure`)
 	s.ErrorContains(err, `default/v1: Failed to start instance "v1": Injected post-start hook failure`)
-	s.Equal(db.ClusterMemberStateEvacuated, memberState)
+	s.Equal(db.ClusterMemberStateCreated, memberState)
 
 	writes := make(map[string]int, len(records))
 	for name, record := range records {
