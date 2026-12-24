@@ -301,6 +301,32 @@ type udpSession struct {
 	target    net.Conn
 	timer     *time.Timer
 	timerLock sync.Mutex
+	lastUsed  atomic.Int64
+}
+
+// used restarts the idle time of the session.
+func (s *udpSession) used() {
+	s.lastUsed.Store(time.Now().UnixNano())
+
+	s.timerLock.Lock()
+	s.timer.Reset(30 * time.Minute)
+	s.timerLock.Unlock()
+}
+
+// removeIdlestUDPSession takes out the session that was idle for the longest time, the lock must be held.
+func removeIdlestUDPSession() *udpSession {
+	var idlest *udpSession
+	idlestKey := ""
+	for key, session := range udpSessions {
+		if idlest == nil || session.lastUsed.Load() < idlest.lastUsed.Load() {
+			idlest = session
+			idlestKey = key
+		}
+	}
+
+	delete(udpSessions, idlestKey)
+
+	return idlest
 }
 
 func (c *cmdForkproxy) command() *cobra.Command {
@@ -796,12 +822,6 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 
 				udpSessionsLock.Lock()
 				us, ok := udpSessions[key]
-				if !ok && len(udpSessions) >= forkproxyMaxSessions {
-					udpSessionsLock.Unlock()
-					proxyWarn("Too many UDP sessions, dropping datagram")
-					continue
-				}
-
 				udpSessionsLock.Unlock()
 
 				if !ok {
@@ -816,6 +836,7 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 						target: dc,
 					}
 
+					us.lastUsed.Store(time.Now().UnixNano())
 					us.timer = time.AfterFunc(30*time.Minute, func() {
 						_ = us.target.Close()
 
@@ -828,6 +849,7 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 					})
 
 					// Another datagram may have created the session meanwhile.
+					var evicted *udpSession
 					udpSessionsLock.Lock()
 					existing, exists := udpSessions[key]
 					if exists {
@@ -835,19 +857,27 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 						_ = dc.Close()
 						us = existing
 					} else {
+						if len(udpSessions) >= forkproxyMaxSessions {
+							evicted = removeIdlestUDPSession()
+						}
+
 						udpSessions[key] = us
 					}
 
 					udpSessionsLock.Unlock()
+
+					if evicted != nil {
+						proxyWarn("Too many UDP sessions, ending the one that was idle for the longest time")
+						evicted.timer.Stop()
+						_ = evicted.target.Close()
+					}
 
 					if !exists {
 						go func() { _ = proxyCopy(src, dc) }()
 					}
 				}
 
-				us.timerLock.Lock()
-				us.timer.Reset(30 * time.Minute)
-				us.timerLock.Unlock()
+				us.used()
 
 				curSession = us
 				curKey = key
@@ -874,7 +904,7 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 
 				udpSessionsLock.Lock()
 				for _, v := range udpSessions {
-					if v.target.LocalAddr().String() == src.LocalAddr().String() {
+					if v.target == src {
 						us = v
 						break
 					}
@@ -885,9 +915,7 @@ func proxyCopy(dst net.Conn, src net.Conn) error {
 					return errors.New("Connection expired")
 				}
 
-				us.timerLock.Lock()
-				us.timer.Reset(30 * time.Minute)
-				us.timerLock.Unlock()
+				us.used()
 
 				nw, ew = dstUDP.WriteTo(buf[0:nr], us.client)
 			} else {
