@@ -17,8 +17,8 @@ import (
 	"github.com/lxc/incus/v7/shared/logger"
 )
 
-// tcpReplyTimeout is how long a TCP query has to be answered before its connection is dropped.
-const tcpReplyTimeout = 10 * time.Second
+// tcpReplyTimeout is how long a TCP query has to be answered, including building a large zone, before its connection is dropped.
+const tcpReplyTimeout = 60 * time.Second
 
 // tcpReader adds a write deadline to TCP connections as miekg/dns doesn't set one.
 type tcpReader struct {
