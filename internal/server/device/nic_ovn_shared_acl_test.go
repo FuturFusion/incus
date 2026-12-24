@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus/v7/internal/server/bgp"
+	clusterConfig "github.com/lxc/incus/v7/internal/server/cluster/config"
 	"github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
@@ -272,6 +273,16 @@ func newOVNSharedACLFixture(t *testing.T, sharedACLNames string) *ovnSharedACLFi
 	require.NoError(t, err)
 
 	f.nb, f.endpoint = newOVNSiblingNB(t)
+
+	// The networks of a restricted project get a generated MAC address on the uplink.
+	var globalConfig *clusterConfig.Config
+	err = c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		globalConfig, err = clusterConfig.Load(ctx, tx)
+		return err
+	})
+	require.NoError(t, err)
+
 	f.s = &state.State{
 		DB:         &db.DB{Cluster: c},
 		OS:         &sys.OS{},
@@ -280,6 +291,8 @@ func newOVNSharedACLFixture(t *testing.T, sharedACLNames string) *ovnSharedACLFi
 		OVS:        func() (*ovs.VSwitch, error) { return nil, errors.New("No OVS in this test") },
 		Endpoints:  &endpoints.Endpoints{},
 		ServerCert: func() *localtls.CertInfo { return nil },
+
+		GlobalConfig: globalConfig,
 	}
 
 	for _, name := range []string{"ovn1", "ovn2"} {
