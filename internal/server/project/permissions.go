@@ -2637,14 +2637,14 @@ func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string)
 		entityType, projectName, location, pathArgs, err := cluster.URLToEntityType(entry)
 		if err != nil {
 			// Network address sets, peers and zones aren't entity types.
-			collection, name, projectName, ok := networkCollectionURL(entry)
+			collection, name, collectionProject, ok := networkCollectionURL(entry)
 			if ok {
-				object = auth.ObjectNetworkZone(projectName, name)
+				object = auth.ObjectNetworkZone(collectionProject, name)
 				if collection == "network-address-sets" {
-					object = auth.ObjectNetworkAddressSet(projectName, name)
+					object = auth.ObjectNetworkAddressSet(collectionProject, name)
 				}
 
-				err = authorizer.CheckPermission(r.Context(), projectRequest(projectName), object, auth.EntitlementCanView)
+				err = authorizer.CheckPermission(r.Context(), projectRequest(collectionProject), object, auth.EntitlementCanView)
 				if err == nil {
 					usedBy = append(usedBy, entry)
 				}
