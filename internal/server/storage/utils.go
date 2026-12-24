@@ -916,6 +916,12 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 	}
 
+	// The image can change the owner of the top directory here too.
+	err = os.Chown(destPath, 0, 0)
+	if err != nil {
+		return -1, err
+	}
+
 	return imgSize, nil
 }
 
