@@ -109,18 +109,19 @@ func issue783VM(t *testing.T, retained bool) (*qemu, *bug107Monitor, *issue783Lo
 func issue783PID(t *testing.T, d *qemu) int {
 	t.Helper()
 
-	// The pid check wants "qemu-system" and the instance's UUID on the process's command line.
+	// The pid check wants "qemu-system" and the instance's UUID argument on the process's command line.
 	if d.localConfig["volatile.uuid"] == "" {
 		// A snapshot record validates the copied config, so this must be a real UUID.
 		d.localConfig["volatile.uuid"] = "00000000-0000-4000-8000-000000000783"
 	}
 
-	sleep, err := exec.LookPath("sleep")
+	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-x86_64", "-uuid", d.localConfig["volatile.uuid"])
+	input, err := cmd.StdinPipe()
 	require.NoError(t, err)
-	cmd := &exec.Cmd{Path: sleep, Args: []string{"qemu-system-x86_64-" + d.localConfig["volatile.uuid"], "60"}}
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
+		_ = input.Close()
 		_ = cmd.Wait()
 	})
 

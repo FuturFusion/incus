@@ -129,7 +129,7 @@ func issue63PID(t *testing.T, d *qemu) {
 	t.Helper()
 
 	d.localConfig["volatile.uuid"] = d.Name()
-	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-issue63", d.Name())
+	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-issue63", "-uuid", d.Name())
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

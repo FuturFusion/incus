@@ -224,7 +224,7 @@ func issue649MergeOutcome(t *testing.T, test string) {
 	}
 }
 
-// issue649Process starts a sleeping process whose command line looks like the instance's QEMU, and returns its pid and its end.
+// issue649Process starts a waiting process whose command line looks like the instance's QEMU, and returns its pid and its end.
 func issue649Process(t *testing.T, d *qemu) (int, func()) {
 	t.Helper()
 
@@ -233,11 +233,13 @@ func issue649Process(t *testing.T, d *qemu) (int, func()) {
 	}
 
 	d.localConfig["volatile.uuid"] = "issue649-" + strconv.Itoa(os.Getpid())
-	process := exec.Command("sleep", "120")
-	process.Args = []string{"qemu-system-x86_64 " + d.localConfig["volatile.uuid"], "120"}
+	process := exec.Command("sh", "-c", "read unused", "qemu-system-x86_64", "-uuid", d.localConfig["volatile.uuid"])
+	input, err := process.StdinPipe()
+	require.NoError(t, err)
 	require.NoError(t, process.Start())
 	kill := sync.OnceFunc(func() {
 		_ = process.Process.Kill()
+		_ = input.Close()
 		_ = process.Wait()
 	})
 

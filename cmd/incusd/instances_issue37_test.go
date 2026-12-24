@@ -123,7 +123,7 @@ func (s *issue37Suite) TestLiveSweepKeepsLiveAndPublishesLost() {
 	inst := s.issue37Create("issue37-live")
 	instanceUUID := inst.LocalConfig()["volatile.uuid"]
 	s.Require().NotEmpty(instanceUUID)
-	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-issue37", instanceUUID)
+	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-issue37", "-uuid", instanceUUID)
 	input, err := cmd.StdinPipe()
 	s.Require().NoError(err)
 	err = cmd.Start()

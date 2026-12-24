@@ -173,7 +173,7 @@ func issue40Peer(t *testing.T, d *qemu) func() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*issue40Timeout)
 	t.Cleanup(cancel)
 	d.localConfig["volatile.uuid"] = d.Name()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIssue40NBDPeerHelper$", "-test.timeout=30s", "--", "qemu-system-issue40", d.Name())
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIssue40NBDPeerHelper$", "-test.timeout=30s", "--", "qemu-system-issue40", "-uuid", d.Name())
 	cmd.Env = append(os.Environ(), "INCUS_TEST_ISSUE40_NBD_PEER=1")
 
 	input, err := cmd.StdinPipe()
