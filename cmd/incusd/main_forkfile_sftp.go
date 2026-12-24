@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -27,6 +28,7 @@ type forkfileFile struct {
 
 	handlers *forkfileHandlers
 	path     string
+	writable bool
 }
 
 // Close closes the file and forgets about it.
@@ -58,7 +60,7 @@ func (h *forkfileHandlers) open(r *sftp.Request, flag int, mode os.FileMode) (*f
 		return nil, err
 	}
 
-	file := &forkfileFile{File: f, handlers: h, path: r.Filepath}
+	file := &forkfileFile{File: f, handlers: h, path: r.Filepath, writable: flag&(os.O_WRONLY|os.O_RDWR) != 0}
 
 	h.mu.Lock()
 	h.files[r.Filepath] = append(h.files[r.Filepath], file)
@@ -67,14 +69,22 @@ func (h *forkfileHandlers) open(r *sftp.Request, flag int, mode os.FileMode) (*f
 	return file, nil
 }
 
-// opened returns the file last opened at the path, if still open.
-func (h *forkfileHandlers) opened(path string) *forkfileFile {
+// opened returns the file last opened at the path, if still open, preferring one open for writing if needed.
+func (h *forkfileHandlers) opened(path string, writable bool) *forkfileFile {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	files := h.files[path]
 	if len(files) == 0 {
 		return nil
+	}
+
+	if writable {
+		for _, f := range slices.Backward(files) {
+			if f.writable {
+				return f
+			}
+		}
 	}
 
 	return files[len(files)-1]
@@ -214,14 +224,17 @@ func (f *forkfileFile) setstat(r *sftp.Request) error {
 func (h *forkfileHandlers) Filecmd(r *sftp.Request) error {
 	switch r.Method {
 	case "Setstat":
-		// The path may lead elsewhere by now, stick to the file if it's open.
-		f := h.opened(r.Filepath)
-		if f != nil {
-			return f.setstat(r)
-		}
-
 		flags := r.AttrFlags()
 		attrs := r.Attributes()
+
+		// The path may lead elsewhere by now, stick to the open file if the request was made on a handle.
+		// The server only sets a context on the requests made on a path.
+		if r.Context() == context.Background() {
+			f := h.opened(r.Filepath, flags.Size)
+			if f != nil {
+				return f.setstat(r)
+			}
+		}
 
 		if flags.Size {
 			err := os.Truncate(r.Filepath, int64(attrs.Size))
