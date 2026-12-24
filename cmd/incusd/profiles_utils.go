@@ -130,6 +130,13 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 
 			_, err = device.New(loaded, s, name, conf, false, func() map[string]string { return map[string]string{} }, func(map[string]string) error { return nil })
 			if err != nil {
+				// Only name instances of the profile's own project, the caller may not be allowed to see the others.
+				if inst.Project != p.Name {
+					logger.Warn("Refused profile update with an invalid device for instance", logger.Ctx{"project": inst.Project, "instance": inst.Name, "device": name, "err": err})
+
+					return fmt.Errorf("Invalid device %q for an instance in another project (see the server log)", name)
+				}
+
 				return fmt.Errorf("Invalid device %q for instance %q: %w", name, inst.Name, err)
 			}
 		}
