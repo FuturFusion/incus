@@ -671,9 +671,9 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		return response.InternalError(err)
 	}
 
-	// A member's stateless pull for a copy keeps running while its requestor may still view the source.
+	// A member's stateless pull for a copy keeps running while its requestor may still edit the source.
 	if copySourceExport {
-		op.SetRecheckFallback(auth.EntitlementCanView)
+		op.SetRecheckFallback(auth.EntitlementCanEdit)
 	}
 
 	return operations.OperationResponse(op)

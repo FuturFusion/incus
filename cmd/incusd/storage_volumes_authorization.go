@@ -17,7 +17,7 @@ import (
 
 // allowStorageVolumePost returns the access handler of a custom volume or volume snapshot POST.
 // A rename or move needs the mutation entitlement, while the export that a cluster member pulls as the source of a
-// copy only needs the copy's own source entitlement.
+// copy also takes the copy's own source entitlement.
 func allowStorageVolumePost(snapshot bool) func(d *Daemon, r *http.Request) response.Response {
 	entitlement := auth.EntitlementCanEdit
 	if snapshot {
@@ -29,7 +29,7 @@ func allowStorageVolumePost(snapshot bool) func(d *Daemon, r *http.Request) resp
 		return isStorageVolumeCopySourceExport(r, snapshot)
 	}
 
-	check := allowPermissionWithFallback(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanView, allowFallback, "poolName", "type", "volumeName", "location")
+	check := allowPermissionWithFallback(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanEdit, allowFallback, "poolName", "type", "volumeName", "location")
 
 	// Snapshot requests never move a volume between members.
 	if snapshot {
@@ -53,7 +53,7 @@ func allowStorageVolumePost(snapshot bool) func(d *Daemon, r *http.Request) resp
 
 			// Authorize the source volume that the member move exports and deletes.
 			if req.Migration && req.Source.Location != "" {
-				return allowPermissionWithFallbackAt(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanView, allowFallback, req.Source.Location, "poolName", "type", "volumeName", "location")(d, r)
+				return allowPermissionWithFallbackAt(auth.ObjectTypeStorageVolume, entitlement, auth.EntitlementCanEdit, allowFallback, req.Source.Location, "poolName", "type", "volumeName", "location")(d, r)
 			}
 		}
 
@@ -95,7 +95,7 @@ func isStorageVolumeCopySourceExport(r *http.Request, snapshot bool) bool {
 	return err == nil && req.Migration && req.Target == nil
 }
 
-// storageVolumeCopySourceCheck checks that the caller may view the source volume of a copy and returns the source's
+// storageVolumeCopySourceCheck checks that the caller may edit the source volume of a copy and returns the source's
 // effective project and pool. A snapshot is authorized on its parent volume, as on the snapshot endpoints.
 func storageVolumeCopySourceCheck(s *state.State, r *http.Request, destinationProject string, destinationPool string, source api.StorageVolumeSource) (string, string, error) {
 	sourceProject := destinationProject
@@ -141,7 +141,7 @@ func storageVolumeCopySourceCheck(s *state.State, r *http.Request, destinationPr
 		}
 	}
 
-	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(sourceProject, sourcePool, db.StoragePoolVolumeTypeNameCustom, volumeName, location), auth.EntitlementCanView)
+	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(sourceProject, sourcePool, db.StoragePoolVolumeTypeNameCustom, volumeName, location), auth.EntitlementCanEdit)
 	if err != nil {
 		return "", "", err
 	}

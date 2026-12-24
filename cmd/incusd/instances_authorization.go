@@ -19,7 +19,7 @@ func allowInstancePost(snapshot bool) func(d *Daemon, r *http.Request) response.
 		entitlement = auth.EntitlementCanManageSnapshots
 	}
 
-	return allowPermissionWithFallback(auth.ObjectTypeInstance, entitlement, auth.EntitlementCanView, func(r *http.Request) bool {
+	return allowPermissionWithFallback(auth.ObjectTypeInstance, entitlement, auth.EntitlementCanEdit, func(r *http.Request) bool {
 		return isInstanceCopySourceExport(r, snapshot)
 	}, "name")
 }
