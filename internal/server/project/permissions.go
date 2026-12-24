@@ -2516,8 +2516,12 @@ func AllowBackupTarget(tx *db.ClusterTx, projectName string) error {
 	return nil
 }
 
-// AllowSnapshotImport checks the project's restrictions against a snapshot received through a copy or migration.
-func AllowSnapshotImport(tx *db.ClusterTx, projectName string, args db.InstanceArgs) error {
+// AllowSnapshotImport checks the project's restrictions against the snapshots received through a copy or migration.
+func AllowSnapshotImport(tx *db.ClusterTx, projectName string, args ...db.InstanceArgs) error {
+	if len(args) == 0 {
+		return nil
+	}
+
 	info, err := fetchProject(tx, projectName, true)
 	if err != nil {
 		return err
@@ -2527,23 +2531,32 @@ func AllowSnapshotImport(tx *db.ClusterTx, projectName string, args db.InstanceA
 		return nil
 	}
 
-	profiles := make([]string, 0, len(args.Profiles))
-	for _, profile := range args.Profiles {
-		profiles = append(profiles, profile.Name)
+	snaps := make([]api.Instance, 0, len(args))
+	for _, snapArgs := range args {
+		profiles := make([]string, 0, len(snapArgs.Profiles))
+		for _, profile := range snapArgs.Profiles {
+			profiles = append(profiles, profile.Name)
+		}
+
+		snaps = append(snaps, api.Instance{
+			Name:    snapArgs.Name,
+			Project: projectName,
+			Type:    snapArgs.Type.String(),
+			InstancePut: api.InstancePut{
+				Config:   snapArgs.Config,
+				Devices:  snapArgs.Devices.CloneNative(),
+				Profiles: profiles,
+			},
+		})
 	}
 
-	snap := api.Instance{
-		Name:    args.Name,
-		Project: projectName,
-		Type:    args.Type.String(),
-		InstancePut: api.InstancePut{
-			Config:   args.Config,
-			Devices:  args.Devices.CloneNative(),
-			Profiles: profiles,
-		},
+	// A key that a restriction requires can come from a profile, as for an instance.
+	snaps, err = expandInstancesConfigAndDevices(snaps, info.Profiles)
+	if err != nil {
+		return err
 	}
 
-	return checkRestrictions(info.Project, []api.Instance{snap}, nil)
+	return checkRestrictions(info.Project, snaps, nil)
 }
 
 // AllowSnapshotCreation returns an error if any project-specific restriction is violated

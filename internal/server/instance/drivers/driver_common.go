@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/procfs"
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/migration"
 	"github.com/lxc/incus/v7/internal/server/backup"
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
@@ -51,6 +52,57 @@ import (
 	"github.com/lxc/incus/v7/shared/util"
 	"github.com/lxc/incus/v7/shared/validate"
 )
+
+// receivedSnapshotArgs returns the arguments for the record of a snapshot that's received through a migration.
+func receivedSnapshotArgs(inst instance.Instance, snap *migration.Snapshot, receivedVolumes *instance.DiskVolumeMap) *db.InstanceArgs {
+	snapArgs := instance.SnapshotProtobufToInstanceArgs(inst, snap)
+
+	// The snapshot's disks follow their dependent volumes to the names they're received under.
+	receivedVolumes.Remap(snapArgs.Devices)
+
+	// The offerHeader, depending on the case, stores information about either an InstanceSnapshot
+	// or a StorageVolumeSnapshot. In the Config, we pass information about the volume size,
+	// but an InstanceSnapshot config cannot have a 'size' key. This key should be removed
+	// before passing the data to the CreateInternal method.
+	delete(snapArgs.Config, "size")
+
+	// The snapshot's root, local or from the parent's profiles, must name the pool its volume is received into.
+	_, parentRootDiskDevice, err := internalInstance.GetRootDiskDevice(inst.ExpandedDevices().CloneNative())
+	if err != nil {
+		return snapArgs
+	}
+
+	snapRootDiskDeviceKey, snapRootDiskDevice, err := internalInstance.GetRootDiskDevice(db.ExpandInstanceDevices(snapArgs.Devices, inst.Profiles()).CloneNative())
+	if err == nil && snapRootDiskDevice["pool"] != parentRootDiskDevice["pool"] {
+		snapRootDiskDevice["pool"] = parentRootDiskDevice["pool"]
+		snapArgs.Devices[snapRootDiskDeviceKey] = snapRootDiskDevice
+	}
+
+	return snapArgs
+}
+
+// allowReceivedSnapshots checks that the instance's project allows the snapshots a migration brings along.
+func allowReceivedSnapshots(s *state.State, inst instance.Instance, snaps []*migration.Snapshot, receivedVolumes *instance.DiskVolumeMap) error {
+	if len(snaps) == 0 {
+		return nil
+	}
+
+	p := inst.Project()
+	err := project.AllowSnapshotCreation(&p)
+	if err != nil {
+		return err
+	}
+
+	// The snapshot config comes from the source.
+	snapsArgs := make([]db.InstanceArgs, 0, len(snaps))
+	for _, snap := range snaps {
+		snapsArgs = append(snapsArgs, *receivedSnapshotArgs(inst, snap, receivedVolumes))
+	}
+
+	return s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowSnapshotImport(tx, p.Name, snapsArgs...)
+	})
+}
 
 // Track last autorestart of an instance.
 var (

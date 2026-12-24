@@ -13968,9 +13968,17 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, args.RefreshExcludeOlder)
 
+		// Only request to send the snapshots that need updating.
+		syncSnapshotNames := make([]string, 0, len(syncSourceSnapshotIndexes))
+		syncSnapshots := make([]*migration.Snapshot, 0, len(syncSourceSnapshotIndexes))
+		for _, syncSourceSnapshotIndex := range syncSourceSnapshotIndexes {
+			syncSnapshotNames = append(syncSnapshotNames, sourceSnapshots[syncSourceSnapshotIndex].GetName())
+			syncSnapshots = append(syncSnapshots, sourceSnapshots[syncSourceSnapshotIndex])
+		}
+
 		// Refuse what isn't allowed in the project before deleting anything.
-		if len(syncSourceSnapshotIndexes) > 0 && args.ClusterMoveSourceName == "" {
-			err = project.AllowSnapshotCreation(&d.project)
+		if args.ClusterMoveSourceName == "" {
+			err = allowReceivedSnapshots(d.state, d, syncSnapshots, receivedVolumes)
 			if err != nil {
 				return err
 			}
@@ -13990,14 +13998,6 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			if err != nil {
 				return err
 			}
-		}
-
-		// Only request to send the snapshots that need updating.
-		syncSnapshotNames := make([]string, 0, len(syncSourceSnapshotIndexes))
-		syncSnapshots := make([]*migration.Snapshot, 0, len(syncSourceSnapshotIndexes))
-		for _, syncSourceSnapshotIndex := range syncSourceSnapshotIndexes {
-			syncSnapshotNames = append(syncSnapshotNames, sourceSnapshots[syncSourceSnapshotIndex].GetName())
-			syncSnapshots = append(syncSnapshots, sourceSnapshots[syncSourceSnapshotIndex])
 		}
 
 		respHeader.Snapshots = syncSnapshots
@@ -14241,8 +14241,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
 		if args.Snapshots {
 			// Snapshots may not be allowed in the project, but a move within it brings along what it already has.
-			if len(snapshots) > 0 && args.ClusterMoveSourceName == "" {
-				err := project.AllowSnapshotCreation(&d.project)
+			if args.ClusterMoveSourceName == "" {
+				err := allowReceivedSnapshots(d.state, d, snapshots, receivedVolumes)
 				if err != nil {
 					return err
 				}
@@ -14258,31 +14258,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				// Only create snapshot instance DB records if not doing a cluster same-name move.
 				// As otherwise the DB records will already exist.
 				if args.ClusterMoveSourceName != d.name {
-					snapArgs := instance.SnapshotProtobufToInstanceArgs(d, snap)
-
-					// The snapshot's disks follow their dependent volumes to the names they're received under.
-					receivedVolumes.Remap(snapArgs.Devices)
-
-					// The offerHeader, depending on the case, stores information about either an InstanceSnapshot
-					// or a StorageVolumeSnapshot. In the Config, we pass information about the volume size,
-					// but an InstanceSnapshot config cannot have a 'size' key. This key should be removed
-					// before passing the data to the CreateInternal method.
-					delete(snapArgs.Config, "size")
-
-					// The snapshot's root, local or from the parent's profiles, must name the pool its volume is received into.
-					snapRootDiskDeviceKey, snapRootDiskDevice, err := internalInstance.GetRootDiskDevice(db.ExpandInstanceDevices(snapArgs.Devices, d.Profiles()).CloneNative())
-					if err == nil && snapRootDiskDevice["pool"] != parentStoragePool {
-						snapRootDiskDevice["pool"] = parentStoragePool
-						snapArgs.Devices[snapRootDiskDeviceKey] = snapRootDiskDevice
-					}
-
-					// The snapshot config comes from the source, check it against the project.
-					err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-						return project.AllowSnapshotImport(tx, d.project.Name, *snapArgs)
-					})
-					if err != nil {
-						return err
-					}
+					snapArgs := receivedSnapshotArgs(d, snap, receivedVolumes)
 
 					// Create the snapshot instance.
 					_, snapInstOp, cleanup, err := instance.CreateInternal(d.state, *snapArgs, d.op, true, false, false)

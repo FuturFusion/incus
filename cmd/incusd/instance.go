@@ -401,6 +401,17 @@ type instanceCreateAsCopyOpts struct {
 	allowInconsistent    bool              // Ignore some copy errors
 }
 
+// isMoveCopy returns whether a copy is part of a move within the project to another pool, which uses a temporary name.
+func isMoveCopy(source instance.Instance, target instance.Instance) bool {
+	if source.Project().Name != target.Project().Name || source.IsSnapshot() {
+		return false
+	}
+
+	moveName, err := instance.MoveTemporaryName(source)
+
+	return err == nil && target.Name() == moveName
+}
+
 // allowSnapshotCopy checks that the target's project allows the snapshots a copy brings along.
 func allowSnapshotCopy(source instance.Instance, target instance.Instance, count int) error {
 	if count == 0 {
@@ -409,16 +420,8 @@ func allowSnapshotCopy(source instance.Instance, target instance.Instance, count
 
 	p := target.Project()
 	err := project.AllowSnapshotCreation(&p)
-	if err == nil {
-		return nil
-	}
-
-	// A move to another pool copies the instance under a temporary name, the project already has those snapshots.
-	if source.Project().Name == p.Name && !source.IsSnapshot() {
-		moveName, nameErr := instance.MoveTemporaryName(source)
-		if nameErr == nil && target.Name() == moveName {
-			return nil
-		}
+	if err != nil && isMoveCopy(source, target) {
+		return nil // The project already has those snapshots.
 	}
 
 	return err
@@ -550,6 +553,8 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 	var snapshots []instance.Instance
 
 	if !opts.instanceOnly {
+		var extraSnapshots []instance.Instance
+
 		if opts.refresh {
 			// Compare snapshots.
 			sourceSnaps, err := opts.sourceInstance.Snapshots()
@@ -607,12 +612,8 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				return nil, err
 			}
 
-			// Delete extra snapshots first.
 			for _, deleteTargetSnapIndex := range deleteTargetSnapshotIndexes {
-				err := targetSnaps[deleteTargetSnapIndex].Delete(true, true)
-				if err != nil {
-					return nil, err
-				}
+				extraSnapshots = append(extraSnapshots, targetSnaps[deleteTargetSnapIndex])
 			}
 
 			// Only send the snapshots that need updating.
@@ -659,6 +660,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			return nil, err
 		}
 
+		snapsArgs := make([]db.InstanceArgs, 0, len(snapshots))
 		for _, srcSnap := range snapshots {
 			snapLocalDevices := srcSnap.LocalDevices().Clone()
 			copiedVolumes.Remap(snapLocalDevices)
@@ -699,7 +701,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 			fields := strings.SplitN(srcSnap.Name(), internalInstance.SnapshotDelimiter, 2)
 			newSnapName := fmt.Sprintf("%s/%s", inst.Name(), fields[1])
-			snapInstArgs := db.InstanceArgs{
+			snapsArgs = append(snapsArgs, db.InstanceArgs{
 				Architecture: srcSnap.Architecture(),
 				Config:       srcSnap.LocalConfig(),
 				Type:         opts.sourceInstance.Type(),
@@ -713,20 +715,32 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				Project:      opts.targetInstance.Project,
 				ExpiryDate:   srcSnap.ExpiryDate(),
 				CreationDate: srcSnap.CreationDate(),
-			}
+			})
+		}
 
-			// The snapshot config comes from the source, check it against the project.
+		// The snapshot config comes from the source, check it against the project before deleting anything.
+		if !isMoveCopy(opts.sourceInstance, inst) {
 			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return project.AllowSnapshotImport(tx, snapInstArgs.Project, snapInstArgs)
+				return project.AllowSnapshotImport(tx, opts.targetInstance.Project, snapsArgs...)
 			})
 			if err != nil {
 				return nil, err
 			}
+		}
 
-			// Create the snapshots.
+		// Delete extra snapshots first.
+		for _, extraSnapshot := range extraSnapshots {
+			err := extraSnapshot.Delete(true, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		// Create the snapshots.
+		for _, snapInstArgs := range snapsArgs {
 			_, snapInstOp, cleanup, err := instance.CreateInternal(s, snapInstArgs, op, true, false, false)
 			if err != nil {
-				return nil, fmt.Errorf("Failed creating instance snapshot record %q: %w", newSnapName, err)
+				return nil, fmt.Errorf("Failed creating instance snapshot record %q: %w", snapInstArgs.Name, err)
 			}
 
 			reverter.Add(cleanup)
