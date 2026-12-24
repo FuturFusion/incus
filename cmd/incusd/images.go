@@ -1476,10 +1476,10 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
 			return fmt.Errorf("Failed syncing image between servers: %w", err)
 		}
 
-		// Add the image to the authorizer.
-		err = s.Authorizer.AddImage(s.ShutdownCtx, projectName, info.Fingerprint)
+		// Add the image to the authorizer, under the project that holds it.
+		err = s.Authorizer.AddImage(s.ShutdownCtx, imageProjectName, info.Fingerprint)
 		if err != nil {
-			logger.Error("Failed to add image to authorizer", logger.Ctx{"fingerprint": info.Fingerprint, "project": projectName, "error": err})
+			logger.Error("Failed to add image to authorizer", logger.Ctx{"fingerprint": info.Fingerprint, "project": imageProjectName, "error": err})
 		}
 
 		s.Events.SendLifecycle(projectName, lifecycle.ImageCreated.Event(info.Fingerprint, projectName, op.Requestor(), logger.Ctx{"type": info.Type}))

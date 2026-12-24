@@ -124,9 +124,9 @@ func instanceRebuildPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// A local image may only be used by a caller allowed to view it.
-	if sourceImage != nil && req.Source.Server == "" {
-		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectImage(targetProject.Name, sourceImage.Fingerprint), auth.EntitlementCanView)
+	// A local image may only be used by a caller allowed to view it, in the project that holds it.
+	if sourceImage != nil && !sourceImage.Public && req.Source.Server == "" {
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectImage(sourceImage.Project, sourceImage.Fingerprint), auth.EntitlementCanView)
 		if err != nil {
 			return response.SmartError(err)
 		}

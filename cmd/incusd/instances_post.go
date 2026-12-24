@@ -83,10 +83,11 @@ func ensureDownloadedImageFitWithinBudget(ctx context.Context, s *state.State, r
 	}
 
 	if created {
-		// Add the image to the authorizer.
-		err = s.Authorizer.AddImage(s.ShutdownCtx, p.Name, imgDownloaded.Fingerprint)
+		// Add the image to the authorizer, under the project that holds it.
+		imageProjectName := project.ImageProjectFromRecord(&p)
+		err = s.Authorizer.AddImage(s.ShutdownCtx, imageProjectName, imgDownloaded.Fingerprint)
 		if err != nil {
-			logger.Error("Failed to add image to authorizer", logger.Ctx{"fingerprint": imgDownloaded.Fingerprint, "project": p.Name, "error": err})
+			logger.Error("Failed to add image to authorizer", logger.Ctx{"fingerprint": imgDownloaded.Fingerprint, "project": imageProjectName, "error": err})
 		}
 
 		s.Events.SendLifecycle(p.Name, lifecycle.ImageCreated.Event(imgDownloaded.Fingerprint, p.Name, op.Requestor(), logger.Ctx{"type": imgDownloaded.Type}))
@@ -2198,9 +2199,9 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	// A local image may only be used by a caller allowed to view it.
-	if sourceImage != nil && req.Source.Server == "" {
-		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectImage(targetProjectName, sourceImage.Fingerprint), auth.EntitlementCanView)
+	// A local image may only be used by a caller allowed to view it, in the project that holds it.
+	if sourceImage != nil && !sourceImage.Public && req.Source.Server == "" {
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectImage(sourceImage.Project, sourceImage.Fingerprint), auth.EntitlementCanView)
 		if err != nil {
 			return response.SmartError(err)
 		}
