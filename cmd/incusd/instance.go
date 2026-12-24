@@ -660,6 +660,9 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			return nil, err
 		}
 
+		// Snapshots use their parent's profiles, as when they're loaded.
+		profiles := inst.Profiles()
+
 		snapsArgs := make([]db.InstanceArgs, 0, len(snapshots))
 		for _, srcSnap := range snapshots {
 			snapLocalDevices := srcSnap.LocalDevices().Clone()
@@ -711,7 +714,7 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				Description:  srcSnap.Description(),
 				Ephemeral:    srcSnap.IsEphemeral(),
 				Name:         newSnapName,
-				Profiles:     srcSnap.Profiles(),
+				Profiles:     profiles,
 				Project:      opts.targetInstance.Project,
 				ExpiryDate:   srcSnap.ExpiryDate(),
 				CreationDate: srcSnap.CreationDate(),
