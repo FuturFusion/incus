@@ -9024,8 +9024,8 @@ func (d *qemu) snapshotLocked(name string, expiry time.Time, stateful bool) erro
 			return err
 		}
 
-		// Quick checks.
-		if !d.IsRunning() {
+		// Quick checks, the state of a guest in Error status is of no use.
+		if !d.isRunningStatusCode(d.statusCode()) {
 			return errors.New("Unable to create a stateful snapshot. The instance isn't running")
 		}
 

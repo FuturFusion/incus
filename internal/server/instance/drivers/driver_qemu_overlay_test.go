@@ -51,7 +51,7 @@ func newIssue63Fixture(t *testing.T, retained bool) (*qemu, *bug107Monitor) {
 	t.Helper()
 
 	d, model := newBug107Fixture(t, fmt.Sprintf("o%d", issue63Sequence.Add(1)))
-	d.localConfig = map[string]string{"volatile.vm.definition": "pc"}
+	d.localConfig = map[string]string{}
 	d.expandedConfig["migration.stateful"] = "true"
 	d.volatileSetPersistDisable = true
 	d.storagePool = &issue63Pool{&bug107Pool{}}
@@ -209,6 +209,7 @@ func TestIssue63Stop(t *testing.T) {
 
 			stateful := mode == "stateful"
 			if stateful {
+				d.localConfig["volatile.vm.definition"] = "pc"
 				d.expandedConfig["migration.stateful"] = "true"
 				err = os.MkdirAll(filepath.Join(d.StatePath(), "keep"), 0o700)
 				if err != nil {
@@ -705,10 +706,18 @@ func TestIssue63Snapshot(t *testing.T) {
 	t.Run("shutdown", func(t *testing.T) {
 		d, model := newIssue63Fixture(t, true)
 		issue63PID(t, d)
+		d.localConfig["volatile.vm.definition"] = "pc"
 
+		// QEMU still merges the overlay, but the state of a guest that shut down isn't saved.
 		err := d.snapshot("s", time.Time{}, true)
-		issue63Locked(t, err)
-		issue63Order(t, model, "query-block")
+		if err == nil || !strings.Contains(err.Error(), "The instance isn't running") {
+			t.Errorf("Expected the refusal of a guest that doesn't run, got %v", err)
+		}
+
+		issue63Order(t, model, "query-block", "block-commit", "job-complete")
+		if issue63Count(model, "migrate") != 0 {
+			t.Error("Began saving the state of a guest that doesn't run")
+		}
 	})
 
 	for _, refuse := range []bool{false, true} {
