@@ -734,7 +734,7 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 		}
 
 		if key == "restricted" && util.IsTrue(value) {
-			isRestricted = true
+			isRestricted = !info.Unchanged
 			continue
 		}
 	}
@@ -743,12 +743,30 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 		return nil
 	}
 
+	instances, err := expandInstancesConfigAndDevices(info.Instances, info.Profiles)
+	if err != nil {
+		return err
+	}
+
+	info.Instances = instances
+
+	// The expanded instance holds what it takes from its profiles.
+	restricted := info
+	if info.Moved != "" {
+		restricted = &projectInfo{Project: info.Project}
+		for _, inst := range info.Instances {
+			if inst.Name == info.Moved {
+				restricted.Instances = append(restricted.Instances, inst)
+			}
+		}
+	}
+
 	// Check pool usage restrictions.
 	if isRestricted && info.Project.Config["restricted.storage-pools.access"] != "" {
 		// Build a list of all the storage pools in use.
 		pools := map[string]int{}
 
-		for _, profile := range info.Profiles {
+		for _, profile := range restricted.Profiles {
 			for _, dev := range profile.Devices {
 				if dev["type"] == "disk" && dev["pool"] != "" {
 					pools[dev["pool"]]++
@@ -756,7 +774,7 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 			}
 		}
 
-		for _, inst := range info.Instances {
+		for _, inst := range restricted.Instances {
 			for _, dev := range inst.Devices {
 				if dev["type"] == "disk" && dev["pool"] != "" {
 					pools[dev["pool"]]++
@@ -764,7 +782,7 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 			}
 		}
 
-		for _, vol := range info.Volumes {
+		for _, vol := range restricted.Volumes {
 			pools[vol.PoolName]++
 		}
 
@@ -775,13 +793,6 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 			}
 		}
 	}
-
-	instances, err := expandInstancesConfigAndDevices(info.Instances, info.Profiles)
-	if err != nil {
-		return err
-	}
-
-	info.Instances = instances
 
 	// Keep current instances for restrictions and replace them only in aggregate accounting.
 	aggregateInfo := info
@@ -800,7 +811,7 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 	}
 
 	if isRestricted {
-		err = checkRestrictions(info.Project, info.Instances, info.Profiles)
+		err = checkRestrictions(info.Project, restricted.Instances, restricted.Profiles)
 		if err != nil {
 			return err
 		}
@@ -1437,13 +1448,14 @@ func isVMLowLevelOptionForbidden(key string) bool {
 		key)
 }
 
-// AllowInstanceUpdate returns an error if any project-specific limit or
-// restriction is violated when updating an existing instance, also as part of a move.
-func AllowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
+// AllowInstanceMove returns an error if any project-specific limit or restriction is violated when moving an instance within its project.
+// The restrictions only cover the moved instance, and only when the move changes its configuration, so that
+// neither it nor another instance that predates a restriction blocks the evacuation of a cluster member.
+func AllowInstanceMove(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
 	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, false, false)
 }
 
-// AllowInstanceUpdateInPlace is like AllowInstanceUpdate for an instance that stays on its member and pool.
+// AllowInstanceUpdateInPlace returns an error if any project-specific limit or restriction is violated when updating an existing instance.
 // As the change is complete, a limit that the project exceeds already is only violated if the change raises the project's total.
 func AllowInstanceUpdateInPlace(tx *db.ClusterTx, projectName, instanceName string, req api.InstancePut, currentConfig map[string]string) error {
 	return allowInstanceUpdate(tx, projectName, instanceName, req, currentConfig, false, true)
@@ -1517,6 +1529,11 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 
 	if inPlace {
 		info.Before = &projectInfo{Project: info.Project, Profiles: info.Profiles, Instances: oldInstances, Volumes: info.Volumes}
+	} else {
+		info.Moved = updatedInstance.Name
+		info.Unchanged = slices.ContainsFunc(oldInstances, func(inst api.Instance) bool {
+			return inst.Name == instanceName && sameInstanceConfig(inst.InstancePut, req)
+		})
 	}
 
 	err = checkRestrictionsAndAggregateLimits(tx, info, -1)
@@ -1525,6 +1542,24 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 	}
 
 	return checkRootDiskSizes(info.Project, info.Instances, oldInstances, info.Profiles, false)
+}
+
+// sameInstanceConfig returns whether two instance definitions have the same profiles, devices and configuration, leaving out the volatile.* keys.
+func sameInstanceConfig(a api.InstancePut, b api.InstancePut) bool {
+	settings := func(config map[string]string) map[string]string {
+		config = maps.Clone(config)
+		maps.DeleteFunc(config, func(key string, _ string) bool {
+			return strings.HasPrefix(key, instance.ConfigVolatilePrefix)
+		})
+
+		return config
+	}
+
+	sameDevice := func(a map[string]string, b map[string]string) bool {
+		return maps.Equal(a, b)
+	}
+
+	return slices.Equal(a.Profiles, b.Profiles) && maps.EqualFunc(a.Devices, b.Devices, sameDevice) && maps.Equal(settings(a.Config), settings(b.Config))
 }
 
 // checkRestrictedVolumeConfig returns an error if a restricted project attempts to set
@@ -1957,6 +1992,12 @@ type projectInfo struct {
 
 	// The project before a change of its instances or profiles, not set for one that adds something.
 	Before *projectInfo
+
+	// The name of an instance that moves within the project, the only one that the restrictions are checked for.
+	Moved string
+
+	// Set for a move that leaves the instance's configuration as it is, which no restriction is checked for.
+	Unchanged bool
 }
 
 // dropVolume takes the volume with the record volumeID out of the totals.

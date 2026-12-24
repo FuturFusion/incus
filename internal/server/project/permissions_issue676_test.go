@@ -247,7 +247,7 @@ func TestAllowInstanceUpdate_OverLimit(t *testing.T) {
 
 			// The check of a move doesn't know the target pool yet, so the project has to be within its limits.
 			if row.refused == "" {
-				err := project.AllowInstanceUpdate(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)}, memory)
+				err := project.AllowInstanceMove(tx, "p1", "c1", api.InstancePut{Config: row.config, Profiles: []string{"prof"}, Devices: issue628Root(row.update)}, memory)
 				require.ErrorContains(t, err, "Reached maximum aggregate value")
 			}
 

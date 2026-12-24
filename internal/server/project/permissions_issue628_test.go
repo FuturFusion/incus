@@ -221,7 +221,7 @@ func TestAllowInstanceUpdate_RootDiskSizeZero(t *testing.T) {
 	}
 
 	for _, row := range rows {
-		for name, allow := range map[string]func(*db.ClusterTx, string, string, api.InstancePut, map[string]string) error{"update": project.AllowInstanceUpdate, "restore": project.AllowSnapshotRestore} {
+		for name, allow := range map[string]func(*db.ClusterTx, string, string, api.InstancePut, map[string]string) error{"move": project.AllowInstanceMove, "restore": project.AllowSnapshotRestore} {
 			t.Run(row.name+"-"+name, func(t *testing.T) {
 				instanceType := instancetype.Container
 				if row.vm {

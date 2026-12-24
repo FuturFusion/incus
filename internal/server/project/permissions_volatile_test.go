@@ -164,7 +164,7 @@ func TestAllowInstanceUpdateVolatileRemoval(t *testing.T) {
 			if test.restore {
 				err = project.AllowSnapshotRestore(tx, "p1", "i1", req, current)
 			} else {
-				err = project.AllowInstanceUpdate(tx, "p1", "i1", req, current)
+				err = project.AllowInstanceMove(tx, "p1", "i1", req, current)
 			}
 
 			if test.wantErr == "" {
