@@ -959,19 +959,28 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		defer logger.WarnOnError(func() error { return os.RemoveAll(tempDir) }, "Failed to remove temporary directory")
 
 		// Only the compressed image was held to the project's budget, bound what gets unpacked.
-		if vol.ExpandedConfig("size") != "" {
-			sizeBytes, err := units.ParseByteSizeString(vol.ExpandedConfig("size"))
+		// A shared image volume grows to the size of its image, whatever the pool's default size.
+		size := vol.ExpandedConfig("size")
+		if vol.Type() == drivers.VolumeTypeImage {
+			size = vol.Config()["size"]
+		}
+
+		if size != "" {
+			sizeBytes, err := units.ParseByteSizeString(size)
 			if err != nil {
 				return -1, err
 			}
 
-			contentSize, err := tarballContentSize(imageFile, tempDir)
-			if err != nil {
-				return -1, err
-			}
+			if sizeBytes > 0 {
+				contentSize, err := tarballContentSize(imageFile, tempDir)
+				if err != nil {
+					return -1, err
+				}
 
-			if sizeBytes > 0 && contentSize > sizeBytes+(4*1024*1024) {
-				return -1, fmt.Errorf("Image content size (%d) exceeds the volume size (%d)", contentSize, sizeBytes)
+				// The qcow2 file of a full disk is larger than the disk, by the tables that describe its clusters.
+				if contentSize > sizeBytes+sizeBytes/1024+(4*1024*1024) {
+					return -1, fmt.Errorf("Image content size (%d) exceeds the volume size (%d)", contentSize, sizeBytes)
+				}
 			}
 		}
 
