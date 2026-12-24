@@ -43,6 +43,8 @@ func TestOfflineNBDRunsPendingFormatCheck(t *testing.T) {
 				inst := &nbdFormatTestInstance{blockFormatTestInstance{name: "vol", path: t.TempDir()}}
 				_, _, err = b.GetInstanceNBD(inst, false)
 			} else {
+				// The lookup of the instance using the volume needs the recorded pool.
+				b.state.OS.MockMode = false
 				_, _, err = b.GetCustomVolumeNBD(api.ProjectDefaultName, "vol", false)
 			}
 

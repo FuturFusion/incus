@@ -482,9 +482,9 @@ func TestQcow2Issue767Custom(t *testing.T) {
 
 // TestQcow2Issue767CustomNBD checks the lock on failed setup and during a live export's teardown.
 func TestQcow2Issue767CustomNBD(t *testing.T) {
+	nbd := issue571Setup(t, true)
 	f := issue274NewFixture(t, false)
 	issue765RealPools(t, f)
-	nbd := issue571Setup(t, true)
 	nbd.inst.name = f.inst.Name()
 	nbd.d.Driver = f.driver
 	f.b.driver = nbd.d

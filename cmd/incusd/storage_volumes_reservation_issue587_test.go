@@ -308,13 +308,13 @@ func (s *issue525Suite) TestIssue587BackupExcludesChanges() {
 	}
 }
 
-// issue587HoldCopy makes the next copies of a volume's data wait for a line from the FIFO it returns, until the FIFO is removed.
+// issue587HoldCopy makes the next copy of a volume's data wait for a line from the FIFO it returns.
 func (s *issue525Suite) issue587HoldCopy() string {
 	dd, err := exec.LookPath("dd")
 	s.Require().NoError(err)
 	bin := s.T().TempDir()
 	hold := filepath.Join(bin, "hold")
-	script := "#!/bin/sh\nif [ -p '" + hold + "' ]; then\n\t: > '" + hold + ".reached'\n\tread -r line < '" + hold + "'\nfi\nexec '" + dd + "' \"$@\"\n"
+	script := "#!/bin/sh\nif [ -p '" + hold + "' ]; then\n\t: > '" + hold + ".reached'\n\tread -r line < '" + hold + "'\n\trm '" + hold + "'\nfi\nexec '" + dd + "' \"$@\"\n"
 	s.Require().NoError(os.WriteFile(filepath.Join(bin, "dd"), []byte(script), 0o755))
 	s.Require().NoError(unix.Mkfifo(hold, 0o600))
 	s.T().Setenv("PATH", bin+":"+os.Getenv("PATH"))
@@ -339,7 +339,7 @@ func (s *issue525Suite) TestIssue587RestoreExcludesBackups() {
 		}()
 
 		finish := sync.OnceValue(func() error {
-			return errors.Join(issue587FinishRestore(hold, []byte("go\n"), restored), os.Remove(hold))
+			return issue587FinishRestore(hold, []byte("go\n"), restored)
 		})
 		defer func() { _ = finish() }()
 
@@ -390,8 +390,6 @@ func (s *issue525Suite) TestIssue587RestoreExcludesBackups() {
 		req.Positive(requests.Load())
 
 		// A client that leaves in the middle of its export ends the backup.
-		req.NoError(os.Remove(snapshotFile))
-		req.NoError(os.WriteFile(snapshotFile, old, 0o600))
 		resp, err := issue587Export(client, "storage-pools/"+issue525Pool+"/volumes/custom/v", `{"volume_only": true, "compression_algorithm": "none"}`)
 		req.NoError(err)
 		_, err = io.CopyN(io.Discard, resp.Body, issue525Short)
@@ -577,7 +575,7 @@ func (s *issue190Suite) TestIssue587DependentVolumes() {
 		}()
 
 		finish := sync.OnceValue(func() error {
-			return errors.Join(issue587FinishRestore(hold, []byte("go\n"), restored), os.Remove(hold))
+			return issue587FinishRestore(hold, []byte("go\n"), restored)
 		})
 		defer func() { _ = finish() }()
 		req.Eventually(func() bool {

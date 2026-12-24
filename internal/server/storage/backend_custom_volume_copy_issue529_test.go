@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus/v7/internal/server/operations"
@@ -24,6 +25,7 @@ type issue529Gate struct {
 	timedOut  atomic.Bool
 	received  chan struct{}
 	witness   func() bool
+	start     func() // Runs as the sender starts.
 }
 
 // issue529Log passes every message on and runs the gate on the transfer's last log lines.
@@ -44,6 +46,8 @@ func (l *issue529Log) Debug(msg string, args ...logger.Ctx) {
 			default:
 			}
 
+		case "MigrateCustomVolume started":
+			l.gate.start()
 		case "MigrateCustomVolume finished":
 			l.gate.reached.Store(true)
 			select {
@@ -108,11 +112,11 @@ func issue529BreakSource(t *testing.T) {
 	t.Helper()
 
 	path := importTestDiskPath("datapool", "src")
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, os.Mkdir(path, 0o700))
+	assert.NoError(t, os.Remove(path))
+	assert.NoError(t, os.Mkdir(path, 0o700))
 }
 
-// issue529Arm makes the gate hold the sender until the receiver finished, and records whether name was committed.
+// issue529Arm makes the gate break the source under the sender and hold the sender until the receiver finished, and records whether name was committed.
 func issue529Arm(t *testing.T, gate *issue529Gate, dst *backend, name string) {
 	t.Helper()
 
@@ -120,6 +124,9 @@ func issue529Arm(t *testing.T, gate *issue529Gate, dst *backend, name string) {
 		_, err := VolumeDBGet(dst, api.ProjectDefaultName, name, drivers.VolumeTypeCustom)
 		return err == nil
 	}
+
+	// The copy checks the source before it starts the sender.
+	gate.start = func() { issue529BreakSource(t) }
 
 	gate.armed.Store(true)
 }
@@ -137,7 +144,6 @@ func issue529AddTarget(t *testing.T, dst *backend, name string, data []byte) {
 func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 	t.Run("copy-source-fails", func(t *testing.T) {
 		f, dst, gate, data := issue529Setup(t)
-		issue529BreakSource(t)
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.CreateCustomVolumeFromCopy(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, &operations.Operation{})
@@ -159,7 +165,6 @@ func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 
 	t.Run("refresh-missing-target", func(t *testing.T) {
 		f, dst, gate, _ := issue529Setup(t)
-		issue529BreakSource(t)
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.RefreshCustomVolume(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, false, &operations.Operation{})
@@ -173,7 +178,6 @@ func TestCustomVolumeCrossPoolTransferCleanup(t *testing.T) {
 	t.Run("refresh-existing-target", func(t *testing.T) {
 		f, dst, gate, _ := issue529Setup(t)
 		issue529AddTarget(t, dst, "copy", issue529Data(1))
-		issue529BreakSource(t)
 		issue529Arm(t, gate, dst, "copy")
 
 		err := dst.RefreshCustomVolume(api.ProjectDefaultName, "", "copy", "", nil, "datapool", "src", false, false, &operations.Operation{})

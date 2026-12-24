@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/internal/server/events"
 	"github.com/lxc/incus/v7/shared/api"
@@ -162,7 +160,7 @@ func (s *issue525Suite) TestIssue618ChangesExcludeBackups() {
 
 			s.realStorage(func() {
 				req := s.Require()
-				refreshed, client, run, _ := s.issue618Setup(change)
+				_, client, run, _ := s.issue618Setup(change)
 				current, err := os.ReadFile(issue525VolumeFile("v"))
 				req.NoError(err)
 				_, refusal := issue587Refusals(issue525Pool, "v")
@@ -174,7 +172,7 @@ func (s *issue525Suite) TestIssue618ChangesExcludeBackups() {
 					hold := s.issue587HoldCopy()
 					done := make(chan error, 1)
 					go func() { done <- run(true) }()
-					finish = sync.OnceValue(func() error { return errors.Join(issue587FinishRestore(hold, []byte("go\n"), done), os.Remove(hold)) })
+					finish = sync.OnceValue(func() error { return issue587FinishRestore(hold, []byte("go\n"), done) })
 					defer func() { _ = finish() }()
 					req.Eventually(func() bool {
 						_, err := os.Stat(hold + ".reached")

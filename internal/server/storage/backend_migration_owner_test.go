@@ -63,7 +63,7 @@ func ownerTestAttachInProject(t *testing.T, s *state.State, projectName string, 
 			return err
 		}
 
-		disks := map[string]map[string]string{}
+		disks := map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "rootpool"}}
 		for i, volName := range volNames {
 			disks[fmt.Sprintf("data%d", i)] = map[string]string{"type": "disk", "pool": poolName, "source": volName, "dependent": "true"}
 		}
