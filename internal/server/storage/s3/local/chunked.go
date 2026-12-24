@@ -14,7 +14,7 @@ import (
 // the chunk and trailer string-to-sign as the canonical-headers slot.
 var emptyStringSHA256 = sha256Hex(nil)
 
-// maxChunkSize bounds a single chunk, which has to be buffered to verify its signature.
+// maxChunkSize bounds a single signed chunk, which has to be buffered to verify its signature.
 const maxChunkSize = 16 * 1024 * 1024
 
 // chunkSigningContext carries the data needed to verify per-chunk SigV4
@@ -55,6 +55,9 @@ type chunkedReader struct {
 	chunk []byte
 	pos   int
 
+	// pending is how many bytes of the current unsigned chunk are still to be streamed.
+	pending int64
+
 	// finished is set once the terminating zero-length chunk (and trailer,
 	// if any) has been fully consumed.
 	finished bool
@@ -76,7 +79,11 @@ func newChunkedReader(r io.Reader, sign *chunkSigningContext, decodedLength int6
 
 // Read returns decoded payload bytes from the wrapped aws-chunked stream.
 func (c *chunkedReader) Read(p []byte) (int, error) {
-	if c.pos >= len(c.chunk) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	if c.pending == 0 && c.pos >= len(c.chunk) {
 		if c.finished {
 			return 0, io.EOF
 		}
@@ -91,13 +98,43 @@ func (c *chunkedReader) Read(p []byte) (int, error) {
 		}
 	}
 
+	if c.pending > 0 {
+		return c.readPending(p)
+	}
+
 	n := copy(p, c.chunk[c.pos:])
 	c.pos += n
 	return n, nil
 }
 
-// nextChunk reads the next chunk header, optionally verifies its signature,
-// loads its bytes into c.chunk, and consumes the terminating CRLF. If the
+// readPending streams the current unsigned chunk and consumes its terminating CRLF.
+func (c *chunkedReader) readPending(p []byte) (int, error) {
+	if int64(len(p)) > c.pending {
+		p = p[:c.pending]
+	}
+
+	n, err := c.br.Read(p)
+	c.pending -= int64(n)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+
+		return n, fmt.Errorf("read chunk body: %w", err)
+	}
+
+	if c.pending == 0 {
+		err = consumeCRLF(c.br)
+		if err != nil {
+			return n, err
+		}
+	}
+
+	return n, nil
+}
+
+// nextChunk reads the next chunk header. A signed chunk is loaded into c.chunk
+// and verified, an unsigned one is left in the stream for readPending. If the
 // chunk is the terminating zero-length chunk, any trailer is consumed and
 // the stream is marked finished.
 func (c *chunkedReader) nextChunk() error {
@@ -116,7 +153,7 @@ func (c *chunkedReader) nextChunk() error {
 		return fmt.Errorf("invalid chunk size %q", sizeField)
 	}
 
-	if size > maxChunkSize {
+	if c.sign != nil && size > maxChunkSize {
 		return fmt.Errorf("chunk size %d exceeds the maximum of %d", size, maxChunkSize)
 	}
 
@@ -127,6 +164,12 @@ func (c *chunkedReader) nextChunk() error {
 	if size > 0 {
 		if c.remaining >= 0 {
 			c.remaining -= size
+		}
+
+		// Nothing to verify, so there is no need to buffer the chunk.
+		if c.sign == nil {
+			c.pending = size
+			return nil
 		}
 
 		if cap(c.chunk) < int(size) {
