@@ -191,8 +191,8 @@ func TestIssue566MultifdStart(t *testing.T) {
 			t.Fatalf("Expected the state transfer to start, got %v", err)
 		}
 
-		if issue63Count(model, "migrate") != 2 || issue63Count(model, "query-status") != 2 || issue63Count(model, "query-migrate") != 0 {
-			t.Errorf("Expected 2 migrate commands, 2 run state queries and no query-migrate, got %d, %d and %d", issue63Count(model, "migrate"), issue63Count(model, "query-status"), issue63Count(model, "query-migrate"))
+		if issue63Count(model, "migrate") != 2 || issue63Count(model, "query-status") != 3 || issue63Count(model, "query-migrate") != 0 {
+			t.Errorf("Expected 2 migrate commands, 3 run state queries and no query-migrate, got %d, %d and %d", issue63Count(model, "migrate"), issue63Count(model, "query-status"), issue63Count(model, "query-migrate"))
 		}
 
 		// The socket QEMU connects to stays across the attempts, until the cleanup.

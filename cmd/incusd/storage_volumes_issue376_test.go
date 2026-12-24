@@ -190,8 +190,11 @@ func (s *issue376Suite) importContainer(name string) instance.Instance {
 
 	s.Req.NoError(tw.Close())
 
+	req := httptest.NewRequest(http.MethodPost, "/1.0/instances", nil)
+	req = req.WithContext(context.WithValue(context.WithValue(req.Context(), request.CtxUsername, "root"), request.CtxProtocol, "unix"))
+
 	s.realStorage(func() {
-		resp := createFromBackup(s.d.State(), httptest.NewRequest(http.MethodPost, "/1.0/instances", nil), api.ProjectDefaultName, bytes.NewReader(buf.Bytes()), "", "", "", "")
+		resp := createFromBackup(s.d.State(), req, api.ProjectDefaultName, bytes.NewReader(buf.Bytes()), "", "", "", "")
 		s.Req.Equal(http.StatusAccepted, resp.Code())
 
 		op, err := operations.OperationGetInternal(resp.String())

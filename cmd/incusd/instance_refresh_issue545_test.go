@@ -426,3 +426,98 @@ func (s *refreshIntegritySuite) TestCopyFailureDeletesInstance() {
 	_, err = storagePools.VolumeDBGet(pool, api.ProjectDefaultName, "copy", drivers.VolumeTypeContainer)
 	s.Require().True(response.IsNotFoundError(err), "%v", err)
 }
+
+// TestSnapshotUsesTargetProfiles checks the snapshots of a refresh with the profiles of the target, as they're loaded with later.
+func (s *refreshIntegritySuite) TestSnapshotUsesTargetProfiles() {
+	source, target, _ := s.prepare(false, true)
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := dbCluster.GetProjectID(ctx, tx.Tx(), api.ProjectDefaultName)
+		if err != nil {
+			return err
+		}
+
+		err = dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "restricted.snapshots": "allow", "restricted.containers.privilege": "isolated"})
+		if err != nil {
+			return err
+		}
+
+		id, err = dbCluster.CreateProfile(ctx, tx.Tx(), dbCluster.Profile{Project: api.ProjectDefaultName, Name: "isolated"})
+		if err != nil {
+			return err
+		}
+
+		err = dbCluster.CreateProfileConfig(ctx, tx.Tx(), id, map[string]string{"security.idmap.isolated": "true"})
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), target.ID(), api.ProjectDefaultName, []string{"isolated"})
+	})
+	s.Require().NoError(err)
+
+	target, err = instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "v2")
+	s.Require().NoError(err)
+
+	restore := s.realStorage()
+	defer restore()
+	s.Require().NoError(s.refresh(source, target, false))
+	s.rootSnapshot("v2/s1", true)
+}
+
+// TestForbiddenSnapshotPreservesTarget checks that a refresh whose snapshots the project forbids deletes nothing.
+func (s *refreshIntegritySuite) TestForbiddenSnapshotPreservesTarget() {
+	for name, config := range map[string]map[string]string{
+		"snapshots blocked":       {"restricted": "true"},
+		"snapshot with a bad key": {"restricted": "true", "restricted.snapshots": "allow"},
+	} {
+		s.Run(name, func() {
+			s.TearDownTest()
+			s.SetupTest()
+			source, target, rootID := s.prepare(false, true)
+			s.snapshot(target, "rpool", rootID, "target-only")
+
+			err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				dataID, err := tx.GetStoragePoolID(ctx, "dpool")
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.CreateStorageVolumeSnapshot(ctx, api.ProjectDefaultName, "dstvol/target-only", "", db.StoragePoolVolumeTypeCustom, dataID, map[string]string{"dependent": "true"}, time.Unix(1700000000, 0).UTC(), time.Time{})
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.Tx().ExecContext(ctx, "INSERT INTO instances_snapshots_config (instance_snapshot_id, key, value) SELECT id, 'security.nesting', 'true' FROM instances_snapshots WHERE instance_id = ? AND name = 's1'", source.ID())
+				if err != nil {
+					return err
+				}
+
+				id, err := dbCluster.GetProjectID(ctx, tx.Tx(), api.ProjectDefaultName)
+				if err != nil {
+					return err
+				}
+
+				return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, config)
+			})
+			s.Require().NoError(err)
+
+			source, err = instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "src")
+			s.Require().NoError(err)
+			target, err = instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, "v2")
+			s.Require().NoError(err)
+
+			restore := s.realStorage()
+			defer restore()
+			err = s.refresh(source, target, false)
+			if config["restricted.snapshots"] == "" {
+				s.Require().ErrorContains(err, "napshot")
+			} else {
+				s.Require().ErrorContains(err, "Container nesting is forbidden")
+			}
+
+			s.rootSnapshot("v2/target-only", true)
+			s.data(refreshIntegrityRoot("rpool", "v2/target-only"), []byte("snapshot v2/target-only"))
+			s.data(refreshIntegrityRoot("rpool", "v2"), []byte("root v2"))
+		})
+	}
+}

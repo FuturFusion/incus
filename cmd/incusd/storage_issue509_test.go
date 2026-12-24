@@ -263,7 +263,7 @@ func (s *issue509Suite) TestBucketLocation() {
 		{"remote-target", true, "objpool", "b1", "member2", "", "", auth.EntitlementCanView, http.StatusOK},
 		{"remote-local-target", true, "objpool", "b1", "none", "", "", auth.EntitlementCanView, http.StatusOK},
 		{"remote-keys-target", true, "objpool", "b1", "member2", "", "/keys", auth.EntitlementCanEdit, http.StatusOK},
-		{"remote-backups-target", true, "objpool", "b1", "member2", "", "/backups", auth.EntitlementCanManageBackups, http.StatusOK},
+		{"remote-backups-target", true, "objpool", "b1", "member2", "", "/backups", auth.EntitlementCanEdit, http.StatusOK},
 		{"missing-pool-target", true, "nopool", "b1", "member2", "member2", "", auth.EntitlementCanView, http.StatusNotFound},
 		{"remote-untargeted", true, "objpool", "b1", "", "", "", auth.EntitlementCanView, http.StatusOK},
 		{"local-duplicate-target", true, "dirpool", "b2", "member2", "member2", "", auth.EntitlementCanView, http.StatusOK},

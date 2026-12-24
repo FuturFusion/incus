@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/state"
@@ -216,4 +217,60 @@ func peerTestWriterPending() (bool, error) {
 	}
 
 	return false, nil
+}
+
+// TestValidateZoneNamesRestricted checks that a restricted project's existing network keeps its DNS zones and doesn't get others.
+func TestValidateZoneNamesRestricted(t *testing.T) {
+	c, n, _ := newPeerTestNetwork(t)
+	err := c.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		for _, name := range []string{"old.example.net", "new.example.net", "given.example.net"} {
+			_, err := dbCluster.CreateNetworkZone(ctx, tx.Tx(), dbCluster.NetworkZone{Project: api.ProjectDefaultName, Name: name})
+			if err != nil {
+				return err
+			}
+		}
+
+		id, err := dbCluster.GetProjectID(ctx, tx.Tx(), api.ProjectDefaultName)
+		if err != nil {
+			return err
+		}
+
+		return dbCluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "restricted.networks.zones": "given.example.net"})
+	})
+	require.NoError(t, err)
+
+	n.config = map[string]string{"dns.zone.forward": "old.example.net"}
+
+	const refused = "not allowed in project"
+	const created = db.NetworkState(1)
+	for _, tc := range []struct {
+		name       string
+		status     string
+		clientType request.ClientType
+		pending    bool // Whether this member still creates its part.
+		zone       string
+		refused    bool
+	}{
+		{name: "existing", status: api.NetworkStatusCreated, zone: "old.example.net"},
+		{name: "existing-other", status: api.NetworkStatusCreated, zone: "new.example.net", refused: true},
+		{name: "existing-given", status: api.NetworkStatusCreated, zone: "given.example.net"},
+		{name: "joiner", status: api.NetworkStatusCreated, clientType: request.ClientTypeJoiner, pending: true, zone: "old.example.net"},
+		{name: "member-part", status: api.NetworkStatusCreated, pending: true, zone: "old.example.net", refused: true},
+		{name: "new", status: api.NetworkStatusPending, zone: "old.example.net", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n.status = tc.status
+			n.nodes = map[int64]db.NetworkNode{c.GetNodeID(): {State: created}}
+			if tc.pending {
+				n.nodes = map[int64]db.NetworkNode{c.GetNodeID(): {}}
+			}
+
+			err := n.validateZoneNames(map[string]string{"dns.zone.forward": tc.zone}, tc.clientType)
+			if tc.refused {
+				require.ErrorContains(t, err, refused)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

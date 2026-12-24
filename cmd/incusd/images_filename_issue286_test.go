@@ -166,7 +166,7 @@ func (s *issue286ImageFilenameSuite) TestURLImport() {
 			}
 
 			r := httptest.NewRequest(http.MethodPost, "/1.0/images", nil)
-			r = r.WithContext(context.WithValue(r.Context(), request.CtxProtocol, "unix"))
+			r = r.WithContext(context.WithValue(context.WithValue(r.Context(), request.CtxUsername, "root"), request.CtxProtocol, "unix"))
 			_, err = imgPostURLInfo(context.Background(), s.d.State(), r, req, nil, api.ProjectDefaultName, -1)
 			s.Require().NoError(err)
 

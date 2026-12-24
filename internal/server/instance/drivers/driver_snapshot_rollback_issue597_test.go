@@ -1,7 +1,6 @@
 package drivers
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
@@ -38,15 +36,6 @@ func TestIssue597RefusedRollbackKeepsSnapshot(t *testing.T) {
 				logs := &issue597Log{Logger: c.logger}
 				c.logger = logs
 
-				// A deletion starts with the warnings of the snapshot.
-				rename := func(from string, to string) {
-					err := c.state.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-						_, err := tx.Tx().ExecContext(ctx, "ALTER TABLE "+from+" RENAME TO "+to)
-						return err
-					})
-					require.NoError(t, err)
-				}
-
 				errBackupFile := errors.New("No space left on device")
 				writes := 0
 				c.storagePool = &issue585Pool{Pool: c.storagePool, onBackupFile: func() error {
@@ -55,14 +44,16 @@ func TestIssue597RefusedRollbackKeepsSnapshot(t *testing.T) {
 						return nil
 					}
 
-					if refused {
-						rename("warnings", "warnings_away")
-					}
-
 					return errBackupFile
 				}}
 
-				err := inst.Snapshot("s1", time.Time{}, false)
+				var err error
+				if refused {
+					err = c.snapshotCommon(inst, "s1", time.Time{}, false, func(instance.Instance) error { return errors.New("Refused deletion") })
+				} else {
+					err = inst.Snapshot("s1", time.Time{}, false)
+				}
+
 				require.ErrorIs(t, err, errBackupFile)
 				require.Equal(t, 2, writes, "The backup file is written again after the rollback")
 
@@ -73,7 +64,6 @@ func TestIssue597RefusedRollbackKeepsSnapshot(t *testing.T) {
 					return
 				}
 
-				rename("warnings_away", "warnings")
 				require.Contains(t, issue585Snapshots(t, c), "s1", "The snapshot can't be deleted without its record")
 				require.Len(t, logs.errors, 1)
 				require.Contains(t, logs.errors[0], "Failed deleting the snapshot of a failed creation, it's kept for a later deletion")

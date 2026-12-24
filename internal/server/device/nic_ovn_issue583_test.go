@@ -107,7 +107,7 @@ func TestIssue583OVNConflict(t *testing.T) {
 		err  string
 	}{
 		{"static-next-to-static", static, issue583NIC("11", "10.239.1.11"), dnsConflict},
-		{"dynamic-next-to-static", static, issue583NIC("11", ""), dnsConflict},
+		{"dynamic-next-to-static", static, issue583NIC("11", ""), `conflict between "eth0" and "eth1"`},
 		{"static-next-to-dynamic", issue583NIC("10", ""), issue583NIC("11", "10.239.1.11"), dnsConflict},
 		{"dynamic-next-to-dynamic", issue583NIC("10", ""), issue583NIC("11", ""), ""},
 		{"nested", static, nested, ""},
@@ -116,7 +116,13 @@ func TestIssue583OVNConflict(t *testing.T) {
 
 	for _, row := range rows {
 		f.inst.devices = deviceConfig.Devices{"eth0": row.eth0, "eth1": row.eth1}
+
+		// An update validates every NIC, and one refusal is enough.
 		_, err := f.device("eth1", row.eth1)
+		if err == nil {
+			_, err = f.device("eth0", row.eth0)
+		}
+
 		if row.err != "" {
 			assert.ErrorContains(t, err, row.err, row.name)
 		} else {

@@ -235,9 +235,9 @@ func TestOVNChildDeleteRouterPolicies(t *testing.T) {
 		total         int
 		childPolicies int
 	}{
-		{router: routers[0], total: 15, childPolicies: 3},
-		{router: routers[1], total: 9, childPolicies: 2},
-		{router: routers[2], total: 9, childPolicies: 2},
+		{router: routers[0], total: 21, childPolicies: 5},
+		{router: routers[1], total: 11, childPolicies: 2},
+		{router: routers[2], total: 11, childPolicies: 2},
 	}
 
 	expected := map[networkOVN.OVNRouter][]string{}

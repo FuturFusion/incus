@@ -155,6 +155,13 @@ func issue323QemuFixture(t *testing.T, cpuMismatch bool) (*qemu, *state.State) {
 		storagePool:     pool,
 	}}
 
+	// Only the UEFI variables of an installed firmware are accepted.
+	edk2Path := t.TempDir()
+	t.Setenv("INCUS_EDK2_PATH", edk2Path)
+	for _, name := range []string{"OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"} {
+		require.NoError(t, os.WriteFile(filepath.Join(edk2Path, name), make([]byte, 4096), 0o600))
+	}
+
 	// A valid NVRAM symlink skips the firmware lookup of a first start.
 	varsPath := filepath.Join(d.Path(), "OVMF_VARS_4M.fd")
 	require.NoError(t, os.WriteFile(varsPath, make([]byte, 4096), 0o600))

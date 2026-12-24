@@ -218,3 +218,26 @@ func TestGetListenerFileFamily(t *testing.T) {
 		require.Equal(t, tt.family, family, "%s:%s", tt.protocol, tt.addr)
 	}
 }
+
+func TestRemoveIdlestUDPSession(t *testing.T) {
+	previous := udpSessions
+	defer func() { udpSessions = previous }()
+
+	udpSessions = map[string]*udpSession{}
+	for key, lastUsed := range map[string]int64{"a": 30, "b": 10, "c": 20} {
+		udpSessions[key] = &udpSession{}
+		udpSessions[key].lastUsed.Store(lastUsed)
+	}
+
+	for _, key := range []string{"b", "c", "a"} {
+		session := udpSessions[key]
+		if removeIdlestUDPSession() != session {
+			t.Fatalf("Session %q isn't the one that was removed", key)
+		}
+
+		_, ok := udpSessions[key]
+		if ok {
+			t.Fatalf("Session %q is still there", key)
+		}
+	}
+}

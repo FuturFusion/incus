@@ -116,7 +116,10 @@ func TestIssue737FailedAttach(t *testing.T) {
 				require.Equal(t, name != "disk3", issue705Held(map[string]string{"disk2": lockNames[0], "disk7": lockNames[1], "disk3": lockNames[2]}[name]), name)
 			}
 
-			cleanup, err := vm.attach(true, revert.New())
+			locks := revert.New()
+			defer locks.Fail()
+
+			cleanup, err := vm.attach(true, locks)
 			if failing == "update" {
 				// The update fails after its devices are attached.
 				require.NoError(t, err)
@@ -147,7 +150,10 @@ func TestIssue737VolumeTwice(t *testing.T) {
 	devices := deviceConfig.Devices{"disk2": vm.expandedDevices["disk2"], "disk8": vm.expandedDevices["disk2"].Clone()}
 	devices["disk8"]["dependent"] = "true"
 	update := issue585Go(t, func() error {
-		_, _, _, err := vm.devicesUpdate(vm, nil, devices, nil, nil, true, true, revert.New())
+		locks := revert.New()
+		defer locks.Fail()
+
+		_, _, _, err := vm.devicesUpdate(vm, nil, devices, nil, nil, true, true, locks)
 		return err
 	})
 
@@ -197,7 +203,6 @@ func TestIssue737AttachWaits(t *testing.T) {
 				unlock()
 				require.NoError(t, attach.wait(t))
 				require.True(t, started)
-				locks.Fail()
 			case "time":
 				require.ErrorContains(t, attach.wait(t), `The snapshots of the volume of device "disk2" are still being changed, try again later`)
 				require.False(t, started)
@@ -207,6 +212,7 @@ func TestIssue737AttachWaits(t *testing.T) {
 				require.False(t, started)
 			}
 
+			locks.Fail()
 			require.Equal(t, ending != "change", issue705Held(lockNames[0]))
 			require.False(t, issue705Held(lockNames[1]))
 		})

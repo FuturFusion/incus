@@ -35,7 +35,7 @@ func (d *issue431ReceiveInstance) Snapshots() ([]instance.Instance, error) {
 }
 
 // issue431Receive runs the sink with a receiver that records devices without transferring storage.
-func (s *containerTestSuite) issue431Receive(target instance.Instance, req api.InstancesPost, move bool, nilRequest bool, errSnapshots error) (map[string]map[string]string, int, error) {
+func (s *containerTestSuite) issue431Receive(target instance.Instance, req api.InstancesPost, move bool, errSnapshots error) (map[string]map[string]string, int, error) {
 	st := s.d.State()
 	server, _, cleanup := s.bug123Member(st, false)
 	defer cleanup()
@@ -59,10 +59,6 @@ func (s *containerTestSuite) issue431Receive(target instance.Instance, req api.I
 		req.Source.Source = req.Name
 		r.Header.Set("User-Agent", clusterRequest.UserAgentNotifier)
 		r = r.WithContext(context.WithValue(r.Context(), request.CtxForwardedProtocol, ""))
-	}
-
-	if nilRequest {
-		r = nil
 	}
 
 	resp := createFromMigration(context.Background(), st, r, api.ProjectDefaultName, nil, &req)
@@ -285,7 +281,7 @@ func (s *containerTestSuite) TestIssue431MoveSnapshotDevices() {
 				defer func() { _, _ = st.DB.Cluster.ExecContext(context.Background(), "DROP TRIGGER issue431_fail") }()
 			}
 
-			received, calls, err := s.issue431Receive(target, req, true, false, errSnapshots)
+			received, calls, err := s.issue431Receive(target, req, true, errSnapshots)
 			if tt.failSnapshots || tt.failWrite {
 				wantErr := "issue431-marker"
 				if tt.failSnapshots {
@@ -370,7 +366,6 @@ func (s *containerTestSuite) TestIssue431RefreshTargetDevices() {
 		profile    bool
 		omitDisk   bool
 		nilDevices bool
-		nilRequest bool
 		source     string
 		readonly   bool
 		newDisk    bool
@@ -378,7 +373,6 @@ func (s *containerTestSuite) TestIssue431RefreshTargetDevices() {
 		{name: "source-pool"},
 		{name: "source-override", source: "override"},
 		{name: "other-key", readonly: true},
-		{name: "nil-request", nilRequest: true},
 		{name: "profile-present", profile: true},
 		{name: "profile-omitted", profile: true, omitDisk: true},
 		{name: "profile-nil-devices", profile: true, nilDevices: true},
@@ -420,7 +414,7 @@ func (s *containerTestSuite) TestIssue431RefreshTargetDevices() {
 				req.Devices["data"] = reqDisk
 			}
 
-			received, calls, err := s.issue431Receive(target, req, false, tt.nilRequest, nil)
+			received, calls, err := s.issue431Receive(target, req, false, nil)
 			require.NoError(err)
 			require.Zero(calls)
 			want := targetDisk

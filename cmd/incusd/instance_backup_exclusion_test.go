@@ -28,7 +28,6 @@ import (
 	serverRequest "github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
-	"github.com/lxc/incus/v7/shared/idmap"
 )
 
 const (
@@ -126,11 +125,11 @@ type backupExclusionLoaded struct {
 	used func()
 }
 
-// DiskIdmap reports the use of the instance.
-func (i *backupExclusionLoaded) DiskIdmap() (*idmap.Set, error) {
+// Path reports the use of the instance.
+func (i *backupExclusionLoaded) Path() string {
 	i.used()
 
-	return i.Container.DiskIdmap()
+	return i.Container.Path()
 }
 
 // backupExclusionRefused returns the error of a reservation that should be refused, releasing it if it was granted.
@@ -1299,7 +1298,7 @@ func (s *instanceMoveTestSuite) TestBackupsUseInstanceLoadedAfterAdmission() {
 			used = &loadedAfter
 		}
 
-		return &backupExclusionLoaded{Container: c, used: func() { used.Add(1) }}
+		return &backupExclusionLoaded{Container: c, used: sync.OnceFunc(func() { used.Add(1) })}
 	})
 	defer unwrap()
 

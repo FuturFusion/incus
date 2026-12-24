@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
@@ -116,6 +117,8 @@ func (s *issue581BootStateSuite) run(inst instance.Instance, eject bool, ports .
 			switch req.Execute {
 			case "query-status":
 				ret = map[string]any{"status": "running", "running": true}
+			case "query-fdsets", "query-named-block-nodes":
+				ret = []any{}
 			case "ringbuf-read":
 				ret = ""
 			case "qom-list":
@@ -226,9 +229,20 @@ func (s *issue581BootStateSuite) TestEject() {
 	inst := s.createVM("v1", issue581BootState(4), false)
 	imagePath := filepath.Join(s.T().TempDir(), "cd.iso")
 	s.Req.NoError(os.WriteFile(imagePath, make([]byte, 2048), 0o600))
-	devices := inst.LocalDevices().Clone()
-	devices["cd"] = deviceConfig.Device{"type": "disk", "source": imagePath}
-	s.Req.NoError(s.update(inst, maps.Clone(inst.LocalConfig()), devices, true))
+
+	// An update refuses such a disk with live migration, and the pool of the tests isn't shared.
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		devices, err := dbCluster.GetInstanceDevices(ctx, tx.Tx(), inst.ID())
+		if err != nil {
+			return err
+		}
+
+		devices["cd"] = dbCluster.Device{Name: "cd", Type: dbCluster.TypeDisk, Config: map[string]string{"source": imagePath}}
+
+		return dbCluster.UpdateInstanceDevices(ctx, tx.Tx(), int64(inst.ID()), devices)
+	})
+	s.Req.NoError(err)
+	inst = s.load("v1")
 
 	s.run(inst, true, 5)
 	s.Req.Eventually(func() bool { return s.load("v1").LocalDevices()["cd"]["attached"] == "false" }, 10*time.Second, 10*time.Millisecond)

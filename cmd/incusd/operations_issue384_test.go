@@ -107,7 +107,7 @@ func TestIssue384OperationAccess(t *testing.T) {
 		{"instance_snapshot_update", operationtype.SnapshotUpdate, instanceSnapshot, []string{"instance:default/c1|can_manage_snapshots"}, true, "", false},
 		{"instance_snapshot_rename", operationtype.SnapshotRename, instanceSnapshot, []string{"instance:default/c1|can_manage_snapshots"}, true, "", false},
 		{"instance_snapshot_delete", operationtype.SnapshotDelete, instanceSnapshot, []string{"instance:default/c1|can_manage_snapshots"}, true, "", false},
-		{"instance_snapshot_transfer", operationtype.SnapshotTransfer, instanceSnapshot, []string{"instance:default/c1|can_manage_snapshots"}, true, "", false},
+		{"instance_snapshot_transfer", operationtype.SnapshotTransfer, instanceSnapshot, []string{"instance:default/c1|can_edit"}, true, "", false},
 		{"instance_snapshot_child_only", operationtype.SnapshotCreate, map[string][]api.URL{"instances_snapshots": {snapshotURL}}, []string{"instance:default/c1|can_manage_snapshots"}, true, "", false},
 		{"volume_backup_create", operationtype.CustomVolumeBackupCreate, volumeBackup, []string{"storage_volume:default/p/custom/v|can_manage_backups"}, true, "", false},
 		{"volume_backup_rename", operationtype.CustomVolumeBackupRename, volumeBackup, []string{"storage_volume:default/p/custom/v|can_manage_backups"}, true, "", false},

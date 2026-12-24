@@ -112,7 +112,7 @@ func (s *issue636Suite) TestRenameOrMoveRefused() {
 			var result api.Response
 			err = json.NewDecoder(w.Body).Decode(&result)
 			require.NoError(err)
-			require.Equal(http.StatusConflict, result.Code)
+			require.Equal(tt.wantCode, result.Code)
 			require.Equal(tt.want, result.Error)
 
 			err = st.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {

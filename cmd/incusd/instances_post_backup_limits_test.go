@@ -21,6 +21,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/project"
+	"github.com/lxc/incus/v7/internal/server/request"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
@@ -112,6 +113,7 @@ func (s *containerTestSuite) TestBackupImportCountsImportedOnce() {
 		}()
 
 		req := httptest.NewRequest(http.MethodPost, "/1.0/instances?project="+projectName, nil)
+		req = req.WithContext(context.WithValue(context.WithValue(req.Context(), request.CtxUsername, "root"), request.CtxProtocol, "unix"))
 		resp := createFromBackup(st, req, projectName, bytes.NewReader(tarball), "", name, config, "")
 		if resp.Code() != http.StatusAccepted {
 			recorder := httptest.NewRecorder()
@@ -167,7 +169,7 @@ func (s *containerTestSuite) TestBackupImportCountsImportedOnce() {
 		{name: "snapshot-memory-once", config: map[string]string{"limits.memory": "4GiB", "limits.instances": "2"}, backupMemory: "2GiB", snapshot: true, snapshotMemory: "3GiB"},
 		{name: "room", config: map[string]string{"limits.instances": "2"}},
 		{name: "snapshot-over-memory", config: map[string]string{"limits.memory": "4GiB", "limits.instances": "2"}, backupMemory: "2GiB", snapshot: true, snapshotMemory: "8GiB", wantErr: memoryErr},
-		{name: "restricted-override", config: map[string]string{"restricted": "true"}, configOverride: "security.nesting=true", wantErr: `Failed importing backup: Failed creating instance record: Invalid value "true" for config "security.nesting" on container "c1" of project %q: Container nesting is forbidden`},
+		{name: "restricted-override", config: map[string]string{"restricted": "true"}, configOverride: "security.nesting=true", wantErr: `Failed importing backup: Failed checking if instance creation allowed: Invalid value "true" for config "security.nesting" on container "c1" of project %q: Container nesting is forbidden`},
 		{name: "early-count-rejection", config: map[string]string{"limits.instances": "1"}, backupName: "c0", existing: true, nameOverride: "c1", wantCode: http.StatusInternalServerError, wantErr: `Reached maximum number of instances in project %q`},
 	}
 

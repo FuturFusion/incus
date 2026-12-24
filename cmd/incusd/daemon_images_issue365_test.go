@@ -88,6 +88,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 		ImagePut:     api.ImagePut{Public: true},
 		Architecture: architecture,
 		Fingerprint:  fmt.Sprintf("%x", sha256.Sum256(newestBody)),
+		Filename:     "issue365-source.tar",
 		Type:         "container",
 	}
 
@@ -294,6 +295,13 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			require.NotPanics(func() {
 				info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 			})
+			if tt.secret != "" {
+				// The secret proves nothing until the source describes the image, so the other project's copy isn't handed out.
+				require.Empty(exports)
+				require.ErrorContains(downloadErr, "unknown image path")
+				return
+			}
+
 			require.Len(exports, 1, "%v", downloadErr)
 			require.Equal(expectedFingerprint+"?project="+targetProject, <-exports)
 			if tt.missingFile {
@@ -317,7 +325,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 			})
 			require.NoError(err)
 			if tt.preferCached {
-				require.Equal("issue365-stored.tar", stored.Filename)
+				require.Equal("issue365-source.tar", stored.Filename)
 			}
 		})
 	}

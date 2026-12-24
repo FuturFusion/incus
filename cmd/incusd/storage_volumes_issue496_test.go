@@ -560,3 +560,43 @@ func (s *issue496Suite) TestStandalone() {
 		})
 	}
 }
+
+// TestCopiedVolumesAccess checks which rights the dependent volumes of an instance copy need.
+func (s *issue496Suite) TestCopiedVolumesAccess() {
+	fake := s.fake()
+	s.fixture()
+
+	create := "alice|" + auth.ObjectProject(api.ProjectDefaultName).String() + "|" + string(auth.EntitlementCanCreateStorageVolumes)
+	disk := func(source string, dependent string) map[string]string {
+		return map[string]string{"type": "disk", "path": "/mnt", "pool": "shared", "source": source, "dependent": dependent}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		device  map[string]string
+		grants  []string
+		refused bool
+		kept    bool // The device needs the access of an attached volume.
+		checks  []string
+	}{
+		{name: "new", device: disk("fresh", "true"), grants: []string{create}, checks: []string{create}},
+		{name: "new-refused", device: disk("fresh", "true"), refused: true, checks: []string{create}},
+		{name: "existing", device: disk("vol1", "true"), kept: true},
+		{name: "not-dependent", device: disk("fresh", ""), kept: true},
+	} {
+		s.Run(tc.name, func() {
+			fake.reset(tc.grants, nil, nil)
+			r := httptest.NewRequest(http.MethodPost, "/1.0/instances", nil)
+			r = r.WithContext(context.WithValue(context.WithValue(r.Context(), request.CtxUsername, "alice"), request.CtxProtocol, api.AuthenticationMethodOIDC))
+			rest, err := checkCopiedVolumesAccess(s.d.State(), r, api.ProjectDefaultName, map[string]map[string]string{"data": tc.device})
+			s.Equal(tc.checks, fake.recorded())
+			if tc.refused {
+				s.True(api.StatusErrorCheck(err, http.StatusForbidden), "%v", err)
+				return
+			}
+
+			s.NoError(err)
+			s.Equal(tc.kept, len(rest) == 1)
+		})
+	}
+}

@@ -51,7 +51,7 @@ func newIssue63Fixture(t *testing.T, retained bool) (*qemu, *bug107Monitor) {
 	t.Helper()
 
 	d, model := newBug107Fixture(t, fmt.Sprintf("o%d", issue63Sequence.Add(1)))
-	d.localConfig = map[string]string{}
+	d.localConfig = map[string]string{"volatile.vm.definition": "pc"}
 	d.expandedConfig["migration.stateful"] = "true"
 	d.volatileSetPersistDisable = true
 	d.storagePool = &issue63Pool{&bug107Pool{}}

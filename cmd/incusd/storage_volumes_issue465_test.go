@@ -372,7 +372,7 @@ func (s *issue465Suite) TestSourceAccess() {
 		recorder := httptest.NewRecorder()
 		s.Req.NoError(resp.Render(recorder))
 		s.Equal(http.StatusForbidden, recorder.Code)
-		s.Equal([]string{edit}, fake.recorded())
+		s.Equal([]string{manage}, fake.recorded())
 
 		rest, err := io.ReadAll(r.Body)
 		s.Req.NoError(err)
@@ -392,7 +392,7 @@ func (s *issue465Suite) TestSourceAccess() {
 		recorder := httptest.NewRecorder()
 		s.Req.NoError(resp.Render(recorder))
 		s.Equal(http.StatusForbidden, recorder.Code)
-		s.Equal([]string{edit}, fake.recorded())
+		s.Equal([]string{manage}, fake.recorded())
 
 		rest, err := io.ReadAll(r.Body)
 		s.ErrorIs(err, readErr)
@@ -493,7 +493,7 @@ func (s *issue465Suite) member() *issue465Member {
 	}
 
 	mux := http.NewServeMux()
-	volumeCmd := storagePoolVolumeSnapshotTypeCmd
+	volumeCmd := storagePoolVolumeTypeCmd
 	volumeCmd.Post.Handler = observe(false)
 	s.d.createCmd(mux, "1.0", volumeCmd)
 

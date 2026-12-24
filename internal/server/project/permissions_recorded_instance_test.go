@@ -248,3 +248,69 @@ func TestAllowInstanceCreation_RefreshCountsTargetOnce(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot that comes along with a copy may get a key that a restriction requires from its profile.
+func TestAllowSnapshotImport_Profile(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"features.profiles": "true", "restricted": "true", "restricted.containers.privilege": "isolated"})
+	require.NoError(t, err)
+
+	profileID, err := cluster.CreateProfile(ctx, tx.Tx(), cluster.Profile{Project: "p1", Name: "isolated"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProfileConfig(ctx, tx.Tx(), profileID, map[string]string{"security.idmap.isolated": "true"})
+	require.NoError(t, err)
+
+	good := db.InstanceArgs{Project: "p1", Name: "c1/snap0", Type: instancetype.Container, Snapshot: true, Profiles: []api.Profile{{Name: "isolated"}}}
+	bad := db.InstanceArgs{Project: "p1", Name: "c1/snap1", Type: instancetype.Container, Snapshot: true}
+
+	require.NoError(t, project.AllowSnapshotImport(tx, "p1"))
+	require.NoError(t, project.AllowSnapshotImport(tx, "p1", good))
+	require.Error(t, project.AllowSnapshotImport(tx, "p1", bad))
+
+	// One forbidden snapshot refuses them all.
+	require.Error(t, project.AllowSnapshotImport(tx, "p1", good, bad))
+}
+
+// The check as an update is recorded only looks at the limits, and lets a project over a limit lower its use.
+func TestCheckInstanceUpdateLimits(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	id, err := cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "p1"})
+	require.NoError(t, err)
+
+	err = cluster.CreateProjectConfig(ctx, tx.Tx(), id, map[string]string{"restricted": "true", "limits.memory": "4GiB"})
+	require.NoError(t, err)
+
+	// The instances use 6GiB, and one of them predates a restriction.
+	ids := map[string]int64{}
+	for name, config := range map[string]map[string]string{
+		"c1": {"limits.memory": "3GiB", "security.privileged": "true"},
+		"c2": {"limits.memory": "3GiB"},
+	} {
+		instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{Project: "p1", Name: name, Type: instancetype.Container, Architecture: 1, Node: "none"})
+		require.NoError(t, err)
+
+		err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, config)
+		require.NoError(t, err)
+		ids[name] = instanceID
+	}
+
+	for memory, refused := range map[string]bool{"2560MiB": false, "3GiB": false, "3584MiB": true} {
+		req := api.InstancePut{Config: map[string]string{"limits.memory": memory, "security.privileged": "true"}}
+		err = project.CheckInstanceUpdateLimits(tx, "p1", "c1", int(ids["c1"]), req)
+		if refused {
+			require.ErrorContains(t, err, `"limits.memory"`, memory)
+		} else {
+			require.NoError(t, err, memory)
+		}
+	}
+}

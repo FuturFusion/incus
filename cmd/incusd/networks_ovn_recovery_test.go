@@ -56,9 +56,11 @@ func TestNetworksPostClusterOVNRecovery(t *testing.T) {
 
 	expectedPolicies := map[string][]string{
 		"incus-net1-lr": {
+			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip4 && ip4.src == $incus_net1_routes_ip4)",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip4 && ip4.src == $incus_net2_routes_ip4) // incus-net1-lr-lrp-peer-net2",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip4 && ip4.src == $incus_net4_routes_ip4) // incus-net1-lr-lrp-peer-net2",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip4 && ip4.src == $incus_net5_routes_ip4) // incus-net1-lr-lrp-peer-net2",
+			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip6 && ip6.src == $incus_net1_routes_ip6)",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip6 && ip6.src == $incus_net2_routes_ip6) // incus-net1-lr-lrp-peer-net2",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip6 && ip6.src == $incus_net4_routes_ip6) // incus-net1-lr-lrp-peer-net2",
 			"500 drop (inport == \"incus-net1-lr-lrp-ext\" && ip6 && ip6.src == $incus_net5_routes_ip6) // incus-net1-lr-lrp-peer-net2",
@@ -68,7 +70,13 @@ func TestNetworksPostClusterOVNRecovery(t *testing.T) {
 		},
 		"incus-net2-lr": {
 			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip4 && ip4.src == $incus_net1_routes_ip4) // incus-net2-lr-lrp-peer-net1",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip4 && ip4.src == $incus_net2_routes_ip4)",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip4 && ip4.src == $incus_net4_routes_ip4)",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip4 && ip4.src == $incus_net5_routes_ip4)",
 			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip6 && ip6.src == $incus_net1_routes_ip6) // incus-net2-lr-lrp-peer-net1",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip6 && ip6.src == $incus_net2_routes_ip6)",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip6 && ip6.src == $incus_net4_routes_ip6)",
+			"500 drop (inport == \"incus-net2-lr-lrp-ext\" && ip6 && ip6.src == $incus_net5_routes_ip6)",
 			"500 drop (inport == \"incus-net2-lr-lrp-int\")",
 			"500 drop (inport == \"incus-net2-lr-lrp-int-net4\")",
 			"500 drop (inport == \"incus-net2-lr-lrp-int-net5\")",

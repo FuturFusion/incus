@@ -103,6 +103,8 @@ func TestOVNChildCreatePeerRoutes(t *testing.T) {
 
 	expectedPolicies := map[string][]string{
 		"incus-net1-lr": {
+			`500 drop (inport == "incus-net1-lr-lrp-ext" && ip4 && ip4.src == $incus_net1_routes_ip4)`,
+			`500 drop (inport == "incus-net1-lr-lrp-ext" && ip6 && ip6.src == $incus_net1_routes_ip6)`,
 			`500 drop (inport == "incus-net1-lr-lrp-ext" && ip4 && ip4.src == $incus_net2_routes_ip4) // incus-net1-lr-lrp-peer-net2`,
 			`500 drop (inport == "incus-net1-lr-lrp-ext" && ip6 && ip6.src == $incus_net2_routes_ip6) // incus-net1-lr-lrp-peer-net2`,
 			`500 drop (inport == "incus-net1-lr-lrp-ext" && ip4 && ip4.src == $incus_net4_routes_ip4) // incus-net1-lr-lrp-peer-net2`,
@@ -116,6 +118,12 @@ func TestOVNChildCreatePeerRoutes(t *testing.T) {
 			`600 allow (inport == "incus-net1-lr-lrp-int" && ip6 && ip6.src == $incus_net1_routes_ip6)`,
 		},
 		"incus-net2-lr": {
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip4 && ip4.src == $incus_net2_routes_ip4)`,
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip6 && ip6.src == $incus_net2_routes_ip6)`,
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip4 && ip4.src == $incus_net4_routes_ip4)`,
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip6 && ip6.src == $incus_net4_routes_ip6)`,
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip4 && ip4.src == $incus_net6_routes_ip4)`,
+			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip6 && ip6.src == $incus_net6_routes_ip6)`,
 			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip4 && ip4.src == $incus_net1_routes_ip4) // incus-net2-lr-lrp-peer-net1`,
 			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip6 && ip6.src == $incus_net1_routes_ip6) // incus-net2-lr-lrp-peer-net1`,
 			`500 drop (inport == "incus-net2-lr-lrp-ext" && ip4 && ip4.src == $incus_net3_routes_ip4) // incus-net2-lr-lrp-peer-net3`,
@@ -131,6 +139,8 @@ func TestOVNChildCreatePeerRoutes(t *testing.T) {
 			`600 allow (inport == "incus-net2-lr-lrp-int-net6" && ip6 && ip6.src == $incus_net6_routes_ip6)`,
 		},
 		"incus-net3-lr": {
+			`500 drop (inport == "incus-net3-lr-lrp-ext" && ip4 && ip4.src == $incus_net3_routes_ip4)`,
+			`500 drop (inport == "incus-net3-lr-lrp-ext" && ip6 && ip6.src == $incus_net3_routes_ip6)`,
 			`500 drop (inport == "incus-net3-lr-lrp-ext" && ip4 && ip4.src == $incus_net1_routes_ip4) // incus-net3-lr-lrp-peer-net1`,
 			`500 drop (inport == "incus-net3-lr-lrp-ext" && ip6 && ip6.src == $incus_net1_routes_ip6) // incus-net3-lr-lrp-peer-net1`,
 			`500 drop (inport == "incus-net3-lr-lrp-ext" && ip4 && ip4.src == $incus_net2_routes_ip4) // incus-net3-lr-lrp-peer-net2`,

@@ -29,13 +29,12 @@ func issue623VM(t *testing.T, vm issue623Saved, firmware bool) (*qemu, *state.St
 	t.Helper()
 
 	issue622RequireStart(t)
-	edk2Path := t.TempDir()
+	d, s := issue323QemuFixture(t, false)
+	edk2Path := os.Getenv("INCUS_EDK2_PATH") // The fixture's own directory.
 	for _, name := range []string{"OVMF_CODE.4MB.fd", "OVMF_VARS.4MB.fd", "OVMF_VARS.4MB.ms.fd", "seabios.bin"} {
 		require.NoError(t, os.WriteFile(filepath.Join(edk2Path, name), []byte("new "+name), 0o600))
 	}
 
-	t.Setenv("INCUS_EDK2_PATH", edk2Path)
-	d, s := issue323QemuFixture(t, false)
 	delete(d.expandedConfig, "snapshots.schedule")
 	for _, config := range []map[string]string{d.localConfig, d.expandedConfig} {
 		delete(config, "security.secureboot")

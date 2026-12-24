@@ -371,7 +371,7 @@ func (s *issue475Suite) TestSourceAccess() {
 		recorder := httptest.NewRecorder()
 		s.Require().NoError(resp.Render(recorder))
 		s.Equal(http.StatusForbidden, recorder.Code)
-		s.Equal([]string{edit}, fake.recorded())
+		s.Equal([]string{manage}, fake.recorded())
 
 		rest, err := io.ReadAll(r.Body)
 		s.ErrorIs(err, readErr)
@@ -823,7 +823,7 @@ func (s *issue475Suite) TestRoutedCopy() {
 			forwarded: true,
 			grants:    []string{create, view},
 			status:    http.StatusForbidden,
-			message:   view,
+			message:   edit,
 			checks:    []string{create, edit},
 		},
 		{
@@ -996,18 +996,18 @@ func (s *issue475Suite) TestRunRecheck() {
 		{name: "instance-edit-revoked", body: pull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
 		{name: "snapshot-edit-revoked", snapshot: true, body: snapshotPull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
 
-		// The fallback never replaces the operation's own entitlement.
-		{name: "snapshot-manage-without-edit", snapshot: true, body: snapshotPull, grants: []string{manage, edit}, recheck: []string{manage}},
+		// The right to manage snapshots doesn't replace edit, as an export can't start with it either.
+		{name: "snapshot-manage-without-edit", snapshot: true, body: snapshotPull, grants: []string{manage, edit}, recheck: []string{manage}, cancelled: true},
 
-		// An export admitted on the operation's entitlement is marked by its shape too, and a failed fallback check cancels nothing.
+		// A failed check cancels nothing.
 		{name: "snapshot-manager-demoted-to-edit", snapshot: true, body: snapshotPull, grants: []string{manage, edit}, recheck: []string{edit}},
-		{name: "snapshot-fallback-failure", snapshot: true, body: snapshotPull, grants: []string{edit}, failures: map[string]error{edit: api.StatusErrorf(http.StatusInternalServerError, "issue475 backend failure")}},
+		{name: "snapshot-check-failure", snapshot: true, body: snapshotPull, grants: []string{edit}, failures: map[string]error{edit: api.StatusErrorf(http.StatusInternalServerError, "issue475 backend failure")}},
 
-		// Every other export keeps the operation's own entitlement.
+		// Every other export needs edit too.
 		{name: "instance-direct-editor-demoted", direct: true, body: pull, grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
-		{name: "snapshot-targeted-manager-demoted", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{manage, edit}, recheck: []string{edit}, cancelled: true},
+		{name: "snapshot-targeted-manager-demoted", snapshot: true, query: "&target=member2", body: snapshotPull, grants: []string{manage, edit}, recheck: []string{manage}, cancelled: true},
 		{name: "instance-stopped-live-editor-demoted", body: s.jsonBody(api.InstancePost{Migration: true, Live: true}), grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
-		{name: "snapshot-live-manager-demoted", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "c1", Migration: true, Live: true}), grants: []string{manage, edit}, recheck: []string{edit}, cancelled: true},
+		{name: "snapshot-live-manager-demoted", snapshot: true, body: s.jsonBody(api.InstanceSnapshotPost{Name: "c1", Migration: true, Live: true}), grants: []string{manage, edit}, recheck: []string{manage}, cancelled: true},
 		{name: "instance-move-editor-demoted", body: s.jsonBody(api.InstancePost{Migration: true, Move: true}), grants: []string{edit, view}, recheck: []string{view}, cancelled: true},
 	}
 
