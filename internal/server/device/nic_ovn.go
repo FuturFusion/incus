@@ -49,6 +49,7 @@ type ovnNet interface {
 	network.Network
 
 	UplinkName() string
+	RouterProject() string
 	InstanceDevicePortValidateExternalAddress(instanceProject api.Project, externalAddress net.IP) error
 	InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
 	InstanceDevicePortAdd(instanceUUID string, deviceName string, devConfig deviceConfig.Device) error
@@ -644,7 +645,8 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 	}
 
 	// Routes not validated against an uplink are reserved to projects owning the network (and its logical router).
-	if util.IsTrue(instProject.Config["restricted"]) && instProject.Name != networkProjectName {
+	// The logical router of a child network is the one of its parent, which may be shared from another project.
+	if util.IsTrue(instProject.Config["restricted"]) && (instProject.Name != networkProjectName || instProject.Name != d.network.RouterProject()) {
 		routeKeys := []string{"ipv4.routes", "ipv6.routes"}
 		if d.network.UplinkName() == "none" {
 			routeKeys = append(routeKeys, "ipv4.routes.external", "ipv6.routes.external")
@@ -652,7 +654,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 
 		for _, k := range routeKeys {
 			if d.config[k] != "" {
-				return fmt.Errorf("Cannot use %q in a restricted project on a network from another project", k)
+				return fmt.Errorf("Cannot use %q in a restricted project on a network or logical router from another project", k)
 			}
 		}
 	}

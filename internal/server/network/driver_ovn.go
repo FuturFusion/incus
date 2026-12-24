@@ -1553,6 +1553,15 @@ func (n *ovn) checkListenAddressInNetworks(related []*ovn, listenAddress string)
 	})
 }
 
+// RouterProject returns the project of the network owning our logical router, which for a child network is its parent.
+func (n *ovn) RouterProject() string {
+	if n.parentID != 0 {
+		return n.parentProject
+	}
+
+	return n.project
+}
+
 // UplinkName returns the name of the uplink network, which for a child network is its parent's uplink.
 func (n *ovn) UplinkName() string {
 	if n.parentID != 0 {
