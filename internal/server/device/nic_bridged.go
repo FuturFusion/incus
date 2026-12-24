@@ -1607,11 +1607,33 @@ func (d *nicBridged) isOtherNICEntry(entryName string, family string) (bool, err
 
 	other := true
 	err = network.UsedByInstanceDevices(d.state, api.ProjectDefaultName, d.network.Name(), "bridge", func(inst db.InstanceArgs, nicName string, _ map[string]string) error {
-		if nicName == d.Name() && instance.IsSameLogicalInstance(d.inst, &inst) && entryName == dnsmasq.StaticAllocationFileName(inst.Project, inst.Name, nicName) {
-			other = false
+		if entryName != dnsmasq.StaticAllocationFileName(inst.Project, inst.Name, nicName) {
+			return nil
 		}
 
-		return nil
+		if nicName == d.Name() && instance.IsSameLogicalInstance(d.inst, &inst) {
+			other = false
+			return nil
+		}
+
+		// As in checkAddressConflict, a stopped instance of another project doesn't hold its addresses.
+		if inst.Project == d.inst.Project().Name {
+			return nil
+		}
+
+		otherInst, err := instance.LoadByProjectAndName(d.state, inst.Project, inst.Name)
+		if err != nil {
+			return err
+		}
+
+		if otherInst.IsRunning() {
+			return nil
+		}
+
+		// dnsmasq only accepts one entry with an address. The instance gets its entry back when it can start.
+		other = false
+
+		return dnsmasq.RemoveStaticEntry(d.network.Name(), inst.Project, inst.Name, nicName)
 	}, filters...)
 	if err != nil {
 		return false, err
