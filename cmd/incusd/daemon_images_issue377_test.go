@@ -326,6 +326,7 @@ func (s *issue377ImageDownloadSuite) TestCrossProjectCopyFailures() {
 				Type:              "container",
 				PreferCached:      tt.preferCached,
 				SourceProjectName: sourceProject,
+				Budget:            -1,
 			}
 
 			if tt.preferCached {

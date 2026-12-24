@@ -283,6 +283,11 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 		}
 
 		if err == nil && imgInfo != nil {
+			// The new record counts against the project's disk limit like a downloaded image.
+			if args.Budget >= 0 && imgInfo.Size > args.Budget {
+				return nil, false, fmt.Errorf("Image with size %d exceeds allowed budget of %d", imgInfo.Size, args.Budget)
+			}
+
 			var nodeAddress string
 			var imageID int
 			var targetInfo *api.Image
@@ -513,8 +518,8 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			info.Type = "container"
 		}
 
-		if args.Budget > 0 && info.Size > args.Budget {
-			return nil, false, fmt.Errorf("Remote image with size %d exceeds allowed bugdget of %d", info.Size, args.Budget)
+		if args.Budget >= 0 && info.Size > args.Budget {
+			return nil, false, fmt.Errorf("Remote image with size %d exceeds allowed budget of %d", info.Size, args.Budget)
 		}
 
 		// Download the image

@@ -268,6 +268,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 				Type:              "container",
 				PreferCached:      tt.preferCached,
 				SourceProjectName: sourceProject,
+				Budget:            -1,
 			}
 
 			if tt.prefix {
