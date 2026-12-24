@@ -2224,14 +2224,10 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		return response.SmartError(err)
 	}
 
-	// The volume stays on its member, so the target project must be allowed to use it.
-	if s.ServerClustered && vol.Location != "" {
-		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return project.CheckMemberAllowed(ctx, tx, projectName, vol.Location)
-		})
-		if err != nil {
-			return response.SmartError(err)
-		}
+	// A volume moved to a local pool ends up on this member, so the target project must be allowed to use it.
+	resp := storagePoolMemberAllowed(s, r, newPool.Name(), projectName)
+	if resp != nil {
+		return resp
 	}
 
 	run := func(op *operations.Operation) error {
