@@ -928,7 +928,13 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 			return response.InternalError(err)
 		}
 	} else {
-		op, err = operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.InstanceCreate, resources, nil, run, sink.Cancel, nil, r)
+		// A cluster move is finished or failed by its source, whose requestor may lack the right to create instances here.
+		cancel := sink.Cancel
+		if clusterMoveSourceName != "" {
+			cancel = nil
+		}
+
+		op, err = operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.InstanceCreate, resources, nil, run, cancel, nil, r)
 		if err != nil {
 			return response.InternalError(err)
 		}

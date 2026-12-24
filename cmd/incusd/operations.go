@@ -83,7 +83,9 @@ func waitForOperations(ctx context.Context, clusterDB *db.Cluster, consoleShutdo
 
 		var runningOps, execConsoleOps int
 		for _, op := range ops {
-			if op.Status() != api.Running || op.Class() == operations.OperationClassToken {
+			// A cancelled operation is still running its cleanup, so wait for it too.
+			status := op.Status()
+			if (status != api.Running && status != api.Cancelling) || op.Class() == operations.OperationClassToken {
 				continue
 			}
 
@@ -92,6 +94,10 @@ func waitForOperations(ctx context.Context, clusterDB *db.Cluster, consoleShutdo
 			opType := op.Type()
 			if opType == operationtype.CommandExec || opType == operationtype.ConsoleShow {
 				execConsoleOps++
+			}
+
+			if status == api.Cancelling {
+				continue
 			}
 
 			_, opAPI, err := op.Render()
