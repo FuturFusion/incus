@@ -157,14 +157,7 @@ func operationCheckTokenAccess(s *state.State, r *http.Request, op *operations.O
 
 // operationCheckPermission checks the caller against the permission the operation requires on each of its resources; nil with no resource URL means nothing was denied, not an allow.
 func operationCheckPermission(s *state.State, r *http.Request, op *operations.Operation) error {
-	_, entitlement := op.Permission()
-
-	return operationCheckEntitlement(s, r, op, entitlement)
-}
-
-// operationCheckEntitlement checks the caller against the entitlement on each of the operation's resources, as operationCheckPermission does.
-func operationCheckEntitlement(s *state.State, r *http.Request, op *operations.Operation, entitlement auth.Entitlement) error {
-	objectType, _ := op.Permission()
+	objectType, entitlement := op.Permission()
 	if objectType == "" {
 		return api.StatusErrorf(http.StatusForbidden, "Operation has no associated permission")
 	}
@@ -337,15 +330,6 @@ func operationsRecheckAccessTask(d *Daemon) (task.Func, task.Schedule) {
 				err = api.StatusErrorf(http.StatusForbidden, "Requestor is no longer trusted")
 			} else if objectType != "" {
 				err = operationCheckPermission(s, r, op)
-
-				// An operation admitted on a lower entitlement keeps running while its requestor keeps that one.
-				fallback := op.RecheckFallback()
-				if err != nil && fallback != "" && auth.IsDenied(err) {
-					fallbackErr := operationCheckEntitlement(s, r, op, fallback)
-					if fallbackErr == nil || !auth.IsDenied(fallbackErr) {
-						err = fallbackErr
-					}
-				}
 			}
 
 			if err == nil {

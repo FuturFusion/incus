@@ -875,11 +875,6 @@ func snapshotPost(s *state.State, r *http.Request, snapInst instance.Instance) r
 			return response.InternalError(err)
 		}
 
-		// A member's stateless pull for a copy keeps running while its requestor may still edit the parent.
-		if isInstanceCopySourceExportRequest(r, req, true) {
-			op.SetRecheckFallback(auth.EntitlementCanEdit)
-		}
-
 		return operations.OperationResponse(op)
 	} else if !migration {
 		if reqNew.Name == "" {

@@ -167,9 +167,6 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	// Decide on the request as sent, as the access check did, since live is cleared below for a stopped instance.
-	copySourceExport := isInstanceCopySourceExportRequest(r, req, false)
-
 	// Target instance properties.
 	instProject := projectName
 	instLocation := target
@@ -720,11 +717,6 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	op, err := operations.OperationCreate(s, projectName, operations.OperationClassWebsocket, operationtype.InstanceMigrate, resources, ws.Metadata(), run, cancel, ws.Connect, r)
 	if err != nil {
 		return response.InternalError(err)
-	}
-
-	// A member's stateless pull for a copy keeps running while its requestor may still edit the source.
-	if copySourceExport {
-		op.SetRecheckFallback(auth.EntitlementCanEdit)
 	}
 
 	return operations.OperationResponse(op)

@@ -251,7 +251,7 @@ func (t Type) Permission() (auth.ObjectType, auth.Entitlement) {
 	case SnapshotRename:
 		return auth.ObjectTypeInstance, auth.EntitlementCanManageSnapshots
 	case SnapshotTransfer:
-		return auth.ObjectTypeInstance, auth.EntitlementCanManageSnapshots
+		return auth.ObjectTypeInstance, auth.EntitlementCanEdit
 	case SnapshotUpdate:
 		return auth.ObjectTypeInstance, auth.EntitlementCanManageSnapshots
 	case SnapshotDelete:
