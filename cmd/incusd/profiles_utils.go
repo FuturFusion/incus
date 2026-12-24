@@ -149,7 +149,7 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 			continue // This instance does not belong to this member, skip.
 		}
 
-		err := doProfileUpdateInstance(ctx, s, inst, *projects[inst.Project])
+		err := doProfileUpdateInstance(s, inst, *projects[inst.Project])
 		if err != nil {
 			failures[&inst] = err
 		}
@@ -195,7 +195,7 @@ func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName str
 			}
 		}
 
-		err := doProfileUpdateInstance(ctx, s, inst, *projects[inst.Project])
+		err := doProfileUpdateInstance(s, inst, *projects[inst.Project])
 		if err != nil {
 			failures[&inst] = err
 		}
@@ -215,27 +215,8 @@ func doProfileUpdateCluster(ctx context.Context, s *state.State, projectName str
 }
 
 // Profile update of a single instance.
-func doProfileUpdateInstance(ctx context.Context, s *state.State, args db.InstanceArgs, p api.Project) error {
-	profileNames := make([]string, 0, len(args.Profiles))
-
-	for _, profile := range args.Profiles {
-		profileNames = append(profileNames, profile.Name)
-	}
-
-	var profiles []api.Profile
-
-	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-
-		profiles, err = tx.GetProfiles(ctx, args.Project, profileNames)
-
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	// Serialise with instance PUT/PATCH and refresh the config and devices from the current record,
+func doProfileUpdateInstance(s *state.State, args db.InstanceArgs, p api.Project) error {
+	// Serialise with instance PUT/PATCH and restores and refresh the instance from the current record,
 	// so a concurrent instance update isn't reverted by writing back the copy listed earlier. The
 	// profile content stays as it was before the update, so Update still detects the change.
 	unlock, err := instanceOperationLock(s.ShutdownCtx, args.Project, args.Name)
@@ -252,6 +233,17 @@ func doProfileUpdateInstance(ctx context.Context, s *state.State, args db.Instan
 
 	args.Config = current.LocalConfig()
 	args.Devices = current.LocalDevices()
+	args.Description = current.Description()
+	args.Ephemeral = current.IsEphemeral()
+
+	oldProfiles := args.Profiles
+	args.Profiles = slices.Clone(current.Profiles())
+	for i, profile := range args.Profiles {
+		index := slices.IndexFunc(oldProfiles, func(old api.Profile) bool { return old.Name == profile.Name })
+		if index >= 0 {
+			args.Profiles[i] = oldProfiles[index]
+		}
+	}
 
 	// Load the instance using the old profile config.
 	inst, err := instance.Load(s, args, p)
@@ -266,7 +258,7 @@ func doProfileUpdateInstance(ctx context.Context, s *state.State, args db.Instan
 		Description:  inst.Description(),
 		Devices:      inst.LocalDevices(),
 		Ephemeral:    inst.IsEphemeral(),
-		Profiles:     profiles, // Supply with new profile config.
+		Profiles:     current.Profiles(), // Supply with new profile config.
 		Project:      inst.Project().Name,
 		Type:         inst.Type(),
 		Snapshot:     inst.IsSnapshot(),
