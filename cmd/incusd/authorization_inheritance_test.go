@@ -70,7 +70,7 @@ func (s *issue473AuthorizationSuite) TestInheritanceLoader() {
 }
 
 func (s *issue473AuthorizationSuite) TestInheritanceMemoConsumers() {
-	configs := issue473Projects(s.T(), s.d)
+	issue473Projects(s.T(), s.d)
 	r := issue473TLSRequest(s.T(), s.d, http.MethodGet, "/1.0/networks?project=own", nil, []string{"own", "inherit"}, true)
 	r = r.WithContext(auth.WithInheritanceMemo(r.Context()))
 	loads := 0
@@ -81,10 +81,12 @@ func (s *issue473AuthorizationSuite) TestInheritanceMemoConsumers() {
 	s.Require().NoError(err)
 	st := s.d.State()
 	st.Authorizer = router
+	reqProjects, err := networkRequestProjects(st, r, nil, true)
+	s.Require().NoError(err)
 	for i := 0; i < 4; i++ {
 		entries := []string{"/1.0/profiles/default?project=default", "/1.0/networks/br-shared?project=default"}
 		s.ElementsMatch(entries, project.FilterUsedBy(router, r, entries))
-		visible, err := canAccessNetwork(st, r, "default", configs["own"], fmt.Sprintf("br-%d", i), true)
+		visible, err := canAccessNetwork(st, r, "default", reqProjects, fmt.Sprintf("br-%d", i), true)
 		s.Require().NoError(err)
 		s.True(visible)
 	}

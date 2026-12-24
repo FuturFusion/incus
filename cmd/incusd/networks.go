@@ -1192,17 +1192,39 @@ func canAccessNetwork(s *state.State, r *http.Request, projectName string, reqPr
 	}
 
 	// Check if a project using that network allows access to it.
+	used := false
 	for _, reqProject := range reqProjects {
 		if project.NetworkProjectForNameFromRecord(reqProject, networkName) != projectName {
 			continue
 		}
 
+		used = true
 		if project.NetworkAllowed(reqProject.Config, networkName, managed) {
 			return true, nil
 		}
 	}
 
-	return false, nil
+	if used || !managed {
+		return false, nil
+	}
+
+	// None of the projects uses the network, so the access was granted on the network itself. Judge it by the project it's in.
+	var netProject *api.Project
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), projectName)
+		if err != nil {
+			return err
+		}
+
+		netProject, err = dbProject.ToAPI(ctx, tx.Tx())
+
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return project.NetworkAllowed(netProject.Config, networkName, managed), nil
 }
 
 // doNetworkGet returns information about the specified network.

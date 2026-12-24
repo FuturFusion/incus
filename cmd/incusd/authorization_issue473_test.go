@@ -278,7 +278,7 @@ func (s *issue473AuthorizationSuite) TestUsedBy() {
 }
 
 func (s *issue473AuthorizationSuite) TestNetworkVisibility() {
-	configs := issue473Projects(s.T(), s.d)
+	issue473Projects(s.T(), s.d)
 	for _, tc := range []struct {
 		name     string
 		projects []string
@@ -292,7 +292,9 @@ func (s *issue473AuthorizationSuite) TestNetworkVisibility() {
 	} {
 		s.Run(tc.name, func() {
 			r := issue473TLSRequest(s.T(), s.d, http.MethodGet, tc.target, nil, tc.projects, true)
-			visible, err := canAccessNetwork(s.d.State(), r, "default", configs["own"], tc.network, true)
+			reqProjects, err := networkRequestProjects(s.d.State(), r, nil, true)
+			s.Require().NoError(err)
+			visible, err := canAccessNetwork(s.d.State(), r, "default", reqProjects, tc.network, true)
 			s.Require().NoError(err)
 			s.Equal(tc.visible, visible)
 		})
