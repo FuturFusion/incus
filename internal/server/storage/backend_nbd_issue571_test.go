@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/lxc/incus/v7/internal/server/db"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/locking"
@@ -23,7 +24,6 @@ import (
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/shared/api"
-	"github.com/lxc/incus/v7/shared/logger"
 )
 
 // issue571Driver exposes a regular file online and refuses offline activation.
@@ -140,7 +140,11 @@ func issue571Setup(t *testing.T, running bool) *issue571Fixture {
 
 	inst := &issue571Instance{name: strings.ReplaceAll(t.Name(), "/", "-"), checked: make(chan struct{})}
 	inst.running.Store(running)
-	pool := &backend{name: "issue571", driver: d, logger: logger.Log}
+
+	// The export takes the disk's format from the volume record.
+	pool, _ := newBlockFormatTestBackend(t, db.StoragePoolVolumeTypeVM, nil)
+	pool.driver = d
+	addBlockFormatTestVolume(t, pool, inst.name, db.StoragePoolVolumeTypeVM, db.StoragePoolVolumeContentTypeBlock, nil)
 	return &issue571Fixture{pool: pool, inst: inst, d: d}
 }
 

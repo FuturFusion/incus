@@ -14552,6 +14552,13 @@ func (b *backend) GetInstanceNBD(inst instance.Instance, writable bool) (net.Con
 
 	if !running {
 		b.logger.Debug("NBD connection (offline mode)")
+
+		// The export trusts the declared format, so a pending check of it runs first.
+		err = b.checkBlockFormatBeforeUse(inst.Project().Name, inst.Name(), vol, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		conn, disconnect, err := b.connectOfflineNBD(vol, writable)
 		if err != nil {
 			return nil, nil, err
@@ -14633,19 +14640,29 @@ func (b *backend) GetCustomVolumeNBD(projectName string, volName string, writabl
 		return nil, nil, err
 	}
 
+	offline := func() (net.Conn, func(), error) {
+		b.logger.Debug("NBD connection (offline mode)")
+
+		// The export trusts the declared format, so a pending check of it runs first.
+		err := b.checkBlockFormatBeforeUse(projectName, volName, vol, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return b.connectOfflineNBD(vol, writable)
+	}
+
 	inst, instanceDeviceName, err := InstanceByVolumeName(b.state, b.name, projectName, volName, volumeDbType)
 	if err != nil {
 		if errors.Is(err, ErrVolumeNotAttachedToRunningInstance) {
-			b.logger.Debug("NBD connection (offline mode)")
-			return b.connectOfflineNBD(vol, writable)
+			return offline()
 		}
 
 		return nil, nil, err
 	}
 
 	if !inst.IsRunning() {
-		b.logger.Debug("NBD connection (offline mode)")
-		return b.connectOfflineNBD(vol, writable)
+		return offline()
 	}
 
 	if writable && inst.IsRunning() {
