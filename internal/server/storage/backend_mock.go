@@ -169,7 +169,7 @@ func (b *mockBackend) GenerateCustomVolumeBackupConfig(projectName string, volNa
 
 // GenerateInstanceBackupConfig returns the backup config entry for this instance.
 func (b *mockBackend) GenerateInstanceBackupConfig(inst instance.Instance, snapshots bool, dependentVolumes bool, op *operations.Operation) (*backupConfig.Config, error) {
-	return nil, nil
+	return &backupConfig.Config{}, nil
 }
 
 // UpdateInstanceBackupFile updates the backup file for an instance volume.
