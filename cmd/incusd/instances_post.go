@@ -766,6 +766,18 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 					return err
 				}
 			}
+
+			// A move between shared pools receives no backup file and writes none before the devices are recorded.
+			if rootPoolMoved {
+				logger.WarnOnError(func() error {
+					movedInst, err := instance.LoadByProjectAndName(s, inst.Project().Name, inst.Name())
+					if err != nil {
+						return err
+					}
+
+					return movedInst.UpdateBackupFile()
+				}, "Failed writing the backup file of the moved instance", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name()})
+			}
 		}
 
 		runReverter.Success()
