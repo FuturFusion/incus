@@ -4660,29 +4660,39 @@ func (n *ovn) deleteExternalInterfaces() error {
 			return fmt.Errorf("Failed detaching external interface %q: %w", entry, err)
 		}
 
-		if len(entryParts) != 3 {
-			continue
-		}
-
-		// Only remove the VLAN interface the extended syntax describes, never a pre-existing one.
-		vlanID, err := strconv.Atoi(strings.TrimSpace(entryParts[2]))
+		err = removeExternalVLANInterface(entryParts)
 		if err != nil {
-			continue
+			return err
 		}
+	}
 
-		linkInfo, err := ip.LinkByName(entry)
-		if err != nil {
-			return fmt.Errorf("Failed to get link info for external interface %q", entry)
-		}
+	return nil
+}
 
-		if linkInfo.Kind != "vlan" || linkInfo.Parent != strings.TrimSpace(entryParts[1]) || linkInfo.VlanID != vlanID {
-			continue
-		}
+// removeExternalVLANInterface removes the VLAN interface that the extended syntax describes, never a pre-existing one.
+func removeExternalVLANInterface(entryParts []string) error {
+	if len(entryParts) != 3 {
+		return nil
+	}
 
-		err = InterfaceRemove(entry)
-		if err != nil {
-			return fmt.Errorf("Failed removing external interface %q: %w", entry, err)
-		}
+	vlanID, err := strconv.Atoi(strings.TrimSpace(entryParts[2]))
+	if err != nil {
+		return nil
+	}
+
+	ifName := strings.TrimSpace(entryParts[0])
+	linkInfo, err := ip.LinkByName(ifName)
+	if err != nil {
+		return fmt.Errorf("Failed to get link info for external interface %q: %w", ifName, err)
+	}
+
+	if linkInfo.Kind != "vlan" || linkInfo.Parent != strings.TrimSpace(entryParts[1]) || linkInfo.VlanID != vlanID {
+		return nil
+	}
+
+	err = InterfaceRemove(ifName)
+	if err != nil {
+		return fmt.Errorf("Failed removing external interface %q: %w", ifName, err)
 	}
 
 	return nil
@@ -4706,9 +4716,9 @@ func (n *ovn) detachRemovedExternalInterfaces(oldValue string, newValue string) 
 		kept = append(kept, externalInterfaceName(entry))
 	}
 
-	// Removed entries by interface name, each once, remembering whether it used the extended syntax.
+	// Removed entries by interface name, each once, with the parts of its entry.
 	removedNames := []string{}
-	removedExtended := map[string]bool{}
+	removedParts := map[string][]string{}
 	for entry := range strings.SplitSeq(oldValue, ",") {
 		ifName := externalInterfaceName(entry)
 		if ifName == "" || slices.Contains(kept, ifName) || slices.Contains(removedNames, ifName) {
@@ -4716,7 +4726,7 @@ func (n *ovn) detachRemovedExternalInterfaces(oldValue string, newValue string) 
 		}
 
 		removedNames = append(removedNames, ifName)
-		removedExtended[ifName] = len(strings.Split(strings.TrimSpace(entry), "/")) == 3
+		removedParts[ifName] = strings.Split(strings.TrimSpace(entry), "/")
 	}
 
 	if len(removedNames) == 0 {
@@ -4744,10 +4754,10 @@ func (n *ovn) detachRemovedExternalInterfaces(oldValue string, newValue string) 
 				return fmt.Errorf("Failed detaching external interface %q: %w", ifName, err)
 			}
 
-			if removedExtended[ifName] && InterfaceExists(ifName) {
-				err = InterfaceRemove(ifName)
+			if InterfaceExists(ifName) {
+				err = removeExternalVLANInterface(removedParts[ifName])
 				if err != nil {
-					return fmt.Errorf("Failed removing external interface %q: %w", ifName, err)
+					return err
 				}
 			}
 		}
