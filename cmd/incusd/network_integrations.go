@@ -153,6 +153,7 @@ func networkIntegrationsGet(d *Daemon, r *http.Request) response.Response {
 	// Get list of Network integrations.
 	linkResults := make([]string, 0)
 	fullResults := make([]api.NetworkIntegration, 0)
+	loaded := []*api.NetworkIntegration{}
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
@@ -225,20 +226,10 @@ func networkIntegrationsGet(d *Daemon, r *http.Request) response.Response {
 						usedBy = append(usedBy, url)
 					}
 				}
-				result.UsedBy = project.FilterUsedBy(s.Authorizer, r, usedBy)
+				result.UsedBy = usedBy
 
-				if clauses != nil && len(clauses.Clauses) > 0 {
-					match, err := filter.Match(*result, *clauses)
-					if err != nil {
-						return err
-					}
-
-					if !match {
-						continue
-					}
-				}
-
-				fullResults = append(fullResults, *result)
+				loaded = append(loaded, result)
+				continue
 			}
 
 			linkResults = append(linkResults, api.NewURL().Path(version.APIVersion, "network-integrations", integration.Name).String())
@@ -248,6 +239,25 @@ func networkIntegrationsGet(d *Daemon, r *http.Request) response.Response {
 	})
 	if err != nil {
 		return response.InternalError(err)
+	}
+
+	for _, result := range loaded {
+		// Checking access can load projects, so it can't be done in the transaction above.
+		result.UsedBy = project.FilterUsedBy(s.Authorizer, r, result.UsedBy)
+
+		if clauses != nil && len(clauses.Clauses) > 0 {
+			match, err := filter.Match(*result, *clauses)
+			if err != nil {
+				return response.InternalError(err)
+			}
+
+			if !match {
+				continue
+			}
+		}
+
+		fullResults = append(fullResults, *result)
+		linkResults = append(linkResults, api.NewURL().Path(version.APIVersion, "network-integrations", result.Name).String())
 	}
 
 	if !recursion {
@@ -591,7 +601,7 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 				usedBy = append(usedBy, url)
 			}
 		}
-		info.UsedBy = project.FilterUsedBy(s.Authorizer, r, usedBy)
+		info.UsedBy = usedBy
 
 		return nil
 	})
@@ -602,6 +612,9 @@ func networkIntegrationGet(d *Daemon, r *http.Request) response.Response {
 	if info == nil {
 		return response.NotFound(nil)
 	}
+
+	// Checking access can load projects, so it can't be done in the transaction above.
+	info.UsedBy = project.FilterUsedBy(s.Authorizer, r, info.UsedBy)
 
 	return response.SyncResponseETag(true, info, info.Writable())
 }
