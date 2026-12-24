@@ -9719,7 +9719,7 @@ func (b *backend) createCustomVolumeSnapshot(projectName, volName string, newSna
 	}
 
 	// The name ends up in paths and can come from a pattern.
-	err := validate.IsAPIName(newSnapshotName, false)
+	err := validateSnapshotPathName(newSnapshotName)
 	if err != nil {
 		return fmt.Errorf("Invalid snapshot name: %w", err)
 	}
