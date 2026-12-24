@@ -546,6 +546,9 @@ type ImageFileRequest struct {
 	// If set, it must return the path to the image file or an empty string if not available
 	DeltaSourceRetriever func(fingerprint string, file string) string
 
+	// Activity handler (called whenever data of an image delta is received, which isn't written to the files above)
+	DeltaActivityHandler func()
+
 	// Maximum unpacked size of an OCI image (0 for no limit)
 	MaxUnpackedSize int64
 }

@@ -182,7 +182,7 @@ func (r *ProtocolSimpleStreams) GetImageFile(fingerprint string, req ImageFileRe
 				defer logger.WarnOnError(func() error { return os.Remove(deltaFile.Name()) }, "Failed to remove temporary file")
 
 				// Download the delta
-				_, err = download(file.Path, "rootfs delta", file.Sha256, deltaFile)
+				_, err = download(file.Path, "rootfs delta", file.Sha256, &deltaWriter{WriteSeeker: deltaFile, activity: req.DeltaActivityHandler})
 				if err != nil {
 					return -1, err
 				}
@@ -293,6 +293,21 @@ func (r *ProtocolSimpleStreams) GetImageFile(fingerprint string, req ImageFileRe
 	}
 
 	return &resp, nil
+}
+
+// deltaWriter reports each write of a delta's data.
+type deltaWriter struct {
+	io.WriteSeeker
+	activity func()
+}
+
+// Write reports the activity and writes to the delta file.
+func (w *deltaWriter) Write(p []byte) (int, error) {
+	if w.activity != nil {
+		w.activity()
+	}
+
+	return w.WriteSeeker.Write(p)
 }
 
 // GetImageSecret isn't relevant for the simplestreams protocol.

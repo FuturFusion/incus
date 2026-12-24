@@ -589,6 +589,8 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			ProgressHandler: progress,
 			MaxUnpackedSize: args.Budget,
 			Canceler:        canceler,
+
+			DeltaActivityHandler: touch,
 			DeltaSourceRetriever: func(fingerprint string, file string) string {
 				// The base name comes from the remote server; only offer an image the project already holds.
 				if validate.IsSHA256(fingerprint) != nil {
