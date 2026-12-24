@@ -396,6 +396,29 @@ type instanceCreateAsCopyOpts struct {
 	allowInconsistent    bool              // Ignore some copy errors
 }
 
+// allowSnapshotCopy checks that the target's project allows the snapshots a copy brings along.
+func allowSnapshotCopy(source instance.Instance, target instance.Instance, count int) error {
+	if count == 0 {
+		return nil
+	}
+
+	p := target.Project()
+	err := project.AllowSnapshotCreation(&p)
+	if err == nil {
+		return nil
+	}
+
+	// A move to another pool copies the instance under a temporary name, the project already has those snapshots.
+	if source.Project().Name == p.Name && !source.IsSnapshot() {
+		moveName, nameErr := instance.MoveTemporaryName(source)
+		if nameErr == nil && target.Name() == moveName {
+			return nil
+		}
+	}
+
+	return err
+}
+
 // instanceRefreshState records the saved state a refreshed instance received and returns whether anything changed.
 func instanceRefreshState(s *state.State, inst instance.Instance, args db.InstanceArgs) (bool, error) {
 	changes := map[string]string{}
@@ -567,6 +590,12 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 
 			syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, opts.refreshExcludeOlder)
 
+			// Refuse what isn't allowed in the target project before deleting anything.
+			err = allowSnapshotCopy(opts.sourceInstance, inst, len(syncSourceSnapshotIndexes))
+			if err != nil {
+				return nil, err
+			}
+
 			// Refuse what the dependent volume refreshes would refuse before deleting anything.
 			err = storagePools.CheckInstanceRefreshDependents(s, inst, opts.sourceInstance, len(syncSourceSnapshotIndexes) > 0)
 			if err != nil {
@@ -592,6 +621,11 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 			if err != nil {
 				return nil, err
 			}
+
+			err = allowSnapshotCopy(opts.sourceInstance, inst, len(snapshots))
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		var snapInstOps []*operationlock.InstanceOperation
@@ -600,15 +634,6 @@ func instanceCreateAsCopy(s *state.State, opts instanceCreateAsCopyOpts, op *ope
 				snapInstOp.Done(nil)
 			}
 		}()
-
-		// Snapshots may not be allowed in the target project.
-		if len(snapshots) > 0 {
-			p := inst.Project()
-			err = project.AllowSnapshotCreation(&p)
-			if err != nil {
-				return nil, err
-			}
-		}
 
 		// The snapshots refer to the dependent volumes copied for the new instance, matched by volume as device names can change.
 		copiedVolumes := &instance.DiskVolumeMap{}

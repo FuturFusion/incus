@@ -13937,6 +13937,14 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Compare the two sets.
 		syncSourceSnapshotIndexes, deleteTargetSnapshotIndexes := storagePools.CompareSnapshots(sourceSnapshotComparable, targetSnapshotsComparable, args.RefreshExcludeOlder)
 
+		// Refuse what isn't allowed in the project before deleting anything.
+		if len(syncSourceSnapshotIndexes) > 0 && args.ClusterMoveSourceName == "" {
+			err = project.AllowSnapshotCreation(&d.project)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Refuse what the receive would refuse before deleting anything.
 		if len(deleteTargetSnapshotIndexes) > 0 {
 			err = storagePools.CheckInstanceRefreshReceive(d.state, d, offerHeader.GetVolumeSize(), clusterMove && pool.Driver().Info().Remote, dependentVolumes, volumesWithTypes)
@@ -14201,8 +14209,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// A zero length Snapshots slice indicates volume only migration in
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
 		if args.Snapshots {
-			// Snapshots may not be allowed in the project.
-			if len(snapshots) > 0 && args.ClusterMoveSourceName != d.name {
+			// Snapshots may not be allowed in the project, but a move within it brings along what it already has.
+			if len(snapshots) > 0 && args.ClusterMoveSourceName == "" {
 				err := project.AllowSnapshotCreation(&d.project)
 				if err != nil {
 					return err
