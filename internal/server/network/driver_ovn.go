@@ -6303,7 +6303,7 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 					// If there are ACLs being applied, then decide if the default rule config
 					// has changed materially for the NIC and update it if needed.
 					for _, k := range changedDefaultRuleKeys {
-						// The NIC can't override the action of a network with ACLs.
+						// The NIC can't loosen the action of a network with ACLs.
 						_, found := nicConfig[k]
 						if found && (len(newACLs) == 0 || !strings.HasSuffix(k, ".action")) {
 							continue // Skip if changed key is overridden in NIC.
@@ -7502,7 +7502,7 @@ func (n *ovn) InstanceDevicePortStart(opts *OVNInstanceNICSetupOpts, securityACL
 
 	for actionKey, action := range map[string]string{"security.acls.default.ingress.action": ingressAction, "security.acls.default.egress.action": egressAction} {
 		if opts.DeviceConfig[actionKey] != "" && opts.DeviceConfig[actionKey] != action {
-			n.logger.Warn("Ignoring NIC default ACL action as the network has ACLs", logger.Ctx{"port": instancePortName, "key": actionKey, "nicAction": opts.DeviceConfig[actionKey], "networkAction": action})
+			n.logger.Warn("Ignoring NIC default ACL action as it's looser than the one of a network with ACLs", logger.Ctx{"port": instancePortName, "key": actionKey, "nicAction": opts.DeviceConfig[actionKey], "networkAction": action})
 		}
 	}
 
@@ -7767,11 +7767,22 @@ func (n *ovn) hasACLs() bool {
 	return len(util.SplitNTrimSpace(n.config["security.acls"], ",", -1, true)) > 0
 }
 
+// aclActionLooser returns whether a default ACL action lets through more than another one.
+// Only with "allow" do the allow rules of an ACL win over its drop and reject rules.
+func aclActionLooser(action string, than string) bool {
+	rank := func(action string) int { return slices.Index([]string{"allow", "allow-stateless"}, action) }
+	if rank(action) < 0 {
+		return false
+	}
+
+	return rank(than) < 0 || rank(action) < rank(than)
+}
+
 // instanceDeviceACLDefaults returns the action and logging mode to use for the specified direction's default rule.
 // If the security.acls.default.{in,e}gress.action or security.acls.default.{in,e}gress.logged settings are not
 // specified in the NIC device config, then the settings on the network are used, and if not specified there then
 // it returns "reject" and false respectively.
-// The action of a network with ACLs can't be overridden, as it also decides how those ACLs are ordered.
+// The action of a network with ACLs can only be tightened, as it also decides how those ACLs are ordered.
 func (n *ovn) instanceDeviceACLDefaults(devConfig deviceConfig.Device, direction string) (string, bool) {
 	actionKey := fmt.Sprintf("security.acls.default.%s.action", direction)
 	defaults := map[string]string{
@@ -7780,26 +7791,36 @@ func (n *ovn) instanceDeviceACLDefaults(devConfig deviceConfig.Device, direction
 	}
 
 	for k := range defaults {
-		if devConfig[k] != "" && (k != actionKey || !n.hasACLs()) {
-			defaults[k] = devConfig[k]
-		} else if n.config[k] != "" {
+		if n.config[k] != "" {
 			defaults[k] = n.config[k]
+		}
+
+		if devConfig[k] != "" && (k != actionKey || !n.hasACLs() || !aclActionLooser(devConfig[k], defaults[k])) {
+			defaults[k] = devConfig[k]
 		}
 	}
 
 	return defaults[actionKey], util.IsTrue(defaults[fmt.Sprintf("security.acls.default.%s.logged", direction)])
 }
 
-// InstanceDevicePortValidateACLDefaults checks that the NIC doesn't change the default action of a network with ACLs.
+// InstanceDevicePortValidateACLDefaults checks that the NIC doesn't loosen the default action of a network with ACLs.
 func (n *ovn) InstanceDevicePortValidateACLDefaults(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, devConfig deviceConfig.Device) error {
 	if !n.hasACLs() {
 		return nil
 	}
 
+	// An instance being created was already checked without its record, which lets copies keep an ignored value.
+	if deviceInstance != nil {
+		instOp := operationlock.Get(instanceProject.Name, deviceInstance.Name())
+		if instOp != nil && instOp.Action() == operationlock.ActionCreate {
+			return nil
+		}
+	}
+
 	for _, direction := range []string{"ingress", "egress"} {
 		actionKey := fmt.Sprintf("security.acls.default.%s.action", direction)
 		netAction, _ := n.instanceDeviceACLDefaults(nil, direction)
-		if devConfig[actionKey] == "" || devConfig[actionKey] == netAction {
+		if devConfig[actionKey] == "" || !aclActionLooser(devConfig[actionKey], netAction) {
 			continue
 		}
 
@@ -7813,7 +7834,7 @@ func (n *ovn) InstanceDevicePortValidateACLDefaults(instanceProject api.Project,
 			continue
 		}
 
-		return fmt.Errorf("NIC %q must be %q or unset as network %q has ACLs", actionKey, netAction, n.name)
+		return fmt.Errorf("NIC %q can't be looser than %q as network %q has ACLs", actionKey, netAction, n.name)
 	}
 
 	return nil

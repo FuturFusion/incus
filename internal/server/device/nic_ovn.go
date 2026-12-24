@@ -243,7 +243,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 		"security.acls",
 
 		// gendoc:generate(entity=devices, group=nic_ovn, key=security.acls.default.ingress.action)
-		// This can't differ from the network's default action when the network has ACLs of its own.
+		// This can't be looser than the network's default action when the network has ACLs of its own.
 		// ---
 		//  type: string
 		//  default: reject
@@ -252,7 +252,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 		"security.acls.default.ingress.action",
 
 		// gendoc:generate(entity=devices, group=nic_ovn, key=security.acls.default.egress.action)
-		// This can't differ from the network's default action when the network has ACLs of its own.
+		// This can't be looser than the network's default action when the network has ACLs of its own.
 		// ---
 		//  type: string
 		//  default: reject
@@ -668,7 +668,7 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 		}
 	}
 
-	// Check the default ACL actions don't change those of a network with ACLs.
+	// Check the default ACL actions don't loosen those of a network with ACLs.
 	err = d.network.InstanceDevicePortValidateACLDefaults(instConf.Project(), d.inst, d.name, d.config)
 	if err != nil {
 		return err
