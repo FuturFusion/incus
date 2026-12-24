@@ -6895,6 +6895,24 @@ func (d *qemu) removeImageMetadata(devName string) error {
 	return nil
 }
 
+// warnQcow2InRawDisk logs when a disk that is used as raw starts like a qcow2 image. The guest may have written
+// that itself, so it only helps to explain why a disk with a wrong block.type doesn't boot.
+func (d *qemu) warnQcow2InRawDisk(devPath string, devName string) {
+	if isRBDPath(devPath) {
+		return
+	}
+
+	isQcow2, err := storageDrivers.BlockContentIsQcow2(devPath)
+	if err != nil {
+		d.logger.Debug("Failed checking the start of the disk", logger.Ctx{"device": devName, "path": devPath, "err": err})
+		return
+	}
+
+	if isQcow2 {
+		d.logger.Warn("Disk is declared as raw but starts with a qcow2 header, using it as raw", logger.Ctx{"device": devName, "path": devPath})
+	}
+}
+
 // ensureMetadataImage creates the metadata file if needed. The qcow2 argument must come from the
 // volume config, never from the disk's own content, which the tenant controls.
 func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (string, string, error) {
@@ -6906,6 +6924,8 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 		// Image is qcow2 already, don't touch anything
 		return rawPath, "", nil
 	}
+
+	d.warnQcow2InRawDisk(rawPath, devName)
 
 	qcow2Dir := d.localImageMetadataDir()
 	err := os.MkdirAll(qcow2Dir, 0o700)
@@ -7719,6 +7739,8 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 					blockDev["data-file"] = dataDev
 				}
 			} else {
+				d.warnQcow2InRawDisk(srcDevPath, driveConf.DevName)
+
 				blockDev["filename"] = fmt.Sprintf("/dev/fdset/%d", info.ID)
 			}
 		}

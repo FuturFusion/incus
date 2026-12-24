@@ -66,13 +66,13 @@ func TestQcow2StandaloneVirtualSize(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantSize, size)
 
-			isQcow2, err := blockContentIsQcow2(path(tc.name))
+			isQcow2, err := BlockContentIsQcow2(path(tc.name))
 			require.NoError(t, err)
 			require.True(t, isQcow2)
 		})
 	}
 
-	isQcow2, err := blockContentIsQcow2(path("disk.raw"))
+	isQcow2, err := BlockContentIsQcow2(path("disk.raw"))
 	require.NoError(t, err)
 	require.False(t, isQcow2)
 }

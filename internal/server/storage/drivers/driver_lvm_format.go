@@ -39,8 +39,8 @@ var qcow2Magic = []byte{'Q', 'F', 'I', 0xfb}
 // Incompatible qcow2 feature bits that a standalone image may carry: dirty, compression type and extended L2.
 const qcow2AllowedIncompatibleFeatures = uint64(1<<0 | 1<<3 | 1<<4)
 
-// blockContentIsQcow2 returns whether the block device at path starts with the qcow2 magic.
-func blockContentIsQcow2(path string) (bool, error) {
+// BlockContentIsQcow2 returns whether the block device at path starts with the qcow2 magic.
+func BlockContentIsQcow2(path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -207,7 +207,7 @@ func (d *lvm) RepairBlockFormat(vol Volume, convert func(srcPath string, dstPath
 			return err
 		}
 
-		isQcow2, err := blockContentIsQcow2(devPath)
+		isQcow2, err := BlockContentIsQcow2(devPath)
 		if err != nil {
 			return fmt.Errorf("Failed reading volume %q: %w", vol.name, err)
 		}
@@ -237,7 +237,7 @@ func (d *lvm) RepairBlockFormat(vol Volume, convert func(srcPath string, dstPath
 		return err
 	}
 
-	isQcow2, err := blockContentIsQcow2(devPath)
+	isQcow2, err := BlockContentIsQcow2(devPath)
 	if err != nil {
 		return fmt.Errorf("Failed reading volume %q: %w", vol.name, err)
 	}
