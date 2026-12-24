@@ -20,7 +20,7 @@ func TestDiskLimit_Images(t *testing.T) {
 	setup := func(t *testing.T, profile map[string]string, root map[string]string, imageSize int64) (allowUpdate func(size string) error, allowProfile func(size string) error, allowRefresh func(size string) error) {
 		tx := issue628Project(t, map[string]string{"limits.disk": "3GiB", "features.images": "true"}, instancetype.Container, profile, root)
 
-		err := tx.CreateImage(context.Background(), "p1", "abcd", "abcd", imageSize, false, false, "x86_64", time.Now(), time.Time{}, nil, "container", nil)
+		err := tx.CreateImage(context.Background(), "p1", "abcd", "abcd", imageSize, false, false, "x86_64", time.Now(), time.Time{}, nil, "container", []int64{})
 		require.NoError(t, err)
 
 		allowUpdate = func(value string) error {

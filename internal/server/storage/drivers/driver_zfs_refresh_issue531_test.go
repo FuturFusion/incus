@@ -75,7 +75,8 @@ get)
 	fi
 	case "$prop" in
 		name) echo "$ds" ;;
-		type) case "$ds" in *.block|*.iso) echo volume ;; *) echo filesystem ;; esac ;;
+		type) case "$ds" in *.block|*.iso) echo volume ;; */custom*/*) cat "$dir/custom-type" ;; *) echo filesystem ;; esac ;;
+		volsize,volblocksize) printf '1073741824\n8192\n' ;;
 		clones|origin|encryptionroot) echo "-" ;;
 		*) echo "unexpected get $prop" >> "$dir/unexpected"; exit 1 ;;
 	esac
@@ -238,7 +239,13 @@ func issue531Setup(t *testing.T, kind string) *issue531Fixture {
 	d.logger = log
 	contentType := ContentTypeFS
 	volType := VolumeTypeCustom
+	customType := "filesystem"
 	config := map[string]string{}
+	if kind == "block" || kind == "zvol" {
+		customType = "volume"
+	}
+
+	require.NoError(t, os.WriteFile(filepath.Join(state, "custom-type"), []byte(customType+"\n"), 0o600))
 	if kind == "block" || kind == "vm" {
 		contentType = ContentTypeBlock
 	}

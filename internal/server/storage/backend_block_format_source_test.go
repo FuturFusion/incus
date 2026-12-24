@@ -41,7 +41,13 @@ func (d *blockFormatSourceTestDriver) Info() drivers.Info {
 
 // RepairBlockFormat logs the call and whether the volume counts as in use.
 func (d *blockFormatSourceTestDriver) RepairBlockFormat(vol drivers.Volume, convert func(srcPath string, dstPath string, toQcow2 bool) error, op *operations.Operation) error {
-	require.Equal(d.t, "vol", blockFormatTestDBName(vol))
+	name := blockFormatTestDBName(vol)
+	if name == "dst" {
+		// The target of a refresh is mounted afterwards to clean its metadata, only the check of the source matters here.
+		return d.blockFormatTestDriver.RepairBlockFormat(vol, convert, op)
+	}
+
+	require.Equal(d.t, "vol", name)
 	require.False(d.t, vol.IsSnapshot())
 	d.log = append(d.log, "repair")
 	d.inUse = append(d.inUse, vol.MountInUse())

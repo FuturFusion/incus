@@ -66,6 +66,11 @@ func (i *migrationTestInstance) Project() api.Project {
 	return api.Project{Name: api.ProjectDefaultName}
 }
 
+// ID returns the instance ID.
+func (i *migrationTestInstance) ID() int {
+	return 1
+}
+
 // Name returns the instance name.
 func (i *migrationTestInstance) Name() string {
 	return "vol"

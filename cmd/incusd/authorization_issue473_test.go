@@ -178,6 +178,7 @@ func (s *issue473AuthorizationSuite) TestCopyAndRefresh() {
 		return nil
 	})
 	s.Require().NoError(err)
+	// Inherited access is read-only, while a copy takes edit access on its source.
 	cases := []struct {
 		name       string
 		projects   []string
@@ -189,8 +190,8 @@ func (s *issue473AuthorizationSuite) TestCopyAndRefresh() {
 		{"default-source", []string{"own"}, "default", false, true, http.StatusForbidden},
 		{"untrusted-inheriting-source", []string{"own"}, "inherit", false, true, http.StatusForbidden},
 		{"refresh473", []string{"own"}, "default", true, true, http.StatusForbidden},
-		{"trusted-inheriting-source", []string{"own", "inherit"}, "inherit", false, true, http.StatusAccepted},
-		{"readable-default-source", []string{"own", "inherit"}, "default", false, true, http.StatusAccepted},
+		{"trusted-inheriting-source", []string{"own", "inherit"}, "inherit", false, true, http.StatusForbidden},
+		{"readable-default-source", []string{"own", "inherit"}, "default", false, true, http.StatusForbidden},
 		{"own-source", []string{"own"}, "", false, true, http.StatusAccepted},
 		{"unrestricted-source", nil, "default", false, false, http.StatusAccepted},
 	}
