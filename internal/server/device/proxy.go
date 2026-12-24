@@ -188,9 +188,12 @@ func (d *proxy) validateConfig(instConf instance.ConfigReader, partialValidation
 		return err
 	}
 
-	err = d.validateListenAddressConflicts(net.ParseIP(listenAddr.Address))
-	if err != nil {
-		return err
+	// Only a listener on the host can conflict with a network forward.
+	if slices.Contains([]string{"", "host"}, d.config["bind"]) {
+		err = d.validateListenAddressConflicts(net.ParseIP(listenAddr.Address))
+		if err != nil {
+			return err
+		}
 	}
 
 	if (listenAddr.ConnType != "unix" && len(connectAddr.Ports) > len(listenAddr.Ports)) || (listenAddr.ConnType == "unix" && len(connectAddr.Ports) > 1) {

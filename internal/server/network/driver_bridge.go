@@ -2752,6 +2752,11 @@ func (n *bridge) getExternalSubnetInUse() ([]externalSubnetUsage, error) {
 					continue
 				}
 
+				// A proxy listening inside the instance can't conflict.
+				if !slices.Contains([]string{"", "host"}, devConfig["bind"]) {
+					continue
+				}
+
 				proxyListenAddr, err := ProxyParseAddr(devConfig["listen"])
 				if err != nil {
 					return err
