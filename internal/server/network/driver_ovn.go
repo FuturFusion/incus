@@ -6399,9 +6399,9 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(instanceProject api.Proje
 	return nil
 }
 
-// InstanceDevicePortValidateAddresses checks that no other port on the internal switch holds the NIC's addresses.
+// InstanceDevicePortValidateAddresses checks that no port of another instance on the internal switch holds the NIC's addresses.
 // Returns api.StatusError with status code set to http.StatusConflict if conflicting address found.
-func (n *ovn) InstanceDevicePortValidateAddresses(instanceUUID string, deviceName string, devConfig deviceConfig.Device) error {
+func (n *ovn) InstanceDevicePortValidateAddresses(instanceUUID string, devConfig deviceConfig.Device) error {
 	addresses := make([]net.IP, 0, 3)
 	for _, key := range []string{"ipv4.address", "ipv6.address"} {
 		address := net.ParseIP(devConfig[key])
@@ -6430,10 +6430,11 @@ func (n *ovn) InstanceDevicePortValidateAddresses(instanceUUID string, deviceNam
 		return fmt.Errorf("Failed getting existing switch port IPs: %w", err)
 	}
 
-	instancePortName := n.getInstanceDevicePortName(instanceUUID, deviceName)
+	ownPortPrefix := string(n.getInstanceDevicePortName(instanceUUID, ""))
 	for portName, ips := range existingPortIPs {
-		// Skip our own port (this allows for its dynamic addresses to be made static).
-		if portName == instancePortName {
+		// Skip the ports of our own instance. This allows for a dynamic address to be made static, and for an
+		// address to move to another NIC, as an update validates its devices before the old ones are removed.
+		if strings.HasPrefix(string(portName), ownPortPrefix) {
 			continue
 		}
 

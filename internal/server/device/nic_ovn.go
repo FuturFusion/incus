@@ -52,7 +52,7 @@ type ovnNet interface {
 	RouterProject() string
 	InstanceDevicePortValidateExternalAddress(instanceProject api.Project, externalAddress net.IP) error
 	InstanceDevicePortValidateExternalRoutes(instanceProject api.Project, deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
-	InstanceDevicePortValidateAddresses(instanceUUID string, deviceName string, devConfig deviceConfig.Device) error
+	InstanceDevicePortValidateAddresses(instanceUUID string, devConfig deviceConfig.Device) error
 	InstanceDevicePortAdd(instanceUUID string, deviceName string, devConfig deviceConfig.Device) error
 	InstanceDevicePortStart(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (ovn.OVNSwitchPort, []net.IP, error)
 	InstanceDevicePortStop(ovsExternalOVNPort ovn.OVNSwitchPort, opts *network.OVNInstanceNICStopOpts) error
@@ -559,8 +559,8 @@ func (d *nicOVN) validateConfig(instConf instance.ConfigReader, partialValidatio
 			return err
 		}
 
-		// Check the addresses aren't held by another NIC's port (its dynamic ones aren't in the NIC config).
-		err = d.network.InstanceDevicePortValidateAddresses(d.inst.LocalConfig()["volatile.uuid"], d.name, nicNormalizedAddressConfig(d.config))
+		// Check the addresses aren't held by the port of another instance (its dynamic ones aren't in the NIC config).
+		err = d.network.InstanceDevicePortValidateAddresses(d.inst.LocalConfig()["volatile.uuid"], nicNormalizedAddressConfig(d.config))
 		if err != nil {
 			return err
 		}
