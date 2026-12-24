@@ -1872,7 +1872,15 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		resources := map[string][]api.URL{}
 		resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", srcPoolName, "volumes", "custom", volumeName)}
 
-		op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.VolumeMigrate, resources, nil, run, nil, nil, r)
+		srcPool, err := storagePools.LoadByName(s, srcPoolName)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// The operation is authorized on the volume's own identity: its project and, on a member-local pool, its member.
+		volumeObject := auth.ObjectStorageVolume(projectName, srcPoolName, db.StoragePoolVolumeTypeNameCustom, volumeName, storagePools.AuthorizationLocation(s, srcPool))
+
+		op, err := operations.OperationCreate(s, projectName, operations.OperationClassTask, operationtype.VolumeMigrate, resources, nil, run, nil, nil, r, volumeObject)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -2119,7 +2127,9 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 			return nil
 		}
 
-		srcOp, err := operations.OperationCreate(s, srcProjectName, operations.OperationClassWebsocket, operationtype.VolumeMigrate, resources, srcMigration.Metadata(), run, cancel, srcMigration.Connect, r)
+		volumeObject := auth.ObjectStorageVolume(srcProjectName, srcPool.Name(), db.StoragePoolVolumeTypeNameCustom, srcVolumeName, storagePools.AuthorizationLocation(s, srcPool))
+
+		srcOp, err := operations.OperationCreate(s, srcProjectName, operations.OperationClassWebsocket, operationtype.VolumeMigrate, resources, srcMigration.Metadata(), run, cancel, srcMigration.Connect, r, volumeObject)
 		if err != nil {
 			return err
 		}
@@ -2212,13 +2222,21 @@ func storagePoolVolumeTypePostMigration(s *state.State, r *http.Request, request
 		resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", poolName, "volumes", "custom", volumeName)}
 	}
 
+	pool, err := storagePools.LoadByName(s, poolName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	// The operation is authorized on the volume's own identity: its project and, on a member-local pool, its member.
+	volumeObject := auth.ObjectStorageVolume(projectName, poolName, db.StoragePoolVolumeTypeNameCustom, srcVolParentName, storagePools.AuthorizationLocation(s, pool))
+
 	run := func(op *operations.Operation) error {
 		return ws.DoStorage(s, projectName, poolName, volumeName, op)
 	}
 
 	if req.Target != nil {
 		// Push mode.
-		op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeMigrate, resources, nil, run, ws.Cancel, nil, r)
+		op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassTask, operationtype.VolumeMigrate, resources, nil, run, ws.Cancel, nil, r, volumeObject)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -2227,7 +2245,7 @@ func storagePoolVolumeTypePostMigration(s *state.State, r *http.Request, request
 	}
 
 	// Pull mode.
-	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassWebsocket, operationtype.VolumeMigrate, resources, ws.Metadata(), run, ws.Cancel, ws.Connect, r)
+	op, err := operations.OperationCreate(s, requestProjectName, operations.OperationClassWebsocket, operationtype.VolumeMigrate, resources, ws.Metadata(), run, ws.Cancel, ws.Connect, r, volumeObject)
 	if err != nil {
 		return response.InternalError(err)
 	}
