@@ -17,15 +17,18 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/auth"
 	"github.com/lxc/incus/v7/internal/server/backup"
 	backupConfig "github.com/lxc/incus/v7/internal/server/backup/config"
 	"github.com/lxc/incus/v7/internal/server/db"
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/operations"
+	"github.com/lxc/incus/v7/internal/server/request"
 	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/osarch"
 )
 
@@ -146,6 +149,11 @@ func (s *issue259Suite) tarball(name string, backupPool string, profile string, 
 
 // importBackup runs an import with the real storage drivers and returns the response code and the import's error.
 func (s *issue259Suite) importBackup(tarball []byte, pool string, device string) (int, error) {
+	return s.importBackupAs("root", "unix", tarball, pool, device)
+}
+
+// importBackupAs runs importBackup as the given user.
+func (s *issue259Suite) importBackupAs(user string, protocol string, tarball []byte, pool string, device string) (int, error) {
 	mockMode := s.d.os.MockMode
 	runWrapper := archive.RunWrapper
 	s.d.os.MockMode = false
@@ -155,7 +163,9 @@ func (s *issue259Suite) importBackup(tarball []byte, pool string, device string)
 		archive.RunWrapper = runWrapper
 	}()
 
-	resp := createFromBackup(s.d.State(), httptest.NewRequest(http.MethodPost, "/1.0/instances", nil), api.ProjectDefaultName, bytes.NewReader(tarball), pool, "", "", device)
+	r := httptest.NewRequest(http.MethodPost, "/1.0/instances", nil)
+	r = r.WithContext(context.WithValue(context.WithValue(r.Context(), request.CtxUsername, user), request.CtxProtocol, protocol))
+	resp := createFromBackup(s.d.State(), r, api.ProjectDefaultName, bytes.NewReader(tarball), pool, "", "", device)
 	if resp.Code() != http.StatusAccepted {
 		recorder := httptest.NewRecorder()
 		err := resp.Render(recorder)
@@ -418,4 +428,75 @@ func (s *issue259Suite) TestDependentDiskTypeOverride() {
 	code, err := s.importBackup(s.tarball("m1", "dirpool", "default", map[string]map[string]string{"root": root}, map[string]map[string]string{"root": root, "data": data}, []string{"vol-mask"}), "", "data,type=none")
 	s.Equal(http.StatusAccepted, code)
 	s.NoError(err)
+}
+
+// TestVolumeAccess checks that an import needs access to the volumes it attaches, but not to those it creates.
+func (s *issue259Suite) TestVolumeAccess() {
+	s.setup()
+	root := map[string]string{"type": "disk", "path": "/", "pool": "dirpool"}
+	data := map[string]string{"type": "disk", "path": "/data", "pool": "dirpool", "source": "orig604", "dependent": "true"}
+	other := map[string]string{"type": "disk", "path": "/other", "pool": "dirpool", "source": "other604"}
+	s.setProfileDevices("default", map[string]map[string]string{"root": root})
+
+	// The volume that the backup was made of and one of somebody else.
+	err := s.d.State().DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, "dirpool")
+		if err != nil {
+			return err
+		}
+
+		for _, name := range []string{"orig604", "other604"} {
+			_, err = tx.CreateStoragePoolVolume(ctx, api.ProjectDefaultName, name, name, db.StoragePoolVolumeTypeCustom, poolID, map[string]string{}, db.StoragePoolVolumeContentTypeFS, time.Now())
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	s.Req.NoError(err)
+
+	allow, err := auth.LoadAuthorizer(context.Background(), auth.DriverAllow, logger.Log, nil)
+	s.Req.NoError(err)
+
+	fake := &issue465Authorizer{Authorizer: allow}
+	s.Req.NoError(s.d.authorizer.Configure(map[string]string{"oidc": "issue604"}, map[string]auth.Authorizer{"issue604": fake}, false))
+	defer func() { _ = s.d.authorizer.Configure(nil, nil, false) }()
+
+	volumes := "alice|" + auth.ObjectProject(api.ProjectDefaultName).String() + "|" + string(auth.EntitlementCanCreateStorageVolumes)
+	profile := "alice|" + auth.ObjectProfile(api.ProjectDefaultName, api.ProjectDefaultName).String() + "|" + string(auth.EntitlementCanView)
+
+	for _, tc := range []struct {
+		name     string
+		instName string
+		grants   []string
+		devices  map[string]map[string]string
+		refused  string
+	}{
+		{name: "renamed-volume", instName: "a604", grants: []string{volumes, profile}, devices: map[string]map[string]string{"root": root}},
+		{name: "attached-volume", instName: "b604", grants: []string{volumes, profile}, devices: map[string]map[string]string{"root": root, "other": other}, refused: "other604"},
+		{name: "profile", instName: "c604", grants: []string{volumes}, devices: map[string]map[string]string{"root": root}, refused: "profile:"},
+	} {
+		s.Run(tc.name, func() {
+			fake.reset(tc.grants, nil, nil)
+			restored := "restored-" + tc.instName
+			tarball := s.tarball(tc.instName, "dirpool", "default", tc.devices, map[string]map[string]string{"root": root, "data": data}, []string{"orig604"})
+
+			code, err := s.importBackupAs("alice", "oidc", tarball, "", "data,type=disk data,path=/data data,pool=dirpool data,dependent=true data,source="+restored)
+			s.Equal(http.StatusAccepted, code)
+			if tc.refused == "" {
+				s.NoError(err)
+				s.Equal(" dependent=true", s.volumeDescription("dirpool", db.StoragePoolVolumeTypeCustom, restored))
+			} else {
+				s.ErrorContains(err, tc.refused)
+				_, loadErr := instance.LoadByProjectAndName(s.d.State(), api.ProjectDefaultName, tc.instName)
+				s.Error(loadErr, "no instance")
+				s.Equal("<missing>", s.volumeDescription("dirpool", db.StoragePoolVolumeTypeCustom, restored))
+			}
+
+			// Neither the original nor the other volume may go with a failed import.
+			s.Equal("orig604 dependent=", s.volumeDescription("dirpool", db.StoragePoolVolumeTypeCustom, "orig604"))
+			s.Equal("other604 dependent=", s.volumeDescription("dirpool", db.StoragePoolVolumeTypeCustom, "other604"))
+		})
+	}
 }
