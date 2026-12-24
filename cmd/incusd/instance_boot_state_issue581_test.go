@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -355,4 +358,36 @@ func (s *issue581BootStateSuite) TestStatefulRefresh() {
 			s.Equal(wantLegacy, stored.LocalConfig()[issue581LegacyKey])
 		})
 	}
+}
+
+// TestConsoleLogOfUnresponsiveVM checks that the saved console log of a VM whose QEMU doesn't answer can still be read.
+func (s *issue581BootStateSuite) TestConsoleLogOfUnresponsiveVM() {
+	inst := s.createVM("v1", "", false)
+	uuid := "2d8d3b5e-7d5c-4a53-8f3a-4c1f4c4f0001"
+	config := maps.Clone(inst.LocalConfig())
+	config["volatile.uuid"] = uuid
+	s.Req.NoError(s.update(inst, config, inst.LocalDevices(), false))
+	inst = s.load("v1")
+
+	cmd := exec.Command("sh", "-c", "read unused", "qemu-system-test", "-uuid", uuid)
+	stdin, err := cmd.StdinPipe()
+	s.Req.NoError(err)
+	s.Req.NoError(cmd.Start())
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	s.Req.NoError(os.MkdirAll(inst.RunPath(), 0o700))
+	s.Req.NoError(os.MkdirAll(inst.LogPath(), 0o700))
+	s.Req.NoError(os.WriteFile(filepath.Join(inst.RunPath(), "qemu.pid"), fmt.Append(nil, cmd.Process.Pid), 0o600))
+	s.Req.NoError(os.WriteFile(inst.ConsoleBufferLogPath(), []byte("Kernel panic"), 0o600))
+	s.Req.Eventually(func() bool { return inst.State() == "ERROR" }, 5*time.Second, 10*time.Millisecond)
+
+	r := httptest.NewRequest(http.MethodGet, "/1.0/instances/v1/console", nil)
+	r.SetPathValue("name", "v1")
+	w := httptest.NewRecorder()
+	s.Req.NoError(instanceConsoleLogGet(s.d, r).Render(w))
+	s.Equal(http.StatusOK, w.Code)
+	s.Equal("Kernel panic", w.Body.String())
 }

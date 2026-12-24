@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -839,6 +840,14 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 		} else {
 			logContents, err := v.ConsoleLog()
 			if err != nil {
+				// A QEMU that doesn't answer leaves the log saved so far, which tells why.
+				consoleBufferLogPath := inst.ConsoleBufferLogPath()
+				if inst.State() == strings.ToUpper(api.Error.String()) && util.PathExists(consoleBufferLogPath) {
+					ent.Path = consoleBufferLogPath
+					ent.Filename = consoleBufferLogPath
+					return response.FileResponse(r, []response.FileResponseEntry{ent}, nil)
+				}
+
 				return response.SmartError(err)
 			}
 
