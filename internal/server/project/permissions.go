@@ -798,10 +798,11 @@ func checkRestrictionsAndAggregateLimits(tx *db.ClusterTx, info *projectInfo, re
 	aggregateInfo := info
 	if replaced >= 0 {
 		aggregateInfo = &projectInfo{
-			Project:   info.Project,
-			Profiles:  info.Profiles,
-			Instances: slices.Delete(slices.Clone(info.Instances), replaced, replaced+1),
-			Volumes:   info.Volumes,
+			Project:    info.Project,
+			Profiles:   info.Profiles,
+			Instances:  slices.Delete(slices.Clone(info.Instances), replaced, replaced+1),
+			Volumes:    info.Volumes,
+			ImagesSize: info.ImagesSize,
 		}
 	}
 
@@ -1528,7 +1529,7 @@ func allowInstanceUpdate(tx *db.ClusterTx, projectName, instanceName string, req
 	}
 
 	if inPlace {
-		info.Before = &projectInfo{Project: info.Project, Profiles: info.Profiles, Instances: oldInstances, Volumes: info.Volumes}
+		info.Before = &projectInfo{Project: info.Project, Profiles: info.Profiles, Instances: oldInstances, Volumes: info.Volumes, ImagesSize: info.ImagesSize}
 	} else {
 		info.Moved = updatedInstance.Name
 		info.Unchanged = slices.ContainsFunc(oldInstances, func(inst api.Instance) bool {
@@ -1726,7 +1727,7 @@ func allowProfileUpdate(tx *db.ClusterTx, projectName, profileName string, req a
 	}
 
 	// Change the profile being updated.
-	info.Before = &projectInfo{Project: info.Project, Profiles: slices.Clone(info.Profiles), Instances: info.Instances, Volumes: info.Volumes}
+	info.Before = &projectInfo{Project: info.Project, Profiles: slices.Clone(info.Profiles), Instances: info.Instances, Volumes: info.Volumes, ImagesSize: info.ImagesSize}
 	found := false
 	for i, profile := range info.Profiles {
 		if profile.Name != profileName {
