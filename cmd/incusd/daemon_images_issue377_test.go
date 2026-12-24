@@ -386,7 +386,7 @@ END`, tt.fingerprint, targetProject)
 			require.NotPanics(func() {
 				info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 			})
-			require.False(created)
+			require.Equal(downloadErr == nil, created)
 			require.Equal(tt.protocol, args.Protocol)
 			if tt.local {
 				require.Empty(exports)
@@ -442,7 +442,7 @@ END`, tt.fingerprint, targetProject)
 				require.NotPanics(func() {
 					info, created, downloadErr = imageDownload(ctx, r, st, nil, &args)
 				})
-				require.False(created)
+				require.Equal(downloadErr == nil, created)
 				require.Len(exports, 1, "%v", downloadErr)
 				require.Equal(tt.fingerprint+"?project="+targetProject, <-exports)
 			}

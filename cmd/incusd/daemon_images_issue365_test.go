@@ -303,7 +303,7 @@ func (s *imageDownloadIssue365Suite) TestCrossProjectReuse() {
 
 			require.NoError(downloadErr)
 			require.NotNil(info)
-			require.False(created)
+			require.True(created)
 			require.Equal(expectedFingerprint, info.Fingerprint)
 			require.Equal(targetProject, info.Project)
 			body, err := os.ReadFile(filepath.Join(imageDir, expectedFingerprint))

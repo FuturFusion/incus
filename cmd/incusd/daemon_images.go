@@ -197,6 +197,9 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 
 	var imgInfo *api.Image
 
+	// Set when this call adds a record for an image that another project already has.
+	var recordCreated bool
+
 	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		// Check if the image already exists in this project (partial hash match).
 		_, imgInfo, err = tx.GetImage(ctx, fp, cluster.ImageFilter{Project: &args.ProjectName})
@@ -319,6 +322,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			}
 
 			imgInfo = targetInfo
+			recordCreated = true
 
 			// Transfer image if needed (after database record has been created above).
 			if nodeAddress != "" {
@@ -355,7 +359,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 
 		// If not requested in a particular pool, we're done.
 		if args.StoragePool == "" {
-			return info, false, nil
+			return info, recordCreated, nil
 		}
 
 		ctxMap["pool"] = args.StoragePool
@@ -381,7 +385,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 
 		if slices.Contains(poolIDs, poolID) {
 			logger.Debug("Image already exists on storage pool", ctxMap)
-			return info, false, nil
+			return info, recordCreated, nil
 		}
 
 		// Import the image in the pool.
@@ -395,7 +399,7 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 		}
 
 		logger.Debug("Created image on storage pool", ctxMap)
-		return info, false, nil
+		return info, recordCreated, nil
 	}
 
 	// Begin downloading

@@ -647,7 +647,7 @@ func (s *issue392ImageSuite) foreignCache(restricted bool) {
 	info, created, err := s.download(f, r, f.cacheArgs("b"))
 	require.NoError(err)
 	require.Equal(newest.Fingerprint, info.Fingerprint)
-	require.Equal(restricted, created)
+	require.True(created)
 	s.assertStored(f, "b", newest.Fingerprint, []int64{f.st.DB.Cluster.GetNodeID()}, "")
 	s.assertMissing(f, "b", old.Fingerprint)
 	s.assertBytes(f, newest.Fingerprint)
