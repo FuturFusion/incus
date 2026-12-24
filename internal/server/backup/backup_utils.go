@@ -53,7 +53,8 @@ func TarReader(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*tar.Reader, 
 const uploadResponseLimit = 1024 * 1024
 
 // uploadIdleTimeout bounds how long an upload target may stall a transfer.
-const uploadIdleTimeout = time.Minute
+// A target may be silent for some time while it puts the parts of a large backup together.
+const uploadIdleTimeout = 5 * time.Minute
 
 // uploadTransport caps the size of every response from the upload target.
 type uploadTransport struct {
@@ -94,7 +95,8 @@ func (c *uploadConn) Read(p []byte) (int, error) {
 func (c *uploadConn) Write(p []byte) (int, error) {
 	written := 0
 	for written < len(p) {
-		err := c.SetWriteDeadline(time.Now().Add(uploadIdleTimeout))
+		// The client waits for the response while it still sends, so extend that wait as well.
+		err := c.SetDeadline(time.Now().Add(uploadIdleTimeout))
 		if err != nil {
 			return written, err
 		}
