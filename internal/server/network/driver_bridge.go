@@ -805,7 +805,7 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 	// Perform composite key checks after per-key validation.
 
 	// Validate DNS zone names.
-	err = n.validateZoneNames(config)
+	err = n.validateZoneNames(config, clientType)
 	if err != nil {
 		return err
 	}

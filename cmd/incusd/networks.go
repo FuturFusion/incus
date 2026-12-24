@@ -509,6 +509,10 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 	resp := response.SyncResponseLocation(true, nil, u.String())
 
 	clientType := clusterRequest.UserAgentClientType(r.Header.Get("User-Agent"))
+	if clientType == clusterRequest.ClientTypeJoiner && r.Context().Value(request.CtxProtocol) != "unix" {
+		// A server that joins a cluster creates its networks through its own socket.
+		clientType = clusterRequest.ClientTypeNormal
+	}
 
 	if isClusterNotification(r) {
 		n, err := network.LoadByName(s, projectName, req.Name)

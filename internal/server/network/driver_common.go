@@ -169,7 +169,7 @@ func (n *common) validate(config map[string]string, driverRules map[string]func(
 }
 
 // validateZoneNames checks the DNS zone names are valid in config.
-func (n *common) validateZoneNames(config map[string]string) error {
+func (n *common) validateZoneNames(config map[string]string, clientType request.ClientType) error {
 	// Check if DNS zones in use.
 	if config["dns.zone.forward"] == "" && config["dns.zone.reverse.ipv4"] == "" && config["dns.zone.reverse.ipv6"] == "" {
 		return nil
@@ -219,8 +219,9 @@ func (n *common) validateZoneNames(config map[string]string) error {
 				return fmt.Errorf("Invalid %q, network zone %q not found", keyName, keyZoneName)
 			}
 
-			// A restricted project may only publish into the zones it was given.
-			if !project.NetworkZoneAllowed(p.Config, keyZoneName) {
+			// A restricted project may only publish into the zones it was given, apart from those the network uses already.
+			inUse := n.isExisting(clientType) && slices.Contains(util.SplitNTrimSpace(n.config[keyName], ",", -1, true), keyZoneName)
+			if !inUse && !project.NetworkZoneAllowed(p.Config, keyZoneName) {
 				return fmt.Errorf("Invalid %q, network zone %q not allowed in project", keyName, keyZoneName)
 			}
 
@@ -234,6 +235,13 @@ func (n *common) validateZoneNames(config map[string]string) error {
 	}
 
 	return nil
+}
+
+// isExisting returns whether the network was created before, as opposed to being created now.
+// A restriction added since then only covers what changes, or the network wouldn't start with the daemon.
+func (n *common) isExisting(clientType request.ClientType) bool {
+	// A member that joins the cluster creates its part of an existing network.
+	return n.status == api.NetworkStatusCreated && (clientType == request.ClientTypeJoiner || n.LocalStatus() != api.NetworkStatusPending)
 }
 
 // ValidateName validates network name.

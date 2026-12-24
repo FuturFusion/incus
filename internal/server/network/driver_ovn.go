@@ -962,7 +962,7 @@ func (n *ovn) Validate(config map[string]string, clientType request.ClientType) 
 	}
 
 	// Validate DNS zone names.
-	err = n.validateZoneNames(config)
+	err = n.validateZoneNames(config, clientType)
 	if err != nil {
 		return err
 	}
@@ -1015,8 +1015,12 @@ func (n *ovn) Validate(config map[string]string, clientType request.ClientType) 
 	// Host interfaces and tunnels attach host traffic to the network, which a restricted project can't be trusted with.
 	if util.IsTrue(p.Config["restricted"]) {
 		for k, v := range config {
-			// An empty value removes the option.
-			if v != "" && (k == "bridge.external_interfaces" || strings.HasPrefix(k, "tunnel.")) {
+			// An empty value removes the option, and an existing network keeps what it has.
+			if v == "" || (n.isExisting(clientType) && n.config[k] == v) {
+				continue
+			}
+
+			if k == "bridge.external_interfaces" || strings.HasPrefix(k, "tunnel.") {
 				return fmt.Errorf("Option %q isn't allowed in a restricted project", k)
 			}
 		}
