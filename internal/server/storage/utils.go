@@ -2305,3 +2305,13 @@ func CheckInstanceRefreshBlockFormat(s *state.State, inst instance.Instance, src
 
 	return drivers.CheckBlockFormatsMatch(vol, srcVols...)
 }
+
+// validateSnapshotPathName checks that a snapshot name received from another server is a single path segment. It
+// doesn't apply the stricter API name rule, as existing snapshots (from a schedule's pattern) may not follow that one.
+func validateSnapshotPathName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return fmt.Errorf("Name %q can't be used as a path segment", name)
+	}
+
+	return nil
+}

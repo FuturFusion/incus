@@ -8111,7 +8111,7 @@ func (b *backend) MigrateCustomVolume(projectName string, conn io.ReadWriteClose
 
 	// The refresh target chooses which snapshots to send, so validate the names used as path segments.
 	for _, snapshot := range args.Snapshots {
-		err := validate.IsAPIName(snapshot, false)
+		err := validateSnapshotPathName(snapshot)
 		if err != nil {
 			return fmt.Errorf("Invalid snapshot name: %w", err)
 		}
@@ -8206,7 +8206,7 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 
 	// Validate the snapshot names as they're used as path segments.
 	for _, snapshot := range args.Snapshots {
-		err := validate.IsAPIName(snapshot.GetName(), false)
+		err := validateSnapshotPathName(snapshot.GetName())
 		if err != nil {
 			return fmt.Errorf("Invalid snapshot name: %w", err)
 		}
