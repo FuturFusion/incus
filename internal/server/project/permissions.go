@@ -19,6 +19,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
 	deviceconfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
+	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/idmap"
 	"github.com/lxc/incus/v7/shared/units"
@@ -2608,6 +2609,26 @@ var aggregateLimitConfigValuePrinters = map[string]func(int64) string{
 
 // FilterUsedBy filters a UsedBy list based on project access.
 func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string) []string {
+	// The endpoints of projects and server-wide objects are called without a project, which the authorizer then takes for
+	// the default one. Check an entry in its own project there.
+	requests := map[string]*http.Request{}
+	projectRequest := func(projectName string) *http.Request {
+		if request.QueryParam(r, "project") != "" {
+			return r
+		}
+
+		projectReq, ok := requests[projectName]
+		if !ok {
+			projectReq = r.Clone(r.Context())
+			query := projectReq.URL.Query()
+			query.Set("project", projectName)
+			projectReq.URL.RawQuery = query.Encode()
+			requests[projectName] = projectReq
+		}
+
+		return projectReq
+	}
+
 	// Filter the entries.
 	usedBy := []string{}
 	for _, entry := range entries {
@@ -2623,7 +2644,7 @@ func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string)
 					object = auth.ObjectNetworkAddressSet(projectName, name)
 				}
 
-				err = authorizer.CheckPermission(r.Context(), r, object, auth.EntitlementCanView)
+				err = authorizer.CheckPermission(r.Context(), projectRequest(projectName), object, auth.EntitlementCanView)
 				if err == nil {
 					usedBy = append(usedBy, entry)
 				}
@@ -2667,7 +2688,7 @@ func FilterUsedBy(authorizer auth.Authorizer, r *http.Request, entries []string)
 			continue
 		}
 
-		err = authorizer.CheckPermission(r.Context(), r, object, auth.EntitlementCanView)
+		err = authorizer.CheckPermission(r.Context(), projectRequest(projectName), object, auth.EntitlementCanView)
 		if err != nil {
 			continue
 		}

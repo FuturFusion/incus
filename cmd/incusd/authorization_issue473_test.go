@@ -282,11 +282,13 @@ func (s *issue473AuthorizationSuite) TestUsedBy() {
 func (s *issue473AuthorizationSuite) TestUsedByCollections() {
 	issue473Projects(s.T(), s.d)
 	own := []string{
+		"/1.0/instances/c473?project=own",
 		"/1.0/network-address-sets/set473?project=own",
 		"/1.0/network-zones/zone473.example?project=own",
 	}
 
 	entries := append([]string{
+		"/1.0/instances/c473?project=lim",
 		"/1.0/network-address-sets/set473?project=lim",
 		"/1.0/network-zones/zone473.example?project=lim",
 	}, own...)
