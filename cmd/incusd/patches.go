@@ -2570,39 +2570,14 @@ func patchInstanceDevicesPermissions(_ string, d *Daemon) error {
 func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
 	s := d.State()
 
-	// Only apply patch on leader.
-	var err error
-	var localConfig *node.Config
-	isLeader := false
-
-	err = d.db.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
-		localConfig, err = node.ConfigLoad(ctx, tx)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	leaderAddress, err := s.Cluster.LeaderAddress()
-	if err != nil {
-		// If we're not clustered, we're the leader.
-		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
-			return err
-		}
-
-		isLeader = true
-	} else if localConfig.ClusterAddress() == leaderAddress {
-		isLeader = true
-	}
-
-	if !isLeader {
-		return nil
-	}
+	// Every member applies this when it's upgraded, see patchNetworkOVNUplinkNeighborChassis. The last one also
+	// settles the policies that a member without the new rules wrote in the meantime.
 
 	// Get all networks.
 	var networks map[string]map[int64]api.Network
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
 		networks, err = tx.GetCreatedNetworks(ctx)
 
 		return err
@@ -2611,6 +2586,7 @@ func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
 		return err
 	}
 
+	retryNextTime := false
 	for projectName, projectNetworks := range networks {
 		for _, netInfo := range projectNetworks {
 			if netInfo.Type != "ovn" {
@@ -2626,7 +2602,10 @@ func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
 
 			n, err := network.LoadByName(s, projectName, netInfo.Name)
 			if err != nil {
-				return fmt.Errorf("Failed loading network %q in project %q: %w", netInfo.Name, projectName, err)
+				logger.Error("Failed loading network", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retryNextTime = true
+
+				continue
 			}
 
 			ovnNet, ok := n.(interface{ RouterPolicySetup() error })
@@ -2634,15 +2613,17 @@ func patchNetworkOVNRouterPolicy(_ string, d *Daemon) error {
 				continue
 			}
 
+			// Skip networks that don't exist on the OVN side.
 			err = ovnNet.RouterPolicySetup()
-			if err != nil {
-				if errors.Is(err, ovn.ErrNotFound) {
-					continue // Skip networks that don't exist on the OVN side.
-				}
-
-				return fmt.Errorf("Failed applying router policy for network %q in project %q: %w", netInfo.Name, projectName, err)
+			if err != nil && !errors.Is(err, ovn.ErrNotFound) {
+				logger.Error("Failed applying router policy of network", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retryNextTime = true
 			}
 		}
+	}
+
+	if retryNextTime {
+		return errRetryNextTime
 	}
 
 	return nil
