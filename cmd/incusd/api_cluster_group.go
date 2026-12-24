@@ -14,6 +14,7 @@ import (
 	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
 	"github.com/lxc/incus/v7/internal/server/lifecycle"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/request"
 	"github.com/lxc/incus/v7/internal/server/response"
 	"github.com/lxc/incus/v7/internal/server/state"
@@ -377,13 +378,13 @@ func clusterGroupGet(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		apiGroup.UsedBy = project.FilterUsedBy(s.Authorizer, r, apiGroup.UsedBy)
-
 		return nil
 	})
 	if err != nil {
 		return response.SmartError(err)
 	}
+
+	apiGroup.UsedBy = project.FilterUsedBy(s.Authorizer, r, apiGroup.UsedBy)
 
 	return response.SyncResponseETag(true, apiGroup, apiGroup.ClusterGroupPut)
 }
