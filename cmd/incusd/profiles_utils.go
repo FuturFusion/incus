@@ -117,7 +117,11 @@ func doProfileUpdate(ctx context.Context, s *state.State, p api.Project, profile
 			}
 
 			if loaded == nil {
-				loaded, err = instance.LoadByProjectAndName(s, inst.Project, inst.Name)
+				// Load it with the new profiles, as a changed device can refer to another one.
+				args := inst
+				args.Profiles = newProfiles
+
+				loaded, err = instance.Load(s, args, *projects[inst.Project])
 				if err != nil {
 					return err
 				}
