@@ -67,23 +67,54 @@ func imageOperationLock(ctx context.Context, fingerprint string) (locking.Unlock
 // imageDownloadIdleTimeout is how long a download may go without data before it's cancelled.
 const imageDownloadIdleTimeout = time.Minute
 
-// activityFile records when a download last wrote to its file and how much it received.
+// activityFile records when a download last wrote to its file and how much the file grew.
 type activityFile struct {
 	io.ReadWriteSeeker
 	touch  func()
-	charge func(n int) error
+	charge func(n int64) error
+
+	offset int64
+	size   int64
+}
+
+// Seek moves within the file, a second attempt overwrites what the first one left behind.
+func (f *activityFile) Seek(offset int64, whence int) (int64, error) {
+	position, err := f.ReadWriteSeeker.Seek(offset, whence)
+	if err != nil {
+		return position, err
+	}
+
+	f.offset = position
+
+	return position, nil
+}
+
+// Read reads from the file.
+func (f *activityFile) Read(p []byte) (int, error) {
+	n, err := f.ReadWriteSeeker.Read(p)
+	f.offset += int64(n)
+
+	return n, err
 }
 
 // Write records the activity and writes to the file.
 func (f *activityFile) Write(p []byte) (int, error) {
 	f.touch()
 
-	err := f.charge(len(p))
-	if err != nil {
-		return 0, err
+	end := f.offset + int64(len(p))
+	if end > f.size {
+		err := f.charge(end - f.size)
+		if err != nil {
+			return 0, err
+		}
+
+		f.size = end
 	}
 
-	return f.ReadWriteSeeker.Write(p)
+	n, err := f.ReadWriteSeeker.Write(p)
+	f.offset += int64(n)
+
+	return n, err
 }
 
 // activityReadCloser records when a download last received data.
@@ -524,12 +555,12 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 
 	// The size is declared by the remote, so hold what is received to the budget.
 	var received atomic.Int64
-	charge := func(n int) error {
+	charge := func(n int64) error {
 		if protocol == "oci" || args.Budget < 0 {
 			return nil
 		}
 
-		if received.Add(int64(n)) > args.Budget {
+		if received.Add(n) > args.Budget {
 			return fmt.Errorf("Remote image exceeds allowed budget of %d", args.Budget)
 		}
 
@@ -597,6 +628,11 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			info.Type = "container"
 		}
 
+		// The OCI client takes a limit of zero as no limit.
+		if args.Budget == 0 && protocol == "oci" {
+			return nil, false, errors.New("No room left in the project for the remote image")
+		}
+
 		if args.Budget >= 0 && info.Size > args.Budget {
 			return nil, false, fmt.Errorf("Remote image with size %d exceeds allowed budget of %d", info.Size, args.Budget)
 		}
@@ -636,6 +672,11 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			},
 		}
 
+		// A delta is applied in temporary files which aren't held to the budget.
+		if args.Budget >= 0 {
+			request.DeltaSourceRetriever = nil
+		}
+
 		if args.Secret != "" {
 			resp, err = remote.GetPrivateImageFile(fp, args.Secret, request)
 		} else {
@@ -655,6 +696,9 @@ func imageDownload(ctx context.Context, r *http.Request, s *state.State, op *ope
 			fp = resp.Fingerprint
 			info.Fingerprint = fp
 		}
+
+		// Record what is stored, the declared size counts towards the project's limits.
+		info.Size = resp.MetaSize + resp.RootfsSize
 
 		// Truncate down to size
 		if resp.RootfsSize > 0 {
