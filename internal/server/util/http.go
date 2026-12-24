@@ -390,12 +390,12 @@ func BearerToken(r *http.Request) string {
 		return ""
 	}
 
-	parts := strings.Split(auth, " ")
-	if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
+	scheme, token, _ := strings.Cut(auth, " ")
+	if !strings.EqualFold(scheme, "bearer") || strings.Contains(token, " ") {
 		return ""
 	}
 
-	return parts[1]
+	return token
 }
 
 // CheckJwtToken checks whether the given request has JWT token that is valid and
