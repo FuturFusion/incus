@@ -178,7 +178,7 @@ func TestIssue711RestoreOptimizedBackup(t *testing.T) {
 
 			if row.kind == "zvol" {
 				require.Empty(t, issue637Lines(calls, "zfs set "))
-				require.Equal(t, []string{"zfs receive -o volmode=none -F " + ds + "@snapshot-0\n", "zfs receive -o volmode=none -F " + ds + "\n"}, issue637Lines(calls, "zfs receive "))
+				require.Equal(t, []string{"zfs receive -o volmode=none -F -u " + ds + "@snapshot-0\n", "zfs receive -o volmode=none -F -u " + ds + "\n"}, issue637Lines(calls, "zfs receive "))
 			} else {
 				require.Contains(t, calls, "zfs set mountpoint=legacy canmount=noauto "+ds+"\n")
 			}

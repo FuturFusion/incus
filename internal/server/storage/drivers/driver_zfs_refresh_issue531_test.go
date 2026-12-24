@@ -75,6 +75,7 @@ get)
 	fi
 	case "$prop" in
 		name) echo "$ds" ;;
+		type) case "$ds" in *.block|*.iso) echo volume ;; *) echo filesystem ;; esac ;;
 		clones|origin|encryptionroot) echo "-" ;;
 		*) echo "unexpected get $prop" >> "$dir/unexpected"; exit 1 ;;
 	esac
