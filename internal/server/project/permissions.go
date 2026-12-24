@@ -707,7 +707,7 @@ func GetImageSpaceBudget(tx *db.ClusterTx, projectName string) (int64, error) {
 
 // GetSpaceBudget returns how much disk space is left in the given project on the given storage pool.
 //
-// If no pool is given, the pool with the most space left is used.
+// If no pool is given, the data may be spread over all pools and the space left on them is added up.
 //
 // If no limit is in place, return -1.
 func GetSpaceBudget(tx *db.ClusterTx, projectName string, poolName string) (int64, error) {
@@ -786,7 +786,7 @@ func getSpaceBudget(tx *db.ClusterTx, info *projectInfo, poolName string) (int64
 		return -1, err
 	}
 
-	// Get what's left of the project limit and on the pool with the most space left.
+	// Get what's left of the project limit and on the pools together.
 	parser := aggregateLimitConfigValueParsers["limits.disk"]
 	budget := int64(-1)
 	poolBudget := int64(0)
@@ -800,7 +800,7 @@ func getSpaceBudget(tx *db.ClusterTx, info *projectInfo, poolName string) (int64
 		if key == "limits.disk" {
 			budget = left
 		} else {
-			poolBudget = max(poolBudget, left)
+			poolBudget += left
 		}
 	}
 

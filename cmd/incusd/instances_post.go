@@ -1441,7 +1441,8 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data 
 	var budget int64
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		budget, err = project.GetSpaceBudget(tx, projectName, pool)
+		// The instance's dependent volumes may go to other pools, each volume's quota gets checked when it's restored.
+		budget, err = project.GetSpaceBudget(tx, projectName, "")
 		if err != nil {
 			return err
 		}

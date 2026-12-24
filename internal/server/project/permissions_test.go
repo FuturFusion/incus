@@ -775,7 +775,7 @@ func TestGetSpaceBudget_PoolLimits(t *testing.T) {
 	assert.Equal(t, []int64{-1, -1, -1}, budgets(map[string]string{"limits.instances": "5"}))
 	assert.Equal(t, []int64{25, 25, 25}, budgets(map[string]string{"limits.disk": "30B"}))
 	assert.Equal(t, []int64{-1, 15, -1}, budgets(map[string]string{"limits.disk.pool.fast": "20B"}))
-	assert.Equal(t, []int64{50, 15, 50}, budgets(map[string]string{"limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "50B"}))
+	assert.Equal(t, []int64{65, 15, 50}, budgets(map[string]string{"limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "50B"}))
 	assert.Equal(t, []int64{25, 15, 25}, budgets(map[string]string{"limits.disk": "30B", "limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "50B"}))
 	assert.Equal(t, []int64{15, 15, 0}, budgets(map[string]string{"limits.disk.pool.fast": "20B", "limits.disk.pool.slow": "0"}))
 	assert.Equal(t, []int64{15, 15, 0}, budgets(map[string]string{"limits.disk.pool.fast": "20B", "restricted": "true", "restricted.storage-pools.access": "fast"}))
