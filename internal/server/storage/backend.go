@@ -9115,6 +9115,17 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 
 		if growImage && drivers.IsQcow2Block(newVol) {
 			err = b.qcow2Resize(nil, newVol, newSize, op)
+			if errors.Is(err, drivers.ErrCannotBeShrunk) && len(changedConfig) != 0 {
+				// Repeating the request can't complete it, so don't keep a size the disk never gets.
+				newConfig = maps.Clone(newConfig)
+				newConfig["size"] = curVol.Config["size"]
+				errRestore := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.UpdateStoragePoolVolume(ctx, projectName, volName, db.StoragePoolVolumeTypeCustom, b.ID(), newDesc, newConfig)
+				})
+
+				return errors.Join(err, errRestore)
+			}
+
 			if err != nil {
 				return err
 			}

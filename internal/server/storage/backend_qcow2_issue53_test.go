@@ -279,13 +279,15 @@ func TestQcow2Issue53GrowCustomVolume(t *testing.T) {
 			}
 
 			err := update()
+			wantDBSize := tc.size
 			if tc.wantErr != "" {
 				assert.EqualError(t, err, tc.wantErr)
+				wantDBSize = dbSize
 			} else {
 				assert.NoError(t, err)
 			}
 
-			assert.Equal(t, tc.size, storedSize())
+			assert.Equal(t, wantDBSize, storedSize())
 			assert.Equal(t, tc.wantImageSize, d.imageSize(t, "default_vol"))
 			for _, snap := range tc.snapshots {
 				assert.Equal(t, 4*issue53GiB, d.imageSize(t, "default_vol@"+snap))
