@@ -7655,6 +7655,27 @@ func (b *backend) lockCustomVolume(projectName string, volName string) (locking.
 	return locking.Lock(context.TODO(), vol.OperationLockName())
 }
 
+// holdCustomVolume is lockCustomVolume for the operation that puts the content in place. It first keeps instances from
+// starting with the volume or attaching it, as those take the lock on the volume's snapshots before they wait here,
+// while putting the content in place can need that lock too.
+func (b *backend) holdCustomVolume(projectName string, volName string) (locking.UnlockFunc, error) {
+	release, err := ReserveCustomVolumeOverwrite(b.name, projectName, volName)
+	if err != nil {
+		return nil, err
+	}
+
+	unlock, err := b.lockCustomVolume(projectName, volName)
+	if err != nil {
+		release()
+		return nil, err
+	}
+
+	return func() {
+		unlock()
+		release()
+	}, nil
+}
+
 // CreateCustomVolume creates an empty custom volume.
 func (b *backend) CreateCustomVolume(projectName string, volName string, desc string, config map[string]string, contentType drivers.ContentType, op *operations.Operation) error {
 	l := b.logger.AddContext(logger.Ctx{"project": projectName, "volName": volName, "desc": desc, "config": config, "contentType": contentType})
@@ -7662,7 +7683,7 @@ func (b *backend) CreateCustomVolume(projectName string, volName string, desc st
 	defer l.Debug("CreateCustomVolume finished")
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(projectName, volName)
+	volOpUnlock, volOpErr := b.holdCustomVolume(projectName, volName)
 	if volOpErr != nil {
 		return volOpErr
 	}
@@ -7835,6 +7856,14 @@ func (b *backend) createCustomVolumeFromCopy(projectName string, srcProjectName 
 	if srcPool == b {
 		l.Debug("CreateCustomVolumeFromCopy same-pool mode detected")
 
+		// Hold the operation lock while the volume's content is put in place, or a failed copy is removed.
+		volOpUnlock, err := b.holdCustomVolume(projectName, volName)
+		if err != nil {
+			return err
+		}
+
+		reverter.Add(revert.Hook(volOpUnlock))
+
 		// Get the volume name on storage.
 		volStorageName := project.StorageVolume(projectName, volName)
 		vol := b.GetVolume(drivers.VolumeTypeCustom, contentType, volStorageName, config)
@@ -7906,6 +7935,7 @@ func (b *backend) createCustomVolumeFromCopy(projectName string, srcProjectName 
 		b.state.Events.SendLifecycle(projectName, lifecycle.StorageVolumeCreated.Event(vol, string(vol.Type()), projectName, op, eventCtx))
 
 		reverter.Success()
+		volOpUnlock()
 		return nil
 	}
 
@@ -8245,7 +8275,7 @@ func (b *backend) CreateCustomVolumeFromMigration(projectName string, conn io.Re
 	}
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(projectName, args.Name)
+	volOpUnlock, volOpErr := b.holdCustomVolume(projectName, args.Name)
 	if volOpErr != nil {
 		return volOpErr
 	}
@@ -9124,7 +9154,7 @@ func (b *backend) RebuildCustomVolume(projectName string, volName string, op *op
 	defer l.Debug("RebuildCustomVolume finished")
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(projectName, volName)
+	volOpUnlock, volOpErr := b.holdCustomVolume(projectName, volName)
 	if volOpErr != nil {
 		return volOpErr
 	}
@@ -9885,7 +9915,7 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 	defer l.Debug("RestoreCustomVolume finished")
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(projectName, volName)
+	volOpUnlock, volOpErr := b.holdCustomVolume(projectName, volName)
 	if volOpErr != nil {
 		return volOpErr
 	}
@@ -9900,14 +9930,6 @@ func (b *backend) RestoreCustomVolume(projectName, volName string, snapshotName 
 	if internalInstance.IsSnapshot(snapshotName) {
 		return errors.New("Invalid snapshot name")
 	}
-
-	// A start would have to wait for the whole restore, so refuse one instead.
-	release, err := ReserveCustomVolumeOverwrite(b.name, projectName, volName)
-	if err != nil {
-		return err
-	}
-
-	defer release()
 
 	// Keep other changes of the volume's snapshots out until the volume is complete.
 	unlock, err := b.lockVolumeSnapshots(drivers.VolumeTypeCustom, project.StorageVolume(projectName, volName))
@@ -11255,7 +11277,7 @@ func (b *backend) CreateCustomVolumeFromISO(projectName string, volName string, 
 	defer l.Debug("CreateCustomVolumeFromISO finished")
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(projectName, volName)
+	volOpUnlock, volOpErr := b.holdCustomVolume(projectName, volName)
 	if volOpErr != nil {
 		return volOpErr
 	}
@@ -11348,7 +11370,7 @@ func (b *backend) CreateCustomVolumeFromBackup(srcBackup backup.Info, srcData io
 	defer l.Debug("CreateCustomVolumeFromBackup finished")
 
 	// Hold the operation lock while the volume's content is put in place.
-	volOpUnlock, volOpErr := b.lockCustomVolume(srcBackup.Project, srcBackup.Name)
+	volOpUnlock, volOpErr := b.holdCustomVolume(srcBackup.Project, srcBackup.Name)
 	if volOpErr != nil {
 		return volOpErr
 	}

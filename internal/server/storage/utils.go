@@ -1135,18 +1135,28 @@ func ReserveCustomVolumeOverwrite(poolName string, projectName string, volName s
 
 // ReserveAttachedVolumes keeps the custom volumes attached to an instance from being refreshed, restored or moved while the instance starts. The caller calls the returned function once the instance counts as running, or its start has failed.
 func ReserveAttachedVolumes(inst instance.Instance) (func(), error) {
+	return reserveDeviceVolumes(inst, inst.ExpandedDevices(), "Can't start the instance while its custom volume %q on pool %q is being refreshed, restored or moved")
+}
+
+// ReserveAttachedDevices is ReserveAttachedVolumes for devices that are attached to a running instance. The caller calls the returned function once the instance is recorded as the volumes' user, or the attach has failed.
+func ReserveAttachedDevices(inst instance.Instance, devices deviceConfig.Devices) (func(), error) {
+	return reserveDeviceVolumes(inst, devices, "Can't attach custom volume %q on pool %q while it is being created, refreshed, restored or moved")
+}
+
+// reserveDeviceVolumes reserves the use of the custom volumes among the devices, or refuses with the given message.
+func reserveDeviceVolumes(inst instance.Instance, devices deviceConfig.Devices, refusal string) (func(), error) {
 	instProject := inst.Project()
 	projectName := project.StorageVolumeProjectFromRecord(&instProject, db.StoragePoolVolumeTypeCustom)
 
 	var keys []customVolumeKey
-	for _, dev := range inst.ExpandedDevices().Sorted() {
+	for _, dev := range devices.Sorted() {
 		if dev.Config["type"] == "disk" && dev.Config["pool"] != "" && !internalInstance.IsRootDiskDevice(dev.Config) {
 			volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
 			keys = append(keys, customVolumeKey{dev.Config["pool"], projectName, volName})
 		}
 	}
 
-	return reserveCustomVolumeUse(1, "Can't start the instance while its custom volume %q on pool %q is being refreshed, restored or moved", keys...)
+	return reserveCustomVolumeUse(1, refusal, keys...)
 }
 
 // CheckCustomVolumeRefresh refuses a refresh into a custom volume that a running instance uses, on any cluster member.

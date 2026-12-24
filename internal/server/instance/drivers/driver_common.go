@@ -1656,6 +1656,17 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		}
 	}
 
+	// Refuse to attach a volume whose content is being put in place. That operation can need the lock on the volume's
+	// snapshots that is taken below, while the attach would wait for the operation.
+	if instanceRunning && volumeLocks != nil {
+		release, err := storagePools.ReserveAttachedDevices(inst, addDevices)
+		if err != nil {
+			return nil, kept, err
+		}
+
+		volumeLocks.Add(release)
+	}
+
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
