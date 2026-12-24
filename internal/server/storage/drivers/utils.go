@@ -1390,8 +1390,9 @@ func UnpackVolume(d Driver, vol Volume, r io.ReadSeeker, tarArgs []string, unpac
 			defer logger.WarnOnErrorExcept(to.Close, []error{os.ErrClosed}, "Failed to close file")
 
 			// The project checked the declared size, bound the image to it with the migration path's rounding allowance.
-			if vol.ExpandedConfig("size") != "" {
-				sizeBytes, err := units.ParseByteSizeString(vol.ExpandedConfig("size"))
+			// Without a declared size, the volume takes the size of the image and the pool's default doesn't matter.
+			if vol.config["size"] != "" {
+				sizeBytes, err := units.ParseByteSizeString(vol.config["size"])
 				if err != nil {
 					return err
 				}
