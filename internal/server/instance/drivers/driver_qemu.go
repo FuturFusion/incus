@@ -10025,6 +10025,21 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			return err
 		}
 
+		profileNames := make([]string, 0, len(d.profiles))
+		for _, profile := range d.profiles {
+			profileNames = append(profileNames, profile.Name)
+		}
+
+		// Check the project limits again, as concurrent updates of its instances each passed without the other.
+		// Updates made by the daemon itself, such as a restore or the return from an evacuation, have to go on.
+		if userRequested {
+			req := api.InstancePut{Config: d.localConfig, Devices: d.localDevices.CloneNative(), Profiles: profileNames}
+			err = project.AllowInstanceUpdateInPlace(tx, d.project.Name, d.name, req, d.localConfig)
+			if err != nil {
+				return err
+			}
+		}
+
 		object.Description = d.description
 		object.Architecture = d.architecture
 		object.Ephemeral = d.ephemeral
@@ -10050,18 +10065,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			return err
 		}
 
-		profileNames := make([]string, 0, len(d.profiles))
-		for _, profile := range d.profiles {
-			profileNames = append(profileNames, profile.Name)
-		}
-
-		err = dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
-		if err != nil {
-			return err
-		}
-
-		// Re-check the project limits with the new config recorded, concurrent updates each passed on the old one.
-		return project.CheckLimits(tx, d.project.Name)
+		return dbCluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
