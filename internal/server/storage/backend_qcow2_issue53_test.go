@@ -272,22 +272,20 @@ func TestQcow2Issue53GrowCustomVolume(t *testing.T) {
 				t.Setenv("PATH", issue53QemuImg(t, true))
 				err := update()
 				assert.ErrorContains(t, err, "issue53 injected resize failure")
-				assert.Equal(t, dbSize, storedSize())
+				assert.Equal(t, tc.size, storedSize())
 				assert.Equal(t, imageSize, d.imageSize(t, "default_vol"))
 				require.NoError(t, os.Remove(filepath.Join(d.dir, "trace")))
 				t.Setenv("PATH", binDir)
 			}
 
 			err := update()
-			wantDBSize := tc.size
 			if tc.wantErr != "" {
 				assert.EqualError(t, err, tc.wantErr)
-				wantDBSize = dbSize
 			} else {
 				assert.NoError(t, err)
 			}
 
-			assert.Equal(t, wantDBSize, storedSize())
+			assert.Equal(t, tc.size, storedSize())
 			assert.Equal(t, tc.wantImageSize, d.imageSize(t, "default_vol"))
 			for _, snap := range tc.snapshots {
 				assert.Equal(t, 4*issue53GiB, d.imageSize(t, "default_vol@"+snap))
@@ -298,6 +296,11 @@ func TestQcow2Issue53GrowCustomVolume(t *testing.T) {
 			switch {
 			case tc.wantResize:
 				wantTrace := []string{updateLine, "mount default_vol"}
+				if tc.retry {
+					// The volume itself was resized by the first attempt.
+					wantTrace = wantTrace[1:]
+				}
+
 				for _, snap := range tc.snapshots {
 					wantTrace = append(wantTrace, "mount default_vol/"+snap)
 				}

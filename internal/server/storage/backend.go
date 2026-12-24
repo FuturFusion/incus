@@ -8938,9 +8938,14 @@ func (b *backend) UpdateCustomVolume(projectName string, volName string, newDesc
 
 	// Notify instances of disk size changes as needed.
 	newSize, ok := changedConfig["size"]
+	if len(changedConfig) == 0 && newDesc == curVol.Description {
+		// Repeating a request completes a resize that failed after its size was recorded.
+		newSize, ok = newConfig["size"]
+	}
+
 	if ok && newSize != "" && contentType == drivers.ContentTypeBlock {
 		// Get the disk size in bytes.
-		size, err := units.ParseByteSizeString(changedConfig["size"])
+		size, err := units.ParseByteSizeString(newSize)
 		if err != nil {
 			return err
 		}
