@@ -6586,33 +6586,40 @@ func (n *ovn) instanceDevicePortRoutesParse(devConfig map[string]string) ([]*net
 // instanceDeviceStoredConfigs returns the configs already stored for a NIC name on this network.
 // This covers the NICs of all instances in the project when no instance is supplied, as device validation
 // doesn't always know its instance. An instance still being created never counts as it is recorded before validation.
+// An empty NIC name covers all NICs of the supplied instance, for a restore which replaces them.
 func (n *ovn) instanceDeviceStoredConfigs(instanceProject string, deviceInstance instance.Instance, deviceName string) ([]map[string]string, error) {
 	var stored []map[string]string
 
+	filter := dbCluster.InstanceFilter{Project: &instanceProject}
+	if deviceInstance != nil {
+		name := deviceInstance.Name()
+		filter.Name = &name
+	}
+
 	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		return tx.InstanceList(ctx, func(inst db.InstanceArgs, p api.Project) error {
-			if deviceInstance != nil && inst.Name != deviceInstance.Name() {
-				return nil
-			}
-
+			// The target of a move holds the same lock, but the record then still names the source member.
 			instOp := operationlock.Get(inst.Project, inst.Name)
-			if instOp != nil && instOp.Action() == operationlock.ActionCreate {
+			if instOp != nil && instOp.Action() == operationlock.ActionCreate && inst.Node == n.state.ServerName {
 				return nil
 			}
 
-			devConfig, found := db.ExpandInstanceDevices(inst.Devices.Clone(), inst.Profiles)[deviceName]
-			if !found || devConfig["type"] != "nic" || devConfig["network"] != n.name {
+			if project.NetworkProjectForNameFromRecord(&p, n.name) != n.project {
 				return nil
 			}
 
-			if project.NetworkProjectForNameFromRecord(&p, devConfig["network"]) != n.project {
-				return nil
-			}
+			for devName, devConfig := range db.ExpandInstanceDevices(inst.Devices.Clone(), inst.Profiles) {
+				if devName != deviceName && (deviceName != "" || deviceInstance == nil) {
+					continue
+				}
 
-			stored = append(stored, devConfig)
+				if devConfig["type"] == "nic" && devConfig["network"] == n.name {
+					stored = append(stored, devConfig)
+				}
+			}
 
 			return nil
-		}, dbCluster.InstanceFilter{Project: &instanceProject})
+		}, filter)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("Failed loading the instances of project %q: %w", instanceProject, err)
