@@ -819,6 +819,58 @@ func createFromMigrationSource(ctx context.Context, s *state.State, r *http.Requ
 	return operations.OperationResponse(op)
 }
 
+// checkCopiedVolumesAccess checks that the caller may create the dependent volumes that a copy brings along.
+// It returns the other devices, whose volumes already exist and need the access of any attached volume.
+func checkCopiedVolumesAccess(s *state.State, r *http.Request, projectName string, devices map[string]map[string]string) (map[string]map[string]string, error) {
+	existing := make(map[string]map[string]string, len(devices))
+	createsVolume := false
+
+	volProject, err := project.StorageVolumeProject(s.DB.Cluster, projectName, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return nil, err
+	}
+
+	for name, dev := range devices {
+		if dev["type"] != "disk" || util.IsFalseOrEmpty(dev["dependent"]) || dev["path"] == "/" || dev["pool"] == "" || dev["source"] == "" {
+			existing[name] = dev
+			continue
+		}
+
+		volName, _ := internalInstance.SplitVolumeSource(dev["source"])
+
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			poolID, err := tx.GetStoragePoolID(ctx, dev["pool"])
+			if err != nil {
+				return err
+			}
+
+			_, err = tx.GetStoragePoolVolume(ctx, poolID, volProject, db.StoragePoolVolumeTypeCustom, volName, false)
+
+			return err
+		})
+		if response.IsNotFoundError(err) {
+			createsVolume = true
+			continue
+		}
+
+		// A name found on more than one member exists too.
+		if err != nil && !api.StatusErrorCheck(err, http.StatusConflict) {
+			return nil, err
+		}
+
+		existing[name] = dev
+	}
+
+	if createsVolume {
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(volProject), auth.EntitlementCanCreateStorageVolumes)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return existing, nil
+}
+
 // validateDependentVolumes validates dependent volumes during copy.
 func validateDependentVolumes(s *state.State, source instance.Instance, targetProject string, req *api.InstancesPost) error {
 	srcVolProject, err := project.StorageVolumeProject(s.DB.Cluster, source.Project().Name, db.StoragePoolVolumeTypeCustom)
@@ -2207,7 +2259,15 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
-	err = checkAttachedAccess(s, r, targetProjectName, nil, nil, req.Devices, nil)
+	attachedDevices := req.Devices
+	if slices.Contains([]string{"copy", "migration"}, req.Source.Type) {
+		attachedDevices, err = checkCopiedVolumesAccess(s, r, targetProjectName, req.Devices)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
+	err = checkAttachedAccess(s, r, targetProjectName, nil, nil, attachedDevices, nil)
 	if err != nil {
 		return response.SmartError(err)
 	}
