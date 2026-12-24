@@ -2441,39 +2441,14 @@ func patchStorageLvmclusterBlockFormatCheck(name string, d *Daemon) error {
 func patchNetworkOVNUplinkNeighborChassis(_ string, d *Daemon) error {
 	s := d.State()
 
-	// Only apply patch on leader.
-	var err error
-	var localConfig *node.Config
-	isLeader := false
-
-	err = d.db.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
-		localConfig, err = node.ConfigLoad(ctx, tx)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	leaderAddress, err := s.Cluster.LeaderAddress()
-	if err != nil {
-		// If we're not clustered, we're the leader.
-		if !errors.Is(err, membership.ErrNodeIsNotClustered) {
-			return err
-		}
-
-		isLeader = true
-	} else if localConfig.ClusterAddress() == leaderAddress {
-		isLeader = true
-	}
-
-	if !isLeader {
-		return nil
-	}
+	// Every member applies this when it's upgraded. A single one, such as the leader, could be handing over to a
+	// member that already passed its patches, and applying the rules again changes nothing.
 
 	// Get all networks.
 	var networks map[string]map[int64]api.Network
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
 		networks, err = tx.GetCreatedNetworks(ctx)
 
 		return err
@@ -2482,6 +2457,7 @@ func patchNetworkOVNUplinkNeighborChassis(_ string, d *Daemon) error {
 		return err
 	}
 
+	retryNextTime := false
 	for projectName, projectNetworks := range networks {
 		for networkID, netInfo := range projectNetworks {
 			if netInfo.Type != "ovn" {
@@ -2504,14 +2480,22 @@ func patchNetworkOVNUplinkNeighborChassis(_ string, d *Daemon) error {
 					continue // Skip networks without an uplink.
 				}
 
-				return fmt.Errorf("Failed getting external switch for network %q in project %q: %w", netInfo.Name, projectName, err)
+				logger.Error("Failed getting external switch of network", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retryNextTime = true
+
+				continue
 			}
 
 			err = acl.OVNApplyUplinkBaselineRules(ovnnb, extSwitchName, ovn.OVNSwitchPort(fmt.Sprintf("%s-lsp-provider", extSwitchName)), ovn.OVNRouterPort(fmt.Sprintf("%s-lr-lrp-ext", networkPrefix)))
 			if err != nil {
-				return fmt.Errorf("Failed applying uplink rules for network %q in project %q: %w", netInfo.Name, projectName, err)
+				logger.Error("Failed applying uplink rules of network", logger.Ctx{"project": projectName, "network": netInfo.Name, "err": err})
+				retryNextTime = true
 			}
 		}
+	}
+
+	if retryNextTime {
+		return errRetryNextTime
 	}
 
 	return nil
