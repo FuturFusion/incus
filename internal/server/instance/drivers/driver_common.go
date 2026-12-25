@@ -1763,6 +1763,24 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 		volumeLocks.Add(release)
 	}
 
+	// A disk that a backup or an NBD export holds can't be detached, while the guest would lose it on the way: refuse before any removal.
+	releaseNBD := func() {}
+	for name, config := range removeDevices {
+		if !instanceRunning || d.dbType != instancetype.VM || config["type"] != "disk" || config["path"] != "" || !util.IsTrueOrEmpty(config["attached"]) {
+			continue
+		}
+
+		unlock, err := storagePools.NBDOperationLock(d.project.Name, d.name, 0)
+		if err != nil {
+			return nil, nil, kept, api.StatusErrorf(http.StatusConflict, "Disk %q can't be removed from the running instance while a backup, an NBD export or another storage operation uses its disks", name)
+		}
+
+		releaseNBD = unlock
+		break
+	}
+
+	defer releaseNBD()
+
 	// Remove devices in reverse order to how they were added.
 	for _, entry := range removeDevices.Reversed() {
 		l := d.logger.AddContext(logger.Ctx{"device": entry.Name, "userRequested": userRequested})
@@ -1836,6 +1854,9 @@ func (d *common) devicesUpdate(inst instance.Instance, removeDevices deviceConfi
 			})
 		}
 	}
+
+	// Adding or updating a dependent disk can need the same lock to create its snapshots.
+	releaseNBD()
 
 	lockedDevices := map[string]string{}
 
