@@ -1148,6 +1148,12 @@ func (d *common) getStartupSnapNameAndExpiry(inst instance.Instance) (string, *t
 		return "", nil, err
 	}
 
+	// The LVM drivers can't list a snapshot whose name begins with a hyphen, so the instance starts without it.
+	if strings.HasPrefix(name, "-") {
+		d.logger.Warn("Skipping startup snapshot because the name generated from snapshots.pattern begins with a hyphen", logger.Ctx{"snapshot": name, "snapshots.pattern": d.expandedConfig["snapshots.pattern"]})
+		return "", nil, nil
+	}
+
 	return name, &expiry, nil
 }
 

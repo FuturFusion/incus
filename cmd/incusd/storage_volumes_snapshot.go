@@ -1941,6 +1941,13 @@ func autoCreateCustomVolumeSnapshots(ctx context.Context, s *state.State, volume
 			continue
 		}
 
+		// The LVM drivers can't list a snapshot whose name begins with a hyphen, and the API never allows one.
+		if strings.HasPrefix(snapshotName, "-") {
+			logger.Warn("Scheduled snapshot name from snapshots.pattern begins with a hyphen", logger.Ctx{"volName": v.Name, "project": v.ProjectName, "pool": v.PoolName, "snapshot": snapshotName, "snapshots.pattern": v.Config["snapshots.pattern"]})
+			failures = append(failures, fmt.Errorf("Scheduled snapshot name %q from snapshots.pattern for volume %q (project %q, pool %q) can't begin with a hyphen", snapshotName, v.Name, v.ProjectName, v.PoolName))
+			continue
+		}
+
 		expiry, err := internalInstance.GetExpiry(time.Now(), v.Config["snapshots.expiry"])
 		if err != nil {
 			failures = append(failures, fmt.Errorf("Error getting snapshot expiry for volume %q (project %q, pool %q): %w", v.Name, v.ProjectName, v.PoolName, err))

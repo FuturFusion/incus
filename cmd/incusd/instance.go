@@ -1016,6 +1016,12 @@ func autoCreateInstanceSnapshot(s *state.State, projectName string, instanceName
 		return fmt.Errorf("Error retrieving next snapshot name for instance %q (project %q): %w", instanceName, projectName, err)
 	}
 
+	// The LVM drivers can't list a snapshot whose name begins with a hyphen, and the API never allows one.
+	if strings.HasPrefix(snapshotName, "-") {
+		l.Warn("Scheduled snapshot name from snapshots.pattern begins with a hyphen", logger.Ctx{"snapshot": snapshotName, "snapshots.pattern": inst.ExpandedConfig()["snapshots.pattern"]})
+		return fmt.Errorf("Scheduled snapshot name %q from snapshots.pattern for instance %q (project %q) can't begin with a hyphen", snapshotName, instanceName, projectName)
+	}
+
 	expiry, err := internalInstance.GetExpiry(time.Now(), inst.ExpandedConfig()["snapshots.expiry"])
 	if err != nil {
 		l.Error("Error getting snapshots.expiry date", logger.Ctx{"err": err})
