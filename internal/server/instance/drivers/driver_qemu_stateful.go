@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"strings"
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
+	"github.com/lxc/incus/v7/internal/server/db"
+	dbCluster "github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/qmp"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/osarch"
@@ -313,19 +316,30 @@ func (d *qemu) saveDeviceLayout() error {
 	}
 
 	// Older versions didn't record where they added memory.
-	incomplete := bs.MemoryTopology != nil && bs.MemoryTopology.DIMMs == nil && len(bs.MemoryTopology.Extra) > 0
-	if incomplete {
+	incomplete := func(m *qemuMemoryTopology) bool {
+		return m != nil && m.DIMMs == nil && len(m.Extra) > 0
+	}
+
+	repaired := incomplete(bs.MemoryTopology)
+	if repaired {
 		err = bs.recordDIMMs(monitor)
 		if err != nil {
 			d.logger.Warn("Failed recording memory added by an older version", logger.Ctx{"err": err})
+			repaired = false
 		}
-	} else if reflect.DeepEqual(bs.Devices, layout) {
-		return nil
 	}
 
-	bs.Devices = layout
+	return d.saveBootStatePart(bs, func(stored *qemuBootState) bool {
+		if repaired && (stored == bs || incomplete(stored.MemoryTopology)) {
+			stored.MemoryTopology.Extra, stored.MemoryTopology.DIMMs = bs.MemoryTopology.Extra, bs.MemoryTopology.DIMMs
+		} else if reflect.DeepEqual(stored.Devices, layout) {
+			return false
+		}
 
-	return d.saveBootState(*bs)
+		stored.Devices = layout
+
+		return true
+	})
 }
 
 // checkBootStateLimits refuses a received boot state giving the VM more than its configured limits.
@@ -453,6 +467,69 @@ func (d *qemu) clearBootState() error {
 	}
 
 	return d.VolatileSet(changes)
+}
+
+// saveBootStatePart has change set one writer's part on the stored boot state in one transaction, and gives the instance the stored record.
+func (d *qemu) saveBootStatePart(bs *qemuBootState, change func(stored *qemuBootState) bool) error {
+	// A move source keeps its records in memory, and without migration.stateful the record is dropped.
+	if d.volatileSetPersistDisable || !util.IsTrue(d.expandedConfig["migration.stateful"]) {
+		if !change(bs) {
+			return nil
+		}
+
+		return d.saveBootState(*bs)
+	}
+
+	var changes map[string]string
+	err := d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		changes = nil
+		config, err := dbCluster.GetInstanceConfig(ctx, tx.Tx(), d.id)
+		if err != nil {
+			return err
+		}
+
+		d.setLocalBootState(config)
+
+		// A cleared record isn't brought back.
+		stored, err := d.getBootState()
+		if err != nil || stored.MachineType == "" || !change(stored) {
+			return err
+		}
+
+		encoded, err := json.Marshal(stored)
+		if err != nil {
+			return err
+		}
+
+		changes = map[string]string{"volatile.vm.boot_state": string(encoded), "volatile.vm.definition": "", "volatile.vm.hotplug.memory": ""}
+
+		return tx.UpdateInstanceConfig(d.id, changes)
+	})
+	if err != nil || changes == nil {
+		return err
+	}
+
+	d.setLocalBootState(changes)
+
+	return nil
+}
+
+// setLocalBootState puts the boot state keys of config into the instance's config, changing only those that differ.
+func (d *qemu) setLocalBootState(config map[string]string) {
+	for _, key := range internalInstance.VMBootStateKeys() {
+		value := config[key]
+		if d.localConfig[key] == value && d.expandedConfig[key] == value {
+			continue
+		}
+
+		if value == "" {
+			delete(d.localConfig, key)
+			delete(d.expandedConfig, key)
+		} else {
+			d.localConfig[key] = value
+			d.expandedConfig[key] = value
+		}
+	}
 }
 
 func (d *qemu) saveBootState(bs qemuBootState) error {

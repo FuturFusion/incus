@@ -9887,7 +9887,8 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 
 	// The boot state describes the running or saved guest, so a configuration read earlier must not replace it.
 	isRunning := d.IsRunning()
-	if isRunning || (userRequested && d.stateful) {
+	keepBootState := isRunning || (userRequested && d.stateful)
+	if keepBootState {
 		for _, key := range internalInstance.VMBootStateKeys() {
 			value, ok := d.localConfig[key]
 			if ok {
@@ -10343,6 +10344,16 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 			return api.StatusErrorf(http.StatusConflict, "Instance %q was replaced by another instance", d.name)
 		}
 
+		// Monitor events may have recorded parts of the boot state since the instance was loaded.
+		if keepBootState {
+			config, err := dbCluster.GetInstanceConfig(ctx, tx.Tx(), object.ID)
+			if err != nil {
+				return err
+			}
+
+			d.setLocalBootState(config)
+		}
+
 		profileNames := make([]string, 0, len(d.profiles))
 		for _, profile := range d.profiles {
 			profileNames = append(profileNames, profile.Name)
@@ -10591,7 +10602,10 @@ func (d *qemu) updateMemoryLimit(oldLimit string, newLimit string, reverter *rev
 					return errors.Join(hotplugErr, err)
 				}
 
-				err = d.saveBootState(*bs)
+				err = d.saveBootStatePart(bs, func(stored *qemuBootState) bool {
+					stored.MemoryTopology = bs.MemoryTopology
+					return true
+				})
 				if err != nil {
 					return errors.Join(hotplugErr, err)
 				}
@@ -16664,13 +16678,15 @@ func (d *qemu) saveCPUCount(monitor *qmp.Monitor) error {
 		count = 0
 	}
 
-	if bs.CPUCount == count {
-		return nil
-	}
+	return d.saveBootStatePart(bs, func(stored *qemuBootState) bool {
+		if stored.CPUCount == count {
+			return false
+		}
 
-	bs.CPUCount = count
+		stored.CPUCount = count
 
-	return d.saveBootState(*bs)
+		return true
+	})
 }
 
 func (d *qemu) setCPUs(monitor *qmp.Monitor, count int) error {
