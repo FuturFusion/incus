@@ -14990,6 +14990,17 @@ func (b *backend) connectOfflineNBD(vol drivers.Volume, writable bool) (net.Conn
 	prepareTimeout := time.After(offlineNBDPrepareTimeout)
 
 	go func() {
+		// A snapshot change can replace the head after it released it, so the volume's snapshots stay as they are while qemu-nbd runs.
+		if drivers.IsQcow2Block(vol) {
+			unlock, err := b.lockVolumeSnapshots(vol.Type(), vol.Name())
+			if err != nil {
+				errCh <- fmt.Sprintf("Failed locking volume snapshots: %v", err)
+				return
+			}
+
+			defer unlock()
+		}
+
 		err := b.Driver().ActivateTask(vol, func(devPath string, op *operations.Operation) error {
 			volDiskPath, err := b.Driver().GetVolumeDiskPath(vol)
 			if err != nil {

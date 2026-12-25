@@ -1271,7 +1271,7 @@ func (d *lvm) ListVolumes() ([]Volume, error) {
 }
 
 // ActivateTask allows running a function while the volume is active (but not mounted).
-func (d *lvm) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) error {
+func (d *lvm) ActivateTask(vol Volume, task func(devPath string, op *operations.Operation) error, op *operations.Operation) (retErr error) {
 	// Prevent concurrent mounting actions.
 	unlock, err := vol.MountLock()
 	if err != nil {
@@ -1279,10 +1279,6 @@ func (d *lvm) ActivateTask(vol Volume, task func(devPath string, op *operations.
 	}
 
 	defer unlock()
-
-	// Setup a reverter.
-	reverter := revert.New()
-	defer reverter.Fail()
 
 	// Activate the volume.
 	activated, err := d.activateVolume(vol)
@@ -1294,22 +1290,86 @@ func (d *lvm) ActivateTask(vol Volume, task func(devPath string, op *operations.
 		return errors.New("Volume is already active, can't run exclusive activation task")
 	}
 
+	// Release the layers, then deactivate the volume, on every return. A deactivation failure wins over the task's error.
+	var releases []func() error
+	defer func() {
+		var layerErr error
+		for _, release := range slices.Backward(releases) {
+			layerErr = errors.Join(layerErr, release())
+		}
+
+		_, err := d.deactivateVolume(vol)
+		if err != nil {
+			retErr = err
+		}
+
+		if layerErr != nil {
+			retErr = errors.Join(retErr, layerErr)
+		}
+	}()
+
 	// Get the device path.
 	volDevPath, err := d.lvmDevPath(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name))
 	if err != nil {
 		return err
 	}
 
-	// Run the task.
-	taskErr := task(volDevPath, op)
+	// A qcow2 image with a backing file reads its older layers from the volume's snapshots.
+	var snapshots []Volume
+	if IsQcow2Block(vol) {
+		standalone, err := Qcow2IsStandalone(volDevPath)
+		if err != nil {
+			return err
+		}
 
-	// Deactivate the volume.
-	_, err = d.deactivateVolume(vol)
-	if err != nil {
-		return err
+		if !standalone {
+			snapshots, err = vol.Snapshots(op)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
-	return taskErr
+	for _, snap := range snapshots {
+		release, err := d.activateQcow2Layer(snap)
+		if err != nil {
+			return err
+		}
+
+		releases = append(releases, release)
+	}
+
+	// Run the task.
+	return task(volDevPath, op)
+}
+
+// activateQcow2Layer keeps a snapshot's block volume active and referenced, without a VM's config filesystem, until the returned function deactivates it once no one uses it, unless it was active before without a mount.
+func (d *lvm) activateQcow2Layer(snap Volume) (func() error, error) {
+	unlock, err := snap.MountLock()
+	if err != nil {
+		return nil, err
+	}
+
+	defer unlock()
+	owned, err := d.activateVolume(snap)
+	if err != nil {
+		return nil, err
+	}
+
+	hadMount := snap.MountRefCountIncrement() > 1
+	return func() error {
+		unlock, err := snap.MountLock()
+		if err != nil {
+			return err
+		}
+
+		defer unlock()
+		if snap.MountRefCountDecrement() == 0 && (owned || hadMount) {
+			_, err = d.deactivateVolume(snap)
+		}
+
+		return err
+	}, nil
 }
 
 // MountVolume mounts a volume and increments ref counter. Please call UnmountVolume() when done with the volume.
