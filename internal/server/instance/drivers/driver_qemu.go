@@ -4664,9 +4664,13 @@ func (d *qemu) deviceDetachBlockDevice(deviceName string, rawConfig deviceConfig
 	return nil
 }
 
+// qemuBlockInUseWait bounds retries while QEMU reports a block node in use, as the guest may never release the disk.
+var qemuBlockInUseWait = 25 * time.Second
+
 func (d *qemu) detachBlockDeviceAndWait(m *qmp.Monitor, blockDevName string) error {
 	waitDuration := time.Duration(time.Second * time.Duration(10))
-	waitUntil := time.Now().Add(waitDuration)
+	start := time.Now()
+	waitUntil := start.Add(waitDuration)
 	for {
 		err := m.RemoveBlockDevice(blockDevName)
 		if err == nil {
@@ -4674,6 +4678,10 @@ func (d *qemu) detachBlockDeviceAndWait(m *qmp.Monitor, blockDevName string) err
 		}
 
 		if api.StatusErrorCheck(err, http.StatusLocked) {
+			if time.Since(start) >= qemuBlockInUseWait {
+				return fmt.Errorf("Disk still in use after %v, the guest may not have released it yet (try again, or remove the disk while the instance is stopped): %v", qemuBlockInUseWait, err)
+			}
+
 			time.Sleep(time.Second * time.Duration(2))
 			continue
 		}
