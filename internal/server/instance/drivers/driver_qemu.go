@@ -2955,8 +2955,16 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation, executi
 		}
 
 		// Generate new NVRAM if missing, or if requested by the user or if the NVRAM file is of an invalid format (needs to be a valid symlink).
-		if d.needsNvramSetup(fi, dangling) {
-			err = d.setupNvram()
+		setup := d.needsNvramSetup(fi, dangling)
+		if !setup && !stateful {
+			// A restricted copy can lose the request to regenerate variables for the configured firmware.
+			name, errName := d.nvramFileName()
+			firmwares, err := d.firmwarePairs()
+			setup = errName == nil && err == nil && len(firmwares) > 0 && !slices.ContainsFunc(firmwares, func(f edk2.FirmwarePair) bool { return f.Vars == "" || filepath.Base(f.Vars) == name })
+		}
+
+		if setup {
+			err = d.setupNvram(false)
 			if err != nil {
 				op.Done(err)
 				return err
@@ -4060,32 +4068,32 @@ func (d *qemu) needsNvramSetup(fi os.FileInfo, dangling bool) bool {
 	return util.IsTrue(d.localConfig["volatile.apply_nvram"]) || fi == nil || fi.Mode()&os.ModeSymlink != os.ModeSymlink || dangling
 }
 
-func (d *qemu) setupNvram() error {
-	var err error
+func (d *qemu) setupNvram(validateOnly bool) error {
+	if !validateOnly {
+		d.logger.Debug("Generating NVRAM")
 
-	d.logger.Debug("Generating NVRAM")
+		// Cleanup existing variables.
+		firmwares, err := edk2.GetArchitectureFirmwarePairs(d.architecture)
+		if err != nil {
+			return err
+		}
 
-	// Cleanup existing variables.
-	firmwares, err := edk2.GetArchitectureFirmwarePairs(d.architecture)
-	if err != nil {
-		return err
-	}
+		for _, firmwarePair := range firmwares {
+			err := os.Remove(filepath.Join(d.Path(), filepath.Base(firmwarePair.Vars)))
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
 
-	for _, firmwarePair := range firmwares {
-		err := os.Remove(filepath.Join(d.Path(), filepath.Base(firmwarePair.Vars)))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Drop the local copies too so the mirror doesn't restore the old variables on stop.
+		err = d.removeNvramRunCopies()
+		if err != nil {
 			return err
 		}
 	}
 
-	// Drop the local copies too so the mirror doesn't restore the old variables on stop.
-	err = d.removeNvramRunCopies()
-	if err != nil {
-		return err
-	}
-
 	// Determine expected firmware.
-	firmwares, err = d.firmwarePairs()
+	firmwares, err := d.firmwarePairs()
 	if err != nil {
 		return err
 	}
@@ -4143,6 +4151,11 @@ func (d *qemu) setupNvram() error {
 
 	if !efiVarsStore && len(nvramDefaults) > 0 {
 		return errors.New("The selected firmware doesn’t include an NVRAM but NVRAM modifications are required")
+	}
+
+	// The running guest still uses its variables file and local copy.
+	if validateOnly {
+		return nil
 	}
 
 	// Copy the template.
@@ -10280,9 +10293,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 	if d.architectureSupportsUEFI(d.architecture) && (slices.Contains(changedConfig, "security.secureboot") || slices.Contains(changedConfig, "security.csm")) {
 		// The instance gets unmounted again right away as its root disk can't be resized while in use.
 		err = func() error {
-			// setupNvram() requires instance's config volume to be mounted.
-			// The easiest way to detect that is to check if instance is running.
-			// TODO: extend storage API to be able to check if volume is already mounted?
+			// Only regeneration needs the config volume mounted.
 			if !isRunning {
 				// Mount the instance's config volume.
 				_, err := d.mount()
@@ -10298,8 +10309,8 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) (retErr error) {
 				d.localConfig["volatile.apply_nvram"] = "true"
 			}
 
-			// Re-generate the NVRAM.
-			return d.setupNvram()
+			// For a running guest, validate now and leave regeneration to the next full start.
+			return d.setupNvram(isRunning)
 		}()
 		if err != nil {
 			return err
@@ -19784,7 +19795,7 @@ func (d *qemu) GetNVRAM() (*uefi.Store, error) {
 		_, err = os.Stat(d.nvramPath())
 		if errors.Is(err, os.ErrNotExist) {
 			// The NVRAM hasn’t been initialized yet.
-			err = d.setupNvram()
+			err = d.setupNvram(false)
 			if err != nil {
 				return nil, err
 			}
@@ -19792,7 +19803,8 @@ func (d *qemu) GetNVRAM() (*uefi.Store, error) {
 	}
 
 	err := d.checkNVRAM()
-	if err != nil {
+	// A pending firmware change leaves the guest's own variables in place until the next full start, a saved guest's are in its saved state.
+	if err != nil && (d.stateful || !util.IsTrue(d.localConfig["volatile.apply_nvram"])) {
 		return nil, err
 	}
 
@@ -19849,7 +19861,7 @@ func (d *qemu) SetNVRAM(store *uefi.Store) error {
 	_, err = os.Stat(d.nvramPath())
 	if errors.Is(err, os.ErrNotExist) {
 		// The NVRAM hasn’t been initialized yet.
-		err = d.setupNvram()
+		err = d.setupNvram(false)
 		if err != nil {
 			return err
 		}
@@ -19872,7 +19884,7 @@ func (d *qemu) ResetNVRAM() error {
 	}
 
 	defer logger.WarnOnError(d.unmount, "Failed to unmount instance")
-	return d.setupNvram()
+	return d.setupNvram(false)
 }
 
 // DiscardBitmaps removes the metadata images of a stopped instance along with the dirty bitmaps they hold.

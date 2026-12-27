@@ -162,10 +162,10 @@ func TestIssue623FirmwareRequest(t *testing.T) {
 		full      string // Variables file at the next full start.
 		generated bool   // The full start makes a new file.
 	}{
-		// Changed while running: the update has made the new file and the request.
-		{name: "secure-boot-on-while-running", secure: "true", started: map[string]string{"security.secureboot": "false", "security.csm": ""}, file: secure, request: "true", continued: generic, kept: "true", full: secure, generated: true},
-		{name: "secure-boot-off-while-running", secure: "false", started: map[string]string{"security.secureboot": "", "security.csm": ""}, file: generic, request: "true", continued: secure, kept: "true", full: generic, generated: true},
-		{name: "csm-on-while-running", secure: "false", csm: "true", started: map[string]string{"security.secureboot": "false", "security.csm": ""}, file: csm, request: "true", continued: generic, kept: "true", full: csm, generated: true},
+		// Changed while running: the update has only made the request, the guest keeps its file.
+		{name: "secure-boot-on-while-running", secure: "true", started: map[string]string{"security.secureboot": "false", "security.csm": ""}, file: generic, request: "true", continued: generic, kept: "true", full: secure, generated: true},
+		{name: "secure-boot-off-while-running", secure: "false", started: map[string]string{"security.secureboot": "", "security.csm": ""}, file: secure, request: "true", continued: secure, kept: "true", full: generic, generated: true},
+		{name: "csm-on-while-running", secure: "false", csm: "true", started: map[string]string{"security.secureboot": "false", "security.csm": ""}, file: generic, request: "true", continued: generic, kept: "true", full: csm, generated: true},
 
 		// Changed while statefully stopped: the update has only made the new file.
 		{name: "secure-boot-on-while-stopped", secure: "true", started: map[string]string{"security.secureboot": "false", "security.csm": ""}, file: secure, continued: generic, kept: "true", full: secure, generated: true},
