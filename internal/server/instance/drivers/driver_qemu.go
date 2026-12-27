@@ -4069,7 +4069,7 @@ func (d *qemu) needsNvramSetup(fi os.FileInfo, dangling bool) bool {
 }
 
 func (d *qemu) setupNvram(validateOnly bool) error {
-	if !validateOnly {
+	clearNvram := func() error {
 		d.logger.Debug("Generating NVRAM")
 
 		// Cleanup existing variables.
@@ -4090,6 +4090,8 @@ func (d *qemu) setupNvram(validateOnly bool) error {
 		if err != nil {
 			return err
 		}
+
+		return nil
 	}
 
 	// Determine expected firmware.
@@ -4120,7 +4122,11 @@ func (d *qemu) setupNvram(validateOnly bool) error {
 			return errors.New("The selected firmware doesn’t include an NVRAM but NVRAM modifications are required")
 		}
 
-		return nil
+		if validateOnly {
+			return nil
+		}
+
+		return clearNvram()
 	}
 
 	// Find the template file.
@@ -4156,6 +4162,11 @@ func (d *qemu) setupNvram(validateOnly bool) error {
 	// The running guest still uses its variables file and local copy.
 	if validateOnly {
 		return nil
+	}
+
+	err = clearNvram()
+	if err != nil {
+		return err
 	}
 
 	// Copy the template.
