@@ -35,7 +35,7 @@ func NewSB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 
 	discard := logr.Discard()
 
-	options := []ovsdbClient.Option{ovsdbClient.WithLogger(&discard), ovsdbClient.WithInactivityCheck(20*time.Second, 5*time.Second, &backoff.ZeroBackOff{})}
+	options := []ovsdbClient.Option{ovsdbClient.WithLogger(&discard), ovsdbClient.WithInactivityCheck(20*time.Second, 5*time.Second, backoff.NewConstantBackOff(reconnectPause))}
 	for entry := range strings.SplitSeq(dbAddr, ",") {
 		options = append(options, ovsdbClient.WithEndpoint(entry))
 	}

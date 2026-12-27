@@ -12,6 +12,9 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
 
+// reconnectPause prevents busy loops without delaying the first reconnect attempt.
+const reconnectPause = 500 * time.Millisecond
+
 // timeoutClient wraps a libovsdb client so operations can't wait forever for a reconnection.
 type timeoutClient struct {
 	ovsdbClient.Client

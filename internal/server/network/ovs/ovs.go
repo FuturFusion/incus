@@ -13,6 +13,9 @@ import (
 	ovsSwitch "github.com/lxc/incus/v7/internal/server/network/ovs/schema/ovs"
 )
 
+// reconnectPause prevents busy loops without delaying the first reconnect attempt.
+const reconnectPause = 500 * time.Millisecond
+
 // VSwitch client.
 type VSwitch struct {
 	client   ovsdbClient.Client
@@ -33,7 +36,7 @@ func NewVSwitch(dbAddr string) (*VSwitch, error) {
 	options := []ovsdbClient.Option{
 		ovsdbClient.WithLogger(&discard),
 		ovsdbClient.WithEndpoint(dbAddr),
-		ovsdbClient.WithReconnect(5*time.Second, &backoff.ZeroBackOff{}),
+		ovsdbClient.WithReconnect(5*time.Second, backoff.NewConstantBackOff(reconnectPause)),
 	}
 
 	// Connect to OVSDB.
