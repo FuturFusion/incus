@@ -357,8 +357,13 @@ func evacuateClusterMember(ctx context.Context, s *state.State, op *operations.O
 	}
 
 	// Stop networks after evacuation.
-	if mode != "heal" {
-		networkShutdown(s)
+	if mode != "heal" && networkShutdown(s) {
+		// Stopping the networks may have cut the path to the OVN northbound database without its client noticing.
+		// Reconnect it now, so that a restore doesn't send its first requests into a dead connection.
+		ovnnb, _, err := s.OVN()
+		if err == nil {
+			ovnnb.Disconnect()
+		}
 	}
 
 	// Set cluster member status to EVACUATED.

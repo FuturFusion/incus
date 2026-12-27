@@ -155,6 +155,11 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 	return client, nil
 }
 
+// Disconnect closes the current connection. The client reconnects by itself and transactions wait for the new one.
+func (o *NB) Disconnect() {
+	o.client.Disconnect()
+}
+
 // get is used to perform a libovsdb Get call while also makes use of the custom defined index.
 // For some reason the main Get() function only uses the built-in indices rather than considering the user provided ones.
 // This is apparently by design but makes it much more annoying to fetch records from some tables.

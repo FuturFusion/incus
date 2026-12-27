@@ -2331,8 +2331,11 @@ func networkStartup(stateFunc func() *state.State, ready <-chan struct{}) error 
 	return nil
 }
 
-func networkShutdown(s *state.State) {
+// networkShutdown stops the member's networks and reports whether it loaded an OVN network, even if the stop failed.
+func networkShutdown(s *state.State) bool {
 	var err error
+
+	usesOVN := false
 
 	// Get a list of projects.
 	var projectNames []string
@@ -2343,7 +2346,7 @@ func networkShutdown(s *state.State) {
 	})
 	if err != nil {
 		logger.Error("Failed shutting down networks, couldn't load projects", logger.Ctx{"err": err})
-		return
+		return false
 	}
 
 	for _, projectName := range projectNames {
@@ -2372,8 +2375,14 @@ func networkShutdown(s *state.State) {
 			if err != nil {
 				logger.Error("Failed to bring down network", logger.Ctx{"err": err, "project": projectName, "name": name})
 			}
+
+			if n.Type() == "ovn" {
+				usesOVN = true
+			}
 		}
 	}
+
+	return usesOVN
 }
 
 // networkRestartOVN is used to trigger a restart of all OVN networks.
