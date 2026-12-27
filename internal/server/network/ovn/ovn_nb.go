@@ -45,7 +45,7 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 
 	discard := logr.Discard()
 
-	options := []ovsdbClient.Option{ovsdbClient.WithLogger(&discard), ovsdbClient.WithInactivityCheck(20*time.Second, 5*time.Second, backoff.NewConstantBackOff(reconnectPause))}
+	options := []ovsdbClient.Option{ovsdbClient.WithLogger(&discard), ovsdbClient.WithInactivityCheck(20*time.Second, reconnectTimeout, backoff.NewConstantBackOff(reconnectPause))}
 	for entry := range strings.SplitSeq(dbAddr, ",") {
 		options = append(options, ovsdbClient.WithEndpoint(entry))
 	}
@@ -127,7 +127,7 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	err = ovn.Connect(ctx)
+	err = connectOVN(ctx, ovn, dbAddr)
 	if err != nil {
 		return nil, err
 	}
