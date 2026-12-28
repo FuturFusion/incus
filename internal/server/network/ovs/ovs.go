@@ -52,11 +52,13 @@ func NewVSwitch(dbAddr string) (*VSwitch, error) {
 
 	err = ovs.Echo(context.TODO())
 	if err != nil {
+		ovs.Close()
 		return nil, err
 	}
 
 	monitorCookie, err := ovs.MonitorAll(context.TODO())
 	if err != nil {
+		ovs.Close()
 		return nil, err
 	}
 

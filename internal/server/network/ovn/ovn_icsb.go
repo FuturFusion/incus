@@ -130,6 +130,7 @@ func NewICSB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey
 
 	err = ovn.Echo(ctx)
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 
@@ -139,6 +140,7 @@ func NewICSB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey
 		ovsdbClient.WithTable(&ovnICSB.Gateway{}),
 	))
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 

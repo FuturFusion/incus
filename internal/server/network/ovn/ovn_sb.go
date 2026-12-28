@@ -124,6 +124,7 @@ func NewSB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 
 	err = ovn.Echo(ctx)
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 
@@ -134,6 +135,7 @@ func NewSB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 		ovsdbClient.WithTable(&ovnSB.ServiceMonitor{}),
 	))
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 

@@ -134,11 +134,13 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 
 	err = ovn.Echo(ctx)
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 
 	monitorCookie, err := ovn.MonitorAll(ctx)
 	if err != nil {
+		ovn.Close()
 		return nil, err
 	}
 
