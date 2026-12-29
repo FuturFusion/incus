@@ -13982,51 +13982,26 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	// Non-shared storage snapshot transfer finalization.
 	if !sameSharedStorage || dependentVolumeMove {
-		// The guest is paused, so finish all mirrors at once.
-		var g errgroup.Group
-
+		// The guest is paused. Finish one disk after the other, as QEMU can abort when the block jobs of several disks end at once.
 		if finalizeRootTransfer != nil {
-			g.Go(func() error {
-				err := finalizeRootTransfer()
-				if err != nil {
-					return fmt.Errorf("Failed transferring root snapshot disk: %w", err)
-				}
+			err = finalizeRootTransfer()
+			if err != nil {
+				return fmt.Errorf("Failed transferring root snapshot disk: %w", err)
+			}
 
-				rootTransferDone = true
-
-				return nil
-			})
+			rootTransferDone = true
 		}
 
-		// Track completed transfers so rollback doesn't cancel them if another disk fails.
-		diskTransferDone := make([]bool, len(finalizeDiskTransfers))
+		// Record each transfer and its merge status immediately so rollback skips only completed work.
 		for i, finalize := range finalizeDiskTransfers {
-			g.Go(func() error {
-				err := finalize()
-				if err != nil {
-					return fmt.Errorf("Failed transferring snapshot disk: %w", err)
-				}
-
-				diskTransferDone[i] = true
-
-				return nil
-			})
-		}
-
-		err = g.Wait()
-
-		for i, done := range diskTransferDone {
-			if !done {
-				continue
+			err = finalize()
+			if err != nil {
+				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
 			}
 
 			diskName := d.blockNodeName(linux.PathNameEncode(volSourceArgs.DependentVolumes[i].DeviceName))
 			dependentTransferDone[diskName] = true
 			dependentMerged[diskName] = !sameSharedStorage
-		}
-
-		if err != nil {
-			return err
 		}
 
 		// Without their own connections, the dependent volumes are synced one after another over the shared one.

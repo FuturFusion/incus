@@ -1982,8 +1982,9 @@ func (m *Monitor) blockJobDismiss(jobID string) error {
 func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool) (bool, error) {
 	queryDeadline := time.Now().Add(2 * time.Minute)
 
-	// Poll frequently at first to notice short job steps promptly.
+	// Back off between polls to catch short job steps without polling rapidly for a full second.
 	fastUntil := time.Now().Add(time.Second)
+	delay := 10 * time.Millisecond
 
 	for {
 		var resp struct {
@@ -2045,7 +2046,8 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 		}
 
 		if time.Now().Before(fastUntil) {
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(delay)
+			delay = min(2*delay, 100*time.Millisecond)
 		} else {
 			time.Sleep(time.Second)
 		}
