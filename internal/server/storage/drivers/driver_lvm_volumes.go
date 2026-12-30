@@ -1961,9 +1961,13 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 			defer unlockParent()
 
 			// Activate volume if needed.
-			_, err = d.activateVolume(mountVol)
+			activated, err := d.activateVolume(mountVol)
 			if err != nil {
 				return err
+			}
+
+			if activated {
+				reverter.Add(func() { _, _ = d.deactivateVolume(snapVol) })
 			}
 
 			// Get volume path.
@@ -2032,9 +2036,13 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 			}
 
 			// Activate volume if needed.
-			_, err = d.activateVolume(mountVol)
+			activated, err := d.activateVolume(mountVol)
 			if err != nil {
 				return err
+			}
+
+			if activated {
+				reverter.Add(func() { _, _ = d.deactivateVolume(mountVol) })
 			}
 
 			// Get volume path.
@@ -2085,9 +2093,13 @@ func (d *lvm) MountVolumeSnapshot(snapVol Volume, op *operations.Operation) erro
 		}
 	} else if snapVol.contentType == ContentTypeBlock {
 		// Activate volume if needed.
-		_, err = d.activateVolume(snapVol)
+		activated, err := d.activateVolume(snapVol)
 		if err != nil {
 			return err
+		}
+
+		if activated {
+			reverter.Add(func() { _, _ = d.deactivateVolume(snapVol) })
 		}
 
 		// For VMs, mount the filesystem volume.

@@ -1119,7 +1119,9 @@ func instanceRunningOnMember(r *http.Request, s *state.State, inst instance.Inst
 		return false, err
 	}
 
-	instState, _, err := client.UseProject(inst.Project().Name).GetInstanceState(inst.Name())
+	// The state endpoint refuses snapshot names, so a snapshot's instance is asked instead.
+	instName, _, _ := api.GetParentAndSnapshotName(inst.Name())
+	instState, _, err := client.UseProject(inst.Project().Name).GetInstanceState(instName)
 	if err != nil {
 		return false, err
 	}
@@ -1367,8 +1369,8 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 				return response.SmartError(err)
 			}
 
-			// Copying the volumes of a running instance here would mount them on two members at once.
-			if !source.IsSnapshot() {
+			// Copying a running instance's volumes here would mount them on two members, on lvmcluster also for a snapshot.
+			if !source.IsSnapshot() || pool.Driver == "lvmcluster" {
 				running, err := instanceRunningOnMember(r, s, source)
 				if err != nil {
 					return response.SmartError(err)
