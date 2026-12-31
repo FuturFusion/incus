@@ -1096,8 +1096,8 @@ func validateRefreshNewDependentDisks(s *state.State, source instance.Instance, 
 // ErrPoolNotRemote indicates the pool is not remote.
 var ErrPoolNotRemote = errors.New("Pool is not remote")
 
-// instanceRunningOnMember asks the member hosting the instance whether it's running, an offline member counts as stopped.
-func instanceRunningOnMember(r *http.Request, s *state.State, inst instance.Instance) (bool, error) {
+// copyNeedsSourceMember returns true for an online member if the source has dependent disks or its state isn't Stopped.
+func copyNeedsSourceMember(r *http.Request, s *state.State, inst instance.Instance, dependent bool) (bool, error) {
 	var member db.NodeInfo
 	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
@@ -1112,6 +1112,11 @@ func instanceRunningOnMember(r *http.Request, s *state.State, inst instance.Inst
 
 	if member.IsOffline(s.GlobalConfig.OfflineThreshold()) {
 		return false, nil
+	}
+
+	// Migration tracks newly created volumes for cleanup and can add missing disks during a refresh.
+	if dependent {
+		return true, nil
 	}
 
 	client, err := cluster.Connect(member.Address, s.Endpoints.NetworkCert(), s.ServerCert(), r, false)
@@ -1129,19 +1134,19 @@ func instanceRunningOnMember(r *http.Request, s *state.State, inst instance.Inst
 	return instState.StatusCode != api.Stopped, nil
 }
 
-// checkVolumesOnRemoteStorage checks whether root and dependent disks are located on remote storage.
-func checkVolumesOnRemoteStorage(s *state.State, pool *api.StoragePool, inst instance.Instance) error {
+// checkVolumesOnRemoteStorage checks that the root and all dependent disks use remote storage drivers.
+func checkVolumesOnRemoteStorage(ctx context.Context, tx *db.ClusterTx, pool *api.StoragePool, inst instance.Instance) error {
 	if !slices.Contains(db.StorageRemoteDriverNames(), pool.Driver) {
 		return ErrPoolNotRemote
 	}
 
 	err := inst.ForEachDependentDiskType(func(dev deviceConfig.DeviceNamed) error {
-		diskPool, err := storagePools.LoadByName(s, dev.Config["pool"])
+		_, diskPool, _, err := tx.GetStoragePoolInAnyState(ctx, dev.Config["pool"])
 		if err != nil {
 			return fmt.Errorf("Failed loading storage pool: %w", err)
 		}
 
-		if !slices.Contains(db.StorageRemoteDriverNames(), diskPool.Driver().Name()) {
+		if !slices.Contains(db.StorageRemoteDriverNames(), diskPool.Driver) {
 			return ErrPoolNotRemote
 		}
 
@@ -1250,7 +1255,8 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 	}
 
 	// The source's dependent volumes get copied along with the instance.
-	if source.HasDependentDisk() {
+	hasDependentDisk := source.HasDependentDisk()
+	if hasDependentDisk {
 		err = checkDependentVolumesAccess(s, r, targetProject)
 		if err != nil {
 			return response.SmartError(err)
@@ -1351,15 +1357,12 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 
 			err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 				_, pool, _, err = tx.GetStoragePoolInAnyState(ctx, sourcePoolName)
+				if err != nil {
+					return fmt.Errorf("Failed to fetch instance's pool info: %w", err)
+				}
 
-				return err
+				return checkVolumesOnRemoteStorage(ctx, tx, pool, source)
 			})
-			if err != nil {
-				err = fmt.Errorf("Failed to fetch instance's pool info: %w", err)
-				return response.SmartError(err)
-			}
-
-			err = checkVolumesOnRemoteStorage(s, pool, source)
 			if err != nil {
 				if errors.Is(err, ErrPoolNotRemote) {
 					// Redirect to migration
@@ -1370,13 +1373,13 @@ func createFromCopy(ctx context.Context, s *state.State, r *http.Request, projec
 			}
 
 			// Copying a running instance's volumes here would mount them on two members, on lvmcluster also for a snapshot.
-			if !source.IsSnapshot() || pool.Driver == "lvmcluster" {
-				running, err := instanceRunningOnMember(r, s, source)
+			if !source.IsSnapshot() || pool.Driver == "lvmcluster" || hasDependentDisk {
+				needsSourceMember, err := copyNeedsSourceMember(r, s, source, hasDependentDisk)
 				if err != nil {
 					return response.SmartError(err)
 				}
 
-				if running {
+				if needsSourceMember {
 					// Redirect to migration
 					return clusterCopyContainerInternal(ctx, s, r, source, projectName, profiles, req)
 				}
