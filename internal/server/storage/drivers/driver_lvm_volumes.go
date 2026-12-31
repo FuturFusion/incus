@@ -1503,8 +1503,6 @@ func (d *lvm) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 
 		d.logger.Debug("Unmounted logical volume", logger.Ctx{"volName": vol.name, "path": mountPath, "keepBlockDev": keepBlockDev})
 
-		// We only deactivate filesystem volumes if an unmount was needed to better align with our
-		// unmount return value indicator.
 		if !keepBlockDev {
 			_, err = d.deactivateVolume(vol)
 			if err != nil {
@@ -1549,6 +1547,11 @@ func (d *lvm) UnmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 
 			ourUnmount = true
 		}
+	} else if d.clustered && vol.volType == VolumeTypeVM && vol.contentType == ContentTypeFS &&
+		!vol.IsSnapshot() && refCount == 0 && !keepBlockDev {
+		// A failed live move can leave the VM's config volume active without mounting it.
+		_, err = d.deactivateVolume(vol)
+		return false, err
 	}
 
 	return ourUnmount, nil
