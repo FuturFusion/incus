@@ -1541,6 +1541,8 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		// Validate config and create database entry for new storage volume.
 		err = VolumeDBCreate(b, inst.Project().Name, inst.Name(), "", vol.Type(), false, vol.Config(), inst.CreationDate(), time.Time{}, contentType, false, true)
 		if err != nil {
+			// Keep any existing root volume record and its snapshots.
+			reverter.Success()
 			return err
 		}
 
@@ -1584,6 +1586,18 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 		if err != nil {
 			return err
 		}
+
+		// A later failure removes the copied volume and its snapshots while their records still exist.
+		reverter.Add(func() {
+			for _, snapName := range slices.Backward(snapshotNames) {
+				snapVol, err := vol.NewSnapshot(snapName)
+				if err == nil {
+					_ = b.driver.DeleteVolumeSnapshot(snapVol, op)
+				}
+			}
+
+			_ = b.driver.DeleteVolume(vol, op)
+		})
 
 		// A snapshot of the source created meanwhile leaves the copied head without a base.
 		if len(snapshotNames) > 0 {
@@ -1647,6 +1661,9 @@ func (b *backend) CreateInstanceFromCopy(inst instance.Instance, src instance.In
 			if err != nil {
 				return err
 			}
+
+			// A later failure removes the volume this copy created.
+			reverter.Add(func() { _ = diskPool.DeleteCustomVolume(storageProjectName, newVolName, op) })
 
 			return nil
 		})
