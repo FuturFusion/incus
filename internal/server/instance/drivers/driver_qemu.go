@@ -191,6 +191,7 @@ type qemuLiveMigration struct {
 	disconnect func() // Closes the migration's connections, nil when unknown.
 	handedOver chan struct{}
 	done       chan struct{}
+	rolledBack bool // Set by the send's reverter before done closes.
 }
 
 // qemuLiveMigrations tracks instances with a live migration send in progress.
@@ -1066,19 +1067,19 @@ func (d *qemu) liveMigrationDisconnect() bool {
 	return true
 }
 
-// liveMigrationAbort cancels a live migration send still owning the guest state and waits for its cleanup.
-func (d *qemu) liveMigrationAbort() {
+// liveMigrationAbort cancels a live migration send still owning the guest state and waits for its cleanup, true when it rolled back a cluster move.
+func (d *qemu) liveMigrationAbort() bool {
 	qemuLiveMigrationsMu.Lock()
 	m, ok := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
 	qemuLiveMigrationsMu.Unlock()
 
 	if !ok {
-		return
+		return false
 	}
 
 	select {
 	case <-m.handedOver:
-		return
+		return false
 	default:
 	}
 
@@ -1087,10 +1088,13 @@ func (d *qemu) liveMigrationAbort() {
 
 	select {
 	case <-m.done:
+		return m.rolledBack
 	case <-m.handedOver:
 	case <-time.After(5 * time.Minute):
 		d.logger.Error("Timed out waiting for the aborted live migration to clean up")
 	}
+
+	return false
 }
 
 // liveMigrationRunning reports whether this process has a live send that has not handed over.
@@ -1134,7 +1138,7 @@ func (d *qemu) runStopHook(target string, reason string) error {
 	}
 
 	// A guest stopping during its own live migration aborts it, let the transfer clean up first.
-	d.liveMigrationAbort()
+	rolledBack := d.liveMigrationAbort()
 
 	// If QEMU is still running, stop it (handles reboot).
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, nil, d.QMPLogFilePath(), qemuDetachDisk(d.state, d.id))
@@ -1262,6 +1266,14 @@ func (d *qemu) runStopHook(target string, reason string) error {
 
 	// Reboot the instance on our own lock, other requests must not join it.
 	if target == "reboot" || autoRestart {
+		// Allow the failed receiver to release the root and dependent volumes.
+		for deadline := time.Now().Add(30 * time.Second); rolledBack && d.storagePool != nil && time.Now().Before(deadline); time.Sleep(min(time.Second, time.Until(deadline))) {
+			locked, lockErr := d.storagePool.IsInstanceLocked(d, nil)
+			if lockErr != nil || !locked {
+				break
+			}
+		}
+
 		err = d.start(false, op, nil)
 		if err != nil {
 			op.Done(err)
@@ -11586,9 +11598,11 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	migrateCtx, cancelMigrate := context.WithCancel(context.Background())
 	defer cancelMigrate()
 
+	var live *qemuLiveMigration
 	if args.Live {
+		live = d.liveMigrationTrack(cancelMigrate, args.Disconnect)
 		defer d.waitStopHook()
-		defer d.liveMigrationDone(d.liveMigrationTrack(cancelMigrate, args.Disconnect))
+		defer d.liveMigrationDone(live)
 	}
 
 	// Wait for essential migration connections before negotiation.
@@ -11894,6 +11908,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	var stateConnExtra []io.ReadWriteCloser
 	var diskConns []io.ReadWriteCloser
 	if args.Live && respHeader.Criu != nil && *respHeader.Criu == migration.CRIUType_VM_QEMU {
+		reverter.Add(func() { live.rolledBack = clusterMove })
 		stateConn, err = args.StateConn(connectionsCtx)
 		if err != nil {
 			op.Done(err)
