@@ -1934,6 +1934,12 @@ func GenerateDependentVolumesOffer(s *state.State, config *backupConfig.Config, 
 		}
 
 		volStorageName := project.StorageVolume(storageProjectName, volName)
+		if config.Container == nil {
+			// A snapshot source sends the matching volume snapshot, so measure that.
+			_, snapName, _ := api.GetParentAndSnapshotName(config.Volume.Name)
+			volStorageName = drivers.GetSnapshotVolumeName(volStorageName, snapName)
+		}
+
 		vol := pool.GetVolume(drivers.VolumeTypeCustom, drivers.ContentType(contentType), volStorageName, volConfig.Volume.Config)
 
 		// The volume changes pool when the device override points it elsewhere.
@@ -2080,7 +2086,7 @@ func GenerateFollowingVolumesBackupConfig(s *state.State, inst instance.Instance
 // GenerateMigrationVolumesOffer creates the dependent volumes offer of an instance migration, adding the
 // volumes following the instance on a cluster move, and reduces the config to the offered volumes.
 func GenerateMigrationVolumesOffer(s *state.State, inst instance.Instance, config *backupConfig.Config, snapshots bool, devices api.DevicesMap, skipDisks []string, clusterMove bool, op *operations.Operation) ([]*migration.DependentVolume, error) {
-	if clusterMove {
+	if clusterMove && inst.Type() == instancetype.VM {
 		followingVolumes, err := GenerateFollowingVolumesBackupConfig(s, inst, snapshots, op)
 		if err != nil {
 			return nil, fmt.Errorf("Failed generating following volumes migration config: %w", err)

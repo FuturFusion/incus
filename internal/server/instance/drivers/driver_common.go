@@ -1675,6 +1675,13 @@ func diskVolumeReattached(removed deviceConfig.Device, added deviceConfig.Device
 	return false
 }
 
+// missingMigrationDisk returns whether no disk of the instance binds a dependent volume offered by a migration source.
+func (d *common) missingMigrationDisk(devName string, pool string, name string) bool {
+	dev := d.localDevices[devName]
+	return (dev["type"] != "disk" || dev["pool"] == "" || dev["source"] == "") &&
+		!diskVolumeReattached(deviceConfig.Device{"type": "disk", "pool": pool, "source": name}, d.expandedDevices)
+}
+
 // attachedVolumeWait is how long attaching a volume to a running instance waits for a change of the volume's snapshots, as the instance can't be stopped meanwhile.
 var attachedVolumeWait = time.Minute
 

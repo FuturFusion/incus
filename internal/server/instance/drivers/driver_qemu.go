@@ -14284,6 +14284,13 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		vol := localMigration.ProtobufToDependentVolume(volWithType.Volume, volWithType.VolumeTypes[0], localDevices[volWithType.Volume.GetDeviceName()])
 		dependentVolumes = append(dependentVolumes, vol)
 		receivedVolumes.Add(instance.DiskVolume{Pool: volWithType.Volume.GetPool(), Name: volWithType.Volume.GetName()}, instance.DiskVolume{Pool: vol.Pool, Name: vol.Name})
+		if !clusterMove && d.missingMigrationDisk(vol.DeviceName, vol.Pool, vol.Name) {
+			if !args.Refresh {
+				return api.StatusErrorf(http.StatusBadRequest, "Cannot create instance %q: dependent disk %q of the source has no matching disk on the target, add one with -d %s,pool=%s or use a profile that provides it", d.Name(), vol.DeviceName, vol.DeviceName, vol.Pool)
+			}
+
+			return api.StatusErrorf(http.StatusBadRequest, "Cannot refresh instance %q: dependent disk %q is missing on the target, add it to the target first or copy without --refresh", d.Name(), vol.DeviceName)
+		}
 	}
 
 	// Check permissions and refresh limits before deleting snapshots or receiving anything.

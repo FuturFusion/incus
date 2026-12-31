@@ -10548,13 +10548,25 @@ func (b *backend) GenerateInstanceBackupConfig(inst instance.Instance, snapshots
 			}
 
 			volName, _ := internalInstance.SplitVolumeSource(dev.Config["source"])
-			diskConfig, err := diskPool.GenerateCustomVolumeBackupConfig(storageProjectName, volName, snapshots, op)
+			lookupName := volName
+			if inst.IsSnapshot() {
+				// A snapshot instance copies the matching volume snapshot.
+				_, snapName, _ := api.GetParentAndSnapshotName(inst.Name())
+				lookupName = drivers.GetSnapshotVolumeName(volName, snapName)
+			}
+
+			diskConfig, err := diskPool.GenerateCustomVolumeBackupConfig(storageProjectName, lookupName, snapshots && !inst.IsSnapshot(), op)
 			if err != nil {
 				return err
 			}
 
 			poolDB := diskPool.ToAPI()
 			diskConfig.Pool = &poolDB
+			if inst.IsSnapshot() {
+				// It keeps the volume's name, and the dependent flag a volume snapshot backfilled on attach lacks.
+				diskConfig.Volume.Name = volName
+				diskConfig.Volume.Config["dependent"] = "true"
+			}
 
 			config.DependentVolumes = append(config.DependentVolumes, diskConfig)
 
