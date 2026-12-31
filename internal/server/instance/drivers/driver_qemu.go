@@ -18445,20 +18445,27 @@ func (d *qemu) ExportQcow2Block(diskName string, blockIndex int) (func(), string
 		return nil, "", fmt.Errorf("Error connecting to migration socket %q: %w", socketPath, err)
 	}
 
+	reverter.Add(func() { _ = migrationSock.Close() })
+
 	migrationFile, err := migrationSock.File()
 	if err != nil {
 		return nil, "", fmt.Errorf("Error opening migration socket %q: %w", socketPath, err)
 	}
 
 	err = monitor.SendFile(socketPath, migrationFile)
+	_ = migrationFile.Close()
 	if err != nil {
 		return nil, "", fmt.Errorf("Failed to send migration file descriptor: %w", err)
 	}
 
+	// QEMU keeps the named descriptor when it refuses to start a second NBD server.
 	err = monitor.NBDUnixServerStart(socketPath)
 	if err != nil {
+		_ = monitor.CloseFile(socketPath)
 		return nil, "", fmt.Errorf("Failed starting NBD server: %w", err)
 	}
+
+	reverter.Add(func() { _ = monitor.NBDServerStop() })
 
 	escapedDeviceName := linux.PathNameEncode(diskName)
 	nodeName := d.blockNodeName(escapedDeviceName)
@@ -18484,13 +18491,10 @@ func (d *qemu) ExportQcow2Block(diskName string, blockIndex int) (func(), string
 		return nil, "", fmt.Errorf("Failed adding disk to NBD server: %w", err)
 	}
 
+	cleanup := reverter.Clone().Fail
 	reverter.Success()
 
-	return func() {
-		_ = monitor.NBDServerStop()
-		_ = migrationSock.Close()
-		_ = runDir.Close()
-	}, exportDiskPath, nil
+	return cleanup, exportDiskPath, nil
 }
 
 // Qcow2BlockCount returns the number of qcow2 block nodes positional snapshot operations select from.

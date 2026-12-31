@@ -13504,6 +13504,9 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 				return err
 			}
 
+			// A failed attach must release the export so later NBD sessions and backups can start.
+			defer cleanupExport()
+
 			nbdPath, err = drivers.ConnectQemuNbd(path, "", "", true)
 			if err != nil {
 				return err
@@ -13511,7 +13514,6 @@ func (b *backend) qcow2MigrateVolume(s *state.State, vol drivers.Volume, project
 
 			defer func() {
 				_ = drivers.DisconnectQemuNbd(nbdPath)
-				cleanupExport()
 			}()
 		} else {
 			path, err := b.driver.GetVolumeDiskPath(vol)
