@@ -3163,6 +3163,14 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		return err
 	}
 
+	isRemoteClusterMove := args.ClusterMoveSourceName != "" && b.driver.Info().Remote
+
+	// Validate the instance limits before receiving any dependent volumes.
+	err = CheckInstanceRefreshReceive(b.state, inst, args.VolumeSize, isRemoteClusterMove, nil, nil)
+	if err != nil {
+		return err
+	}
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -3174,14 +3182,6 @@ func (b *backend) CreateInstanceFromMigration(inst instance.Instance, conn io.Re
 		}
 
 		reverter.Add(func() { cleanupDependentVols() })
-	}
-
-	isRemoteClusterMove := args.ClusterMoveSourceName != "" && b.driver.Info().Remote
-
-	// Now that we got the source details, validate against the instance limits.
-	err = CheckInstanceRefreshReceive(b.state, inst, args.VolumeSize, isRemoteClusterMove, nil, nil)
-	if err != nil {
-		return err
 	}
 
 	var volumeDescription string

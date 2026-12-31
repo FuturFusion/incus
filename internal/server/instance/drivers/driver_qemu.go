@@ -14271,6 +14271,23 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		receivedVolumes.Add(instance.DiskVolume{Pool: volWithType.Volume.GetPool(), Name: volWithType.Volume.GetName()}, instance.DiskVolume{Pool: vol.Pool, Name: vol.Name})
 	}
 
+	// Check permissions and refresh limits before deleting snapshots or receiving anything.
+	if args.Refresh && args.ClusterMoveSourceName == "" {
+		if !args.AllowDependentVolumes && len(dependentVolumes) > 0 {
+			storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.project.Name, db.StoragePoolVolumeTypeCustom)
+			if err != nil {
+				return err
+			}
+
+			return api.StatusErrorf(http.StatusForbidden, "Not allowed to create dependent volumes in project %q", storageProjectName)
+		}
+
+		err = storagePools.CheckInstanceRefreshReceive(d.state, d, offerHeader.GetVolumeSize(), false, dependentVolumes, volumesWithTypes)
+		if err != nil {
+			return err
+		}
+	}
+
 	// An instance-only refresh keeps the target's own snapshots, as it does on one member.
 	if args.Refresh && args.Snapshots {
 		// Get the remote snapshots on the source.
@@ -14322,14 +14339,6 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// Refuse what isn't allowed in the project before deleting anything.
 		if args.ClusterMoveSourceName == "" {
 			err = allowReceivedSnapshots(d.state, d, syncSnapshots, receivedVolumes)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Refuse what the receive would refuse before deleting anything.
-		if len(deleteTargetSnapshotIndexes) > 0 {
-			err = storagePools.CheckInstanceRefreshReceive(d.state, d, offerHeader.GetVolumeSize(), clusterMove && pool.Driver().Info().Remote, dependentVolumes, volumesWithTypes)
 			if err != nil {
 				return err
 			}
