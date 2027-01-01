@@ -50,6 +50,9 @@ import (
 // Lock to prevent concurrent networks creation.
 var networkCreateLock sync.Mutex
 
+// Lock to serialize local network creation, never held across the notification of the other members.
+var networkLocalCreateLock sync.Mutex
+
 var networksCmd = APIEndpoint{
 	Path: "networks",
 
@@ -428,8 +431,12 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		return response.BadRequest(err)
 	}
 
-	networkCreateLock.Lock()
-	defer networkCreateLock.Unlock()
+	// A notification only creates the network on this member, its sender may wait for this member while holding its own lock.
+	notification := isClusterNotification(r)
+	if !notification {
+		networkCreateLock.Lock()
+		defer networkCreateLock.Unlock()
+	}
 
 	// Quick checks.
 	if req.Name == "" {
@@ -519,7 +526,10 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		clientType = clusterRequest.ClientTypeNormal
 	}
 
-	if isClusterNotification(r) {
+	if notification {
+		networkLocalCreateLock.Lock()
+		defer networkLocalCreateLock.Unlock()
+
 		n, err := network.LoadByName(s, projectName, req.Name)
 		if err != nil {
 			return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
@@ -690,12 +700,17 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		})
 	})
 
+	networkLocalCreateLock.Lock()
+	unlockLocal := sync.OnceFunc(networkLocalCreateLock.Unlock)
+	defer unlockLocal()
+
 	n, err := network.LoadByName(s, projectName, req.Name)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed loading network: %w", err))
 	}
 
 	err = doNetworksCreate(r.Context(), s, n, clientType)
+	unlockLocal()
 	if err != nil {
 		return response.SmartError(err)
 	}
@@ -862,6 +877,10 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 	}
 
 	// Load the network from the database for the local member.
+	networkLocalCreateLock.Lock()
+	unlockLocal := sync.OnceFunc(networkLocalCreateLock.Unlock)
+	defer unlockLocal()
+
 	n, err := network.LoadByName(s, projectName, req.Name)
 	if err != nil {
 		return fmt.Errorf("Failed loading network: %w", err)
@@ -876,6 +895,7 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 	reconcile := retry || (clientType == clusterRequest.ClientTypeNormal && n.LocalStatus() == api.NetworkStatusCreated)
 
 	err = doNetworksCreateWithRecovery(ctx, s, n, clientType, retry)
+	unlockLocal()
 	if err != nil {
 		return err
 	}

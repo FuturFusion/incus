@@ -3283,7 +3283,8 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 			return err
 		}
 
-		defer unlock()
+		// Release the lock held last, the member serving the request takes it again after notifying the other members.
+		defer func() { unlock() }()
 
 		var exist bool
 
@@ -3338,6 +3339,9 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
+			// The other members take this lock for their part, one of them may be waiting for this member with its own.
+			unlock()
+
 			err = notifier(func(client incus.InstanceServer) error {
 				op, err := client.UseProject(projectName).DeleteImage(imgInfo.Fingerprint)
 				if err != nil {
@@ -3353,6 +3357,39 @@ func imageDelete(d *Daemon, r *http.Request) response.Response {
 			})
 			if err != nil {
 				return err
+			}
+
+			nextUnlock, err := imageOperationLock(context.TODO(), imgInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			unlock = nextUnlock
+
+			// Another delete may have removed the image, or another project started using it, meanwhile.
+			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				exist, err = tx.ImageExists(ctx, projectName, imgInfo.Fingerprint)
+				if err != nil || !exist {
+					return err
+				}
+
+				referenced, err = tx.ImageIsReferencedByOtherProjects(ctx, projectName, imgInfo.Fingerprint)
+				if err != nil || !referenced {
+					return err
+				}
+
+				return tx.DeleteImage(ctx, imgID)
+			})
+			if err != nil {
+				return err
+			}
+
+			if !exist {
+				return api.StatusErrorf(http.StatusNotFound, "Image not found")
+			}
+
+			if referenced {
+				return nil
 			}
 
 			// Delete the aliases.

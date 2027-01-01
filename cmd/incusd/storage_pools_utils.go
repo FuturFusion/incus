@@ -94,6 +94,9 @@ func storagePoolCreateGlobal(ctx context.Context, s *state.State, req api.Storag
 // This performs local pool setup and updates DB record if config was changed during pool setup.
 // Returns resulting config.
 func storagePoolCreateLocal(ctx context.Context, s *state.State, poolID int64, req api.StoragePoolsPost, clientType request.ClientType) (map[string]string, error) {
+	storagePoolLocalCreateLock.Lock()
+	defer storagePoolLocalCreateLock.Unlock()
+
 	// Setup revert.
 	reverter := revert.New()
 	defer reverter.Fail()

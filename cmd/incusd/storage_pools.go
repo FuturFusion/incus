@@ -35,6 +35,9 @@ import (
 // Lock to prevent concurrent storage pools creation.
 var storagePoolCreateLock sync.Mutex
 
+// Lock to serialize local storage pool creation, never held across the notification of the other members.
+var storagePoolLocalCreateLock sync.Mutex
+
 var storagePoolsCmd = APIEndpoint{
 	Path: "storage-pools",
 
@@ -316,15 +319,19 @@ func storagePoolsGet(d *Daemon, r *http.Request) response.Response {
 func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	storagePoolCreateLock.Lock()
-	defer storagePoolCreateLock.Unlock()
-
 	req := api.StoragePoolsPost{}
 
-	// Parse the request.
+	// Parse the request before taking the lock, the client controls how long the read takes.
 	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
+	}
+
+	// A notification only creates the pool on this member, its sender may wait for this member while holding its own lock.
+	notification := isClusterNotification(r)
+	if !notification {
+		storagePoolCreateLock.Lock()
+		defer storagePoolCreateLock.Unlock()
 	}
 
 	// Quick checks.
@@ -357,7 +364,7 @@ func storagePoolsPost(d *Daemon, r *http.Request) response.Response {
 
 	clientType := clusterRequest.UserAgentClientType(r.Header.Get("User-Agent"))
 
-	if isClusterNotification(r) {
+	if notification {
 		// This is an internal request which triggers the actual
 		// creation of the pool across all nodes, after they have been
 		// previously defined.
