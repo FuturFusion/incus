@@ -445,7 +445,7 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
 			return fmt.Errorf("Error copying from migration connection to %q: %w", path, err)
 		}
 
-		err = to.Close()
+		err = SyncAndClose(to)
 		if err != nil {
 			return err
 		}

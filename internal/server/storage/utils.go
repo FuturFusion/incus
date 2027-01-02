@@ -895,14 +895,14 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 				return -1, err
 			}
 
-			defer logger.WarnOnError(to.Close, "Failed to close destination file")
+			defer logger.WarnOnErrorExcept(to.Close, []error{os.ErrClosed}, "Failed to close destination file")
 
 			_, err = util.SafeCopy(to, from)
 			if err != nil {
 				return -1, err
 			}
 
-			return virtualSize, nil
+			return virtualSize, drivers.SyncAndClose(to)
 		}
 
 		// Convert the qcow2 format to a raw block device.

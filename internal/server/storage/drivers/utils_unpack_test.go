@@ -37,11 +37,13 @@ func TestUnpackVolumeBlockSize(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		size    string
+		target  string
 		wantErr string
 	}{
 		{name: "pool default only"}, // The volume takes the size of the image.
 		{name: "declared", size: "16MiB"},
 		{name: "declared smaller", size: "8MiB", wantErr: "exceeds the volume size"},
+		{name: "sync error", target: os.DevNull, wantErr: "sync " + os.DevNull},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			poolConfig := map[string]string{"volume.size": "8MiB"}
@@ -54,7 +56,11 @@ func TestUnpackVolumeBlockSize(t *testing.T) {
 			}
 
 			mountPath := t.TempDir()
-			target := filepath.Join(mountPath, "root.img")
+			target := tc.target
+			if target == "" {
+				target = filepath.Join(mountPath, "root.img")
+			}
+
 			vol := NewVolume(d, "pool", VolumeTypeCustom, ContentTypeBlock, "vol", volConfig, poolConfig)
 
 			err := UnpackVolume(&unpackTestDriver{dir: d}, vol, bytes.NewReader(archive.Bytes()), nil, nil, "backup/volume", mountPath, target, true)

@@ -2867,9 +2867,14 @@ func (b *backend) isoFiller(data io.Reader) func(vol drivers.Volume, rootBlockPa
 			return -1, err
 		}
 
-		defer logger.WarnOnError(f.Close, "Failed to close file")
+		defer logger.WarnOnErrorExcept(f.Close, []error{os.ErrClosed}, "Failed to close file")
 
-		return util.SafeCopy(f, data)
+		n, err := util.SafeCopy(f, data)
+		if err != nil {
+			return n, err
+		}
+
+		return n, drivers.SyncAndClose(f)
 	}
 }
 
@@ -13818,11 +13823,6 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 			return err
 		}
 
-		err = to.Close()
-		if err != nil {
-			return err
-		}
-
 		// Reset what the stream didn't cover if it may hold older data, as on refresh or below a smaller layer.
 		if b.driver.Info().ZeroUnpack && n < size && (volTargetArgs.Refresh || n < written) {
 			err = linux.ClearBlock(nbdPath, n)
@@ -13833,7 +13833,8 @@ func (b *backend) qcow2CreateVolumeFromMigration(vol drivers.Volume, projectName
 
 		written = max(written, n)
 
-		return nil
+		// Sync after clearing the tail so the flush covers those writes too.
+		return drivers.SyncAndClose(to)
 	}
 
 	// Snapshots are sent first by the sender, so create these first.

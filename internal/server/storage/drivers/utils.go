@@ -478,6 +478,11 @@ func ensureVolumeBlockFile(vol Volume, path string, sizeBytes int64, allowUnsafe
 	return false, nil
 }
 
+// SyncAndClose flushes a filled volume before closing it and reports errors from both operations.
+func SyncAndClose(f *os.File) error {
+	return errors.Join(f.Sync(), f.Close())
+}
+
 // enlargeVolumeBlockFile enlarges the raw block file for a volume to the specified size.
 func enlargeVolumeBlockFile(path string, volSize int64) error {
 	if linux.IsBlockdevPath(path) {
@@ -1441,7 +1446,7 @@ func UnpackVolume(d Driver, vol Volume, r io.ReadSeeker, tarArgs []string, unpac
 			}
 
 			cancelFunc()
-			return to.Close()
+			return SyncAndClose(to)
 		}
 
 		for {
